@@ -1,0 +1,52 @@
+{
+  "title": "Google News Real-Time Scraper Input",
+  "type": "object",
+  "schemaVersion": 1,
+  "properties": {
+    "queries": {
+      "title": "News Search Queries",
+      "type": "array",
+      "description": "Keywords, brand names, stock tickers, or boolean expressions. Pre-filled so clicking Start works immediately.",
+      "editor": "stringList",
+      "default": ["artificial intelligence", "Shopify"],
+      "prefill": ["artificial intelligence", "Shopify"]
+    },
+    "country": {
+      "title": "Country Edition",
+      "type": "string",
+      "description": "2-letter ISO code (US, GB, CA, AU, DE, FR, JP, SG, HK, TW, IN...).",
+      "editor": "textfield",
+      "default": "US",
+      "prefill": "US"
+    },
+    "timeWindow": {
+      "title": "Time Window",
+      "type": "string",
+      "description": "Recency filter for breaking news monitoring (ANY, 1h, 1d, 7d, 30d).",
+      "enum": ["ANY", "1h", "1d", "7d", "30d"],
+      "default": "7d"
+    },
+    "maxArticlesPerQuery": {
+      "title": "Max Articles Per Query",
+      "type": "integer",
+      "description": "Maximum number of deduplicated news articles to return per search query.",
+      "default": 15,
+      "prefill": 15,
+      "minimum": 1,
+      "maximum": 100
+    },
+    "maxTotalChargeUsd": {
+      "title": "Max Total Charge (USD Cap)",
+      "type": "number",
+      "description": "Optional hard spend cap in USD. Execution stops cleanly once this budget limit is reached.",
+      "minimum": 0.01,
+      "sectionCaption": "Cost Control & Proxy Settings"
+    },
+    "proxyConfiguration": {
+      "title": "Proxy Configuration (Optional)",
+      "type": "object",
+      "description": "Works out-of-the-box with $0 direct HTTP RSS requests. Optional proxy override.",
+      "editor": "proxy"
+    }
+  }
+}

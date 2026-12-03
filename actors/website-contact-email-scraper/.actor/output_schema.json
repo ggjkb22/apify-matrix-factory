@@ -1,0 +1,18 @@
+{
+  "$schema": "https://apify.com/schemas/v1/output.ide.json",
+  "actorOutputSchemaVersion": 1,
+  "title": "Website Contact & Email Extractor Output",
+  "description": "Enriched B2B domain records with verified emails, phone numbers, social media profiles, and detected website technologies.",
+  "properties": {
+    "results": {
+      "type": "string",
+      "title": "Enriched Domains (Full JSON)",
+      "template": "{{links.apiDefaultDatasetUrl}}/items"
+    },
+    "overview": {
+      "type": "string",
+      "title": "Contacts Overview Table",
+      "template": "{{links.apiDefaultDatasetUrl}}/items?view=overview"
+    }
+  }
+}

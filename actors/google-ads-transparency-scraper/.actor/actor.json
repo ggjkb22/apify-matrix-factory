@@ -1,0 +1,16 @@
+{
+  "actorSpecification": 1,
+  "name": "google-ads-transparency-scraper",
+  "title": "Google Ads Transparency Center Scraper (Competitor Ads + MCP)",
+  "description": "Scrape active Google Ads creatives (Text, Image, Video), verified advertiser details, active dates, regions, ad copy, YouTube video links, and landing domains by domain or advertiser ID. Pure HTTP + Standby MCP Server.",
+  "version": "1.0",
+  "buildTag": "latest",
+  "usesStandbyMode": true,
+  "webServerMcpPath": "/mcp",
+  "inputSchema": "./input_schema.json",
+  "outputSchema": "./output_schema.json",
+  "dockerfile": "../Dockerfile",
+  "storages": {
+    "dataset": "./dataset_schema.json"
+  }
+}

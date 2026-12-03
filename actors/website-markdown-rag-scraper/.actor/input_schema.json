@@ -1,0 +1,64 @@
+{
+  "title": "Website to LLM Markdown & RAG Extractor Input",
+  "type": "object",
+  "schemaVersion": 1,
+  "properties": {
+    "urls": {
+      "title": "Webpage or XML Sitemap URLs",
+      "type": "array",
+      "description": "Webpage URLs (or sitemap.xml URLs when crawlSitemap is enabled) to convert into clean LLM-ready Markdown. Pre-filled so clicking Start works immediately.",
+      "editor": "stringList",
+      "default": [
+        "https://docs.apify.com/platform/actors",
+        "https://modelcontextprotocol.io/introduction"
+      ],
+      "prefill": [
+        "https://docs.apify.com/platform/actors",
+        "https://modelcontextprotocol.io/introduction"
+      ]
+    },
+    "crawlSitemap": {
+      "title": "Expand Sitemap / Internal Docs Links",
+      "type": "boolean",
+      "description": "If a URL ends with .xml (sitemap) or crawlSitemap is enabled, automatically discover and convert child URLs up to maxPagesPerSite.",
+      "default": false
+    },
+    "maxPagesPerSite": {
+      "title": "Max Pages Per Seed Site",
+      "type": "integer",
+      "description": "Maximum number of child pages to extract per sitemap or site when crawlSitemap is enabled.",
+      "default": 10,
+      "prefill": 10,
+      "minimum": 1,
+      "maximum": 200
+    },
+    "maxCharsPerPage": {
+      "title": "Max Markdown Characters Per Page",
+      "type": "integer",
+      "description": "Optional character cap to keep LLM RAG chunks compact and predictable.",
+      "default": 50000,
+      "prefill": 50000,
+      "minimum": 500,
+      "maximum": 250000
+    },
+    "includeLinks": {
+      "title": "Extract Page Outbound & Internal Links",
+      "type": "boolean",
+      "description": "Include a deduplicated array of discovered page links in each dataset record.",
+      "default": true
+    },
+    "maxTotalChargeUsd": {
+      "title": "Max Total Charge (USD Cap)",
+      "type": "number",
+      "description": "Optional hard spend ceiling in USD. Execution stops cleanly once budget is reached.",
+      "minimum": 0.01,
+      "sectionCaption": "Cost Control & Proxy Settings"
+    },
+    "proxyConfiguration": {
+      "title": "Proxy Configuration (Optional)",
+      "type": "object",
+      "description": "Works out-of-the-box with $0 direct HTTP requests. Optional proxy override.",
+      "editor": "proxy"
+    }
+  }
+}

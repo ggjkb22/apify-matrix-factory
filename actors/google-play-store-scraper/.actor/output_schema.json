@@ -1,0 +1,18 @@
+{
+  "$schema": "https://apify.com/schemas/v1/output.ide.json",
+  "actorOutputSchemaVersion": 1,
+  "title": "Google Play Store & Reviews Output",
+  "description": "Android app metadata, ASO search results, ratings, install counts, and paginated customer reviews with developer replies.",
+  "properties": {
+    "results": {
+      "type": "string",
+      "title": "App Metadata & Reviews (Full JSON)",
+      "template": "{{links.apiDefaultDatasetUrl}}/items"
+    },
+    "overview": {
+      "type": "string",
+      "title": "Google Play Results Overview Table",
+      "template": "{{links.apiDefaultDatasetUrl}}/items?view=overview"
+    }
+  }
+}

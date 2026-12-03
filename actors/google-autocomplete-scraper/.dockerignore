@@ -1,0 +1,7 @@
+node_modules
+storage
+.git
+src
+tsconfig.json
+tsup.config.ts
+*.log

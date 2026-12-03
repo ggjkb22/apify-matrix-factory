@@ -1,0 +1,304 @@
+import { analyzeReviewSentiment, type HttpEngine, type ReviewSentiment } from '@factory/actor-core';
+
+export interface GooglePlayAppRecord {
+  [key: string]: unknown;
+  recordType: 'app';
+  appId: string;
+  title: string;
+  developer: string;
+  genre: string;
+  rating: number | null;
+  ratingCount: number;
+  reviewCount: number;
+  installs: string | null;
+  priceText: string | null;
+  updatedAt: string | null;
+  iconUrl: string | null;
+  description: string;
+  playStoreUrl: string;
+  country: string;
+  language: string;
+  scrapedAt: string;
+}
+
+export interface GooglePlayReviewRecord {
+  [key: string]: unknown;
+  recordType: 'review';
+  appId: string;
+  reviewId: string;
+  author: string;
+  rating: number;
+  content: string;
+  thumbsUpCount: number;
+  appVersion: string;
+  sentiment: ReviewSentiment;
+  sentimentScore: number;
+  painPointTags: string[];
+  developerReplyText: string | null;
+  developerReplyAt: string | null;
+  updatedAt: string | null;
+  country: string;
+  language: string;
+  scrapedAt: string;
+}
+
+export function extractGooglePlayAppId(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (/^[a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z0-9_]+)+$/.test(trimmed)) {
+    return trimmed;
+  }
+  const m = trimmed.match(/[?&]id=([a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z0-9_]+)+)/);
+  return m?.[1] ?? null;
+}
+
+function unixSecondsToIso(sec: unknown): string | null {
+  const n = Number(sec);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  const date = new Date(n * 1000);
+  return Number.isFinite(date.getTime()) ? date.toISOString() : null;
+}
+
+export function parseGooglePlayDetailHtml(
+  html: string,
+  appId: string,
+  country: string,
+  language: string,
+): GooglePlayAppRecord | null {
+  const m = html.match(/AF_initDataCallback\(\{key:\s*'ds:5'[\s\S]*?data:([\s\S]*?),\s*sideChannel:/);
+  if (!m?.[1]) return null;
+
+  let arr: any;
+  try {
+    arr = JSON.parse(m[1]);
+  } catch {
+    return null;
+  }
+
+  const a = arr?.[1]?.[2];
+  if (!Array.isArray(a)) return null;
+
+  const title = typeof a?.[0]?.[0] === 'string' ? a[0][0].trim() : '';
+  if (!title) return null;
+
+  const rawScore = Number(a?.[51]?.[0]?.[1]);
+  const rating = Number.isFinite(rawScore) && rawScore > 0 ? Math.round(rawScore * 100) / 100 : null;
+  const ratingCount = Number(a?.[51]?.[2]?.[1] ?? 0) || 0;
+  const reviewCount = Number(a?.[51]?.[3]?.[1] ?? 0) || 0;
+  const developer = typeof a?.[68]?.[0] === 'string' ? a[68][0].trim() : '';
+  const genre = typeof a?.[79]?.[0]?.[0]?.[0] === 'string' ? a[79][0][0][0].trim() : '';
+  const installs = typeof a?.[12]?.[9]?.[0] === 'string' ? a[12][9][0].trim() : null;
+  const updatedAt = typeof a?.[145]?.[0]?.[0] === 'string' ? a[145][0][0].trim() : null;
+  const iconUrl = typeof a?.[95]?.[0]?.[3]?.[2] === 'string' ? a[95][0][3][2] : null;
+  const descRaw = typeof a?.[72]?.[0]?.[1] === 'string' ? a[72][0][1] : '';
+  const description = descRaw
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 1500);
+  const priceText = typeof a?.[57]?.[0]?.[0]?.[0]?.[0]?.[1]?.[0]?.[2] === 'string'
+    ? a[57][0][0][0][0][1][0][2]
+    : null;
+
+  return {
+    recordType: 'app',
+    appId,
+    title,
+    developer,
+    genre,
+    rating,
+    ratingCount,
+    reviewCount,
+    installs,
+    priceText,
+    updatedAt,
+    iconUrl,
+    description,
+    playStoreUrl: `https://play.google.com/store/apps/details?id=${encodeURIComponent(appId)}&hl=${encodeURIComponent(language)}&gl=${encodeURIComponent(country.toUpperCase())}`,
+    country: country.toUpperCase(),
+    language,
+    scrapedAt: new Date().toISOString(),
+  };
+}
+
+export function parseGooglePlayReviewsBatchResponse(
+  rawText: string,
+  appId: string,
+  country: string,
+  language: string,
+): { reviews: GooglePlayReviewRecord[]; nextToken: string | null } {
+  const lines = rawText
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l.startsWith('[['));
+
+  for (const line of lines) {
+    try {
+      const outer = JSON.parse(line);
+      const rpcEntry = Array.isArray(outer)
+        ? outer.find((x: any) => Array.isArray(x) && x[0] === 'wrb.fr' && typeof x[2] === 'string')
+        : null;
+      if (!rpcEntry) continue;
+
+      const inner = JSON.parse(rpcEntry[2]);
+      const rawReviews = Array.isArray(inner?.[0]) ? inner[0] : [];
+      const nextToken = typeof inner?.[1]?.[1] === 'string' ? inner[1][1] : null;
+      const nowIso = new Date().toISOString();
+
+      const reviews: GooglePlayReviewRecord[] = [];
+      for (const r of rawReviews) {
+        if (!Array.isArray(r)) continue;
+        const reviewId = typeof r[0] === 'string' ? r[0].trim() : '';
+        const author = typeof r[1]?.[0] === 'string' ? r[1][0].trim() : 'Google Play User';
+        const rating = Number(r[2]);
+        const content = typeof r[4] === 'string' ? r[4].trim() : '';
+        if (!reviewId || !content || !Number.isFinite(rating) || rating < 1 || rating > 5) continue;
+
+        const updatedAt = unixSecondsToIso(r[5]?.[0]);
+        const thumbsUpCount = Number(r[6] ?? 0) || 0;
+        const replyBlock = Array.isArray(r[7]) ? r[7] : null;
+        const developerReplyText = typeof replyBlock?.[1] === 'string' ? replyBlock[1].trim() : null;
+        const developerReplyAt = unixSecondsToIso(replyBlock?.[2]?.[0]);
+        const appVersion = typeof r[10] === 'string' ? r[10].trim() : '';
+
+        const nlp = analyzeReviewSentiment(content, rating);
+
+        reviews.push({
+          recordType: 'review',
+          appId,
+          reviewId,
+          author,
+          rating,
+          content,
+          thumbsUpCount,
+          appVersion,
+          sentiment: nlp.sentiment,
+          sentimentScore: nlp.sentimentScore,
+          painPointTags: nlp.painPointTags,
+          developerReplyText,
+          developerReplyAt,
+          updatedAt,
+          country: country.toUpperCase(),
+          language,
+          scrapedAt: nowIso,
+        });
+      }
+
+      return { reviews, nextToken };
+    } catch {
+      // Try next line
+    }
+  }
+
+  return { reviews: [], nextToken: null };
+}
+
+export async function fetchGooglePlayAppDetails(
+  http: HttpEngine,
+  params: { appId: string; country: string; language: string },
+): Promise<GooglePlayAppRecord | null> {
+  const res = await http.request({
+    url: 'https://play.google.com/store/apps/details',
+    searchParams: {
+      id: params.appId,
+      hl: params.language,
+      gl: params.country.toUpperCase(),
+    },
+    http2: false,
+    maxRetries: 2,
+  });
+  if (res.statusCode !== 200 || !res.text) return null;
+  return parseGooglePlayDetailHtml(res.text, params.appId, params.country, params.language);
+}
+
+export async function searchGooglePlayAppIds(
+  http: HttpEngine,
+  params: { term: string; country: string; language: string; limit: number },
+): Promise<string[]> {
+  const res = await http.request({
+    url: 'https://play.google.com/store/search',
+    searchParams: {
+      q: params.term,
+      c: 'apps',
+      hl: params.language,
+      gl: params.country.toUpperCase(),
+    },
+    http2: false,
+    maxRetries: 2,
+  });
+  if (res.statusCode !== 200 || !res.text) return [];
+  const ids = new Set<string>();
+  for (const m of res.text.matchAll(/\/store\/apps\/details\?id=([a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z0-9_]+)+)/g)) {
+    if (m[1]) ids.add(m[1]);
+    if (ids.size >= params.limit) break;
+  }
+  return Array.from(ids);
+}
+
+export async function fetchGooglePlayReviews(
+  http: HttpEngine,
+  params: {
+    appId: string;
+    country: string;
+    language: string;
+    maxReviews: number;
+    sortBy?: 'newest' | 'relevant';
+    minRating?: number;
+    maxRating?: number;
+    onlyWithPainPoints?: boolean;
+  },
+): Promise<GooglePlayReviewRecord[]> {
+  const collected: GooglePlayReviewRecord[] = [];
+  const seenIds = new Set<string>();
+  const sortCode = params.sortBy === 'relevant' ? 1 : 2; // 2 = Newest, 1 = Most Relevant
+  let nextToken: string | null = null;
+  const maxPages = Math.min(40, Math.ceil((params.maxReviews * 3) / 100) + 2);
+
+  for (let page = 0; page < maxPages; page++) {
+    if (collected.length >= params.maxReviews) break;
+    const pageSize = Math.min(150, Math.max(40, params.maxReviews - collected.length));
+    const rpcPayload = JSON.stringify([
+      null,
+      [2, sortCode, [pageSize, null, nextToken], null, []],
+      [params.appId, 7],
+    ]);
+    const fReq = JSON.stringify([[['oCPfdb', rpcPayload, null, 'generic']]]);
+
+    const res = await http.request({
+      url: 'https://play.google.com/_/PlayStoreUi/data/batchexecute',
+      method: 'POST',
+      searchParams: {
+        rpcids: 'oCPfdb',
+        hl: params.language,
+        gl: params.country.toUpperCase(),
+      },
+      form: { 'f.req': fReq },
+      http2: false,
+      maxRetries: 2,
+    });
+
+    if (res.statusCode !== 200 || !res.text) break;
+    const parsed = parseGooglePlayReviewsBatchResponse(
+      res.text,
+      params.appId,
+      params.country,
+      params.language,
+    );
+    if (parsed.reviews.length === 0) break;
+
+    for (const rev of parsed.reviews) {
+      if (collected.length >= params.maxReviews) break;
+      if (seenIds.has(rev.reviewId)) continue;
+      seenIds.add(rev.reviewId);
+      if (params.minRating !== undefined && rev.rating < params.minRating) continue;
+      if (params.maxRating !== undefined && rev.rating > params.maxRating) continue;
+      if (params.onlyWithPainPoints && rev.painPointTags.length === 0) continue;
+      collected.push(rev);
+    }
+
+    if (!parsed.nextToken) break;
+    nextToken = parsed.nextToken;
+  }
+
+  return collected;
+}

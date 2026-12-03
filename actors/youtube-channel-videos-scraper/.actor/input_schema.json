@@ -1,0 +1,64 @@
+{
+  "title": "YouTube Channel, Videos & Shorts Scraper Input",
+  "type": "object",
+  "schemaVersion": 1,
+  "properties": {
+    "channels": {
+      "title": "YouTube Channel Handles, URLs, or UC IDs",
+      "type": "array",
+      "description": "Paste YouTube channel handles (e.g., @Apify), full channel URLs, or UC... channel IDs. Pre-filled so clicking Start works immediately.",
+      "editor": "stringList",
+      "default": ["@Apify"],
+      "prefill": ["@Apify"]
+    },
+    "includeChannelProfile": {
+      "title": "Include Channel Profile & Stats Record",
+      "type": "boolean",
+      "description": "Emit a structured channel profile record with subscriber count, video count, description, RSS feed, discovered emails, and external links.",
+      "default": true
+    },
+    "includeVideos": {
+      "title": "Scrape Channel Videos Tab",
+      "type": "boolean",
+      "description": "Extract standard long-form videos published by each channel (supports deep continuation pagination).",
+      "default": true
+    },
+    "maxVideosPerChannel": {
+      "title": "Max Videos Per Channel",
+      "type": "integer",
+      "description": "Maximum number of standard videos to extract per channel.",
+      "default": 20,
+      "prefill": 20,
+      "minimum": 1,
+      "maximum": 500
+    },
+    "includeShorts": {
+      "title": "Scrape Channel Shorts Tab",
+      "type": "boolean",
+      "description": "Also extract vertical YouTube Shorts from each channel's Shorts tab.",
+      "default": true
+    },
+    "maxShortsPerChannel": {
+      "title": "Max Shorts Per Channel",
+      "type": "integer",
+      "description": "Maximum number of YouTube Shorts to extract per channel.",
+      "default": 15,
+      "prefill": 15,
+      "minimum": 1,
+      "maximum": 300
+    },
+    "maxTotalChargeUsd": {
+      "title": "Max Total Charge (USD Cap)",
+      "type": "number",
+      "description": "Optional hard spend ceiling in USD. Execution stops cleanly once budget is reached.",
+      "minimum": 0.01,
+      "sectionCaption": "Cost Control & Proxy Settings"
+    },
+    "proxyConfiguration": {
+      "title": "Proxy Configuration (Optional)",
+      "type": "object",
+      "description": "Works out-of-the-box with $0 direct HTTP InnerTube requests. Optional proxy override.",
+      "editor": "proxy"
+    }
+  }
+}

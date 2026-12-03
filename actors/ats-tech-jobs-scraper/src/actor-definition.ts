@@ -1,0 +1,114 @@
+import { z } from 'zod';
+import { defineMcpTool, type DualModeActorDefinition } from '@factory/actor-core';
+import { scrapeAtsCompanyJobs, type AtsJobRecord } from './ats-jobs-client.js';
+
+export const AtsTechJobsInputSchema = z.object({
+  boards: z
+    .array(z.string().min(1))
+    .min(1)
+    .default(['greenhouse:anthropic', 'lever:spotify'])
+    .describe('ATS company boards (greenhouse:anthropic, lever:spotify, ashby:openai, or career URLs)'),
+  keywordFilter: z.string().optional(),
+  locationFilter: z.string().optional(),
+  remoteOnly: z.boolean().default(false),
+  maxJobsPerBoard: z.number().int().min(1).max(500).default(15),
+  maxTotalChargeUsd: z.number().positive().optional(),
+  proxyConfiguration: z
+    .object({
+      useApifyProxy: z.boolean().optional(),
+      apifyProxyGroups: z.array(z.string()).optional(),
+      proxyUrls: z.array(z.string()).optional(),
+    })
+    .optional(),
+});
+
+export const atsTechJobsActorDefinition: DualModeActorDefinition<typeof AtsTechJobsInputSchema> = {
+  name: 'ats-tech-jobs-scraper',
+  version: '1.0.0',
+  description:
+    'Scrape live tech job openings, departments, locations, remote status, salary ranges, and apply URLs from Greenhouse, Lever, and Ashby career boards via official public JSON APIs + Standby MCP.',
+  inputSchema: AtsTechJobsInputSchema,
+  events: {
+    'job-scraped': {
+      priceUsd: 0.0018, // $1.80 / 1,000 jobs
+      title: 'Tech Job Posting Scraped',
+      description: 'Charged once per verified active ATS job posting returned.',
+      requiredFields: ['atsProvider', 'companySlug', 'jobId', 'title', 'applyUrl'],
+      validator: (item: AtsJobRecord) =>
+        Boolean(item.jobId && item.title && item.applyUrl.startsWith('http'))
+          ? { valid: true }
+          : { valid: false, reason: 'Incomplete ATS job record' },
+    },
+  },
+  httpOptions: {
+    maxConcurrency: 6,
+    maxRetries: 1,
+    timeoutMs: 18_000,
+    maxResponseBytes: 25 * 1024 * 1024, // Large tech boards like OpenAI/Stripe can exceed 5MB JSON
+  },
+  extractProxyConfig: (input) => input.proxyConfiguration,
+  extractMaxChargeUsd: (input) => input.maxTotalChargeUsd,
+  runBatch: async ({ input, http, billing, log, isAborting }) => {
+    let totalEmitted = 0;
+    const seen = new Set<string>();
+
+    for (const board of input.boards) {
+      if (isAborting()) break;
+      const jobs = await scrapeAtsCompanyJobs(http, {
+        boardTarget: board,
+        keywordFilter: input.keywordFilter,
+        locationFilter: input.locationFilter,
+        remoteOnly: input.remoteOnly,
+        maxJobs: input.maxJobsPerBoard,
+      });
+
+      let pushedCount = 0;
+      for (const job of jobs) {
+        if (isAborting()) break;
+        const key = `${job.atsProvider}/${job.companySlug}/${job.jobId}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const { pushed } = await billing.chargeAndPush(job, { eventName: 'job-scraped' });
+        if (pushed) {
+          pushedCount += 1;
+          totalEmitted += 1;
+        }
+      }
+      log.info(`[AtsTechJobs] Board "${board}" -> pushed ${pushedCount} jobs.`);
+    }
+
+    return { boardsProcessed: input.boards.length, totalJobsEmitted: totalEmitted };
+  },
+  mcpTools: [
+    defineMcpTool({
+      requiresBudget: true,
+      name: 'search_ats_tech_jobs',
+      description:
+        'Fetch live open jobs from any company hosted on Greenhouse, Lever, or Ashby (e.g. "greenhouse:anthropic", "ashby:openai", "lever:spotify") with optional keyword/location/remote filters.',
+      inputShape: {
+        boardTarget: z
+          .string()
+          .min(1)
+          .describe('Company board slug or URL (e.g. "greenhouse:anthropic", "ashby:openai", "lever:spotify")'),
+        keywordFilter: z.string().optional(),
+        locationFilter: z.string().optional(),
+        remoteOnly: z.boolean().default(false),
+        maxJobs: z.number().int().min(1).max(100).default(15),
+      },
+      handler: async ({ args, http }) => {
+        const jobs = await scrapeAtsCompanyJobs(http, {
+          boardTarget: args.boardTarget,
+          keywordFilter: args.keywordFilter,
+          locationFilter: args.locationFilter,
+          remoteOnly: args.remoteOnly,
+          maxJobs: args.maxJobs,
+        });
+        return {
+          items: jobs,
+          chargeEventName: 'job-scraped',
+          summaryText: `Found ${jobs.length} active tech jobs for "${args.boardTarget}".`,
+        };
+      },
+    }),
+  ],
+};

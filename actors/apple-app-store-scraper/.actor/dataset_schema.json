@@ -1,0 +1,43 @@
+{
+  "actorSpecification": 1,
+  "fields": {
+    "type": "object",
+    "properties": {
+      "recordType": { "type": "string", "title": "Type" },
+      "appId": { "type": "string", "title": "App ID" },
+      "name": { "type": "string", "title": "App Name" },
+      "title": { "type": "string", "title": "Review Title" },
+      "rating": { "type": "integer", "title": "Stars" },
+      "sentiment": { "type": ["string", "null"], "title": "Sentiment" },
+      "sentimentScore": { "type": ["number", "null"], "title": "Sentiment Score" },
+      "painPointTags": { "type": "array", "items": { "type": "string" }, "title": "Pain Points" },
+      "content": { "type": "string", "title": "Review Content" },
+      "author": { "type": "string", "title": "Author" },
+      "appVersion": { "type": "string", "title": "Version" },
+      "updatedAt": { "type": ["string", "null"], "title": "Date" }
+    }
+  },
+  "views": {
+    "overview": {
+      "title": "App Store Results",
+      "transformation": {
+        "fields": ["recordType", "appId", "name", "rating", "sentiment", "painPointTags", "title", "content", "author", "updatedAt"]
+      },
+      "display": {
+        "component": "table",
+        "properties": {
+          "recordType": { "label": "Type", "format": "text" },
+          "appId": { "label": "App ID", "format": "text" },
+          "name": { "label": "App Name", "format": "text" },
+          "rating": { "label": "Stars", "format": "number" },
+          "sentiment": { "label": "Sentiment", "format": "text" },
+          "painPointTags": { "label": "Pain Points", "format": "array" },
+          "title": { "label": "Review Title", "format": "text" },
+          "content": { "label": "Review Body", "format": "text" },
+          "author": { "label": "Reviewer", "format": "text" },
+          "updatedAt": { "label": "Updated", "format": "date" }
+        }
+      }
+    }
+  }
+}

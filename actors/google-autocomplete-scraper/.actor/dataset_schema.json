@@ -1,0 +1,35 @@
+{
+  "actorSpecification": 1,
+  "fields": {
+    "type": "object",
+    "properties": {
+      "seedKeyword": { "type": "string", "title": "Seed" },
+      "modifier": { "type": "string", "title": "Modifier" },
+      "suggestion": { "type": "string", "title": "Keyword Suggestion" },
+      "rank": { "type": "integer", "title": "Rank" },
+      "source": { "type": "string", "title": "Engine" },
+      "country": { "type": "string", "title": "Country" },
+      "language": { "type": "string", "title": "Lang" }
+    }
+  },
+  "views": {
+    "overview": {
+      "title": "Expanded SEO Keywords",
+      "transformation": {
+        "fields": ["seedKeyword", "modifier", "suggestion", "rank", "source", "country", "language"]
+      },
+      "display": {
+        "component": "table",
+        "properties": {
+          "seedKeyword": { "label": "Seed Keyword", "format": "text" },
+          "modifier": { "label": "Modifier", "format": "text" },
+          "suggestion": { "label": "Autocomplete Suggestion", "format": "text" },
+          "rank": { "label": "Rank", "format": "number" },
+          "source": { "label": "Source", "format": "text" },
+          "country": { "label": "Country", "format": "text" },
+          "language": { "label": "Lang", "format": "text" }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,170 @@
+import fs from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { describe, expect, it } from 'vitest';
+import { scaffoldActor } from '../tools/create-actor/src/generator.js';
+import { collectActorSourceFiles } from '../tools/web-console/src/apify-cloud.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(__dirname, '..');
+
+describe('Cloud Independent Packaging Iron Rule & create-actor Scaffolder', () => {
+  const flagshipActors = [
+    'google-ads-transparency-scraper',
+    'youtube-transcript-extractor',
+    'apple-app-store-scraper',
+    'google-news-rss-scraper',
+    'shopify-store-products-scraper',
+    'website-contact-email-scraper',
+    'google-play-store-scraper',
+    'youtube-search-comments-scraper',
+    'google-autocomplete-scraper',
+    'ats-tech-jobs-scraper',
+    'email-verifier-validator',
+    'youtube-channel-videos-scraper',
+    'linkedin-ad-library-scraper',
+    'website-markdown-rag-scraper',
+  ];
+
+  for (const slug of flagshipActors) {
+    it(`verifies "${slug}" is 100% standalone-ready for Web One-Click Push and apify-cli push`, async () => {
+      const actorDir = path.join(repoRoot, 'actors', slug);
+
+      // 1. package.json MUST NOT reference @factory/* or workspace:* (prevents Cloud npm install 404!)
+      const pkgRaw = await fs.readFile(path.join(actorDir, 'package.json'), 'utf8');
+      const pkg = JSON.parse(pkgRaw) as {
+        dependencies?: Record<string, string>;
+        devDependencies?: Record<string, string>;
+      };
+      const allDeps = { ...(pkg.dependencies ?? {}), ...(pkg.devDependencies ?? {}) };
+      for (const [depName, depVer] of Object.entries(allDeps)) {
+        expect(depName.startsWith('@factory/')).toBe(false);
+        expect(depVer.startsWith('workspace:')).toBe(false);
+      }
+      expect(pkg.dependencies).toHaveProperty('apify');
+      expect(pkg.dependencies).toHaveProperty('got-scraping');
+      expect(pkg.dependencies).toHaveProperty('@modelcontextprotocol/sdk');
+      expect(pkg.dependencies).toHaveProperty('zod');
+
+      // 2. dist/main.js MUST exist and inline @factory/actor-core completely
+      const bundleJs = await fs.readFile(path.join(actorDir, 'dist', 'main.js'), 'utf8');
+      expect(bundleJs.length).toBeGreaterThan(5_000);
+      expect(bundleJs).not.toContain('@factory/actor-core');
+      expect(bundleJs).toContain('x-apify-container-server-readiness-probe');
+      expect(bundleJs).toContain('SANITY_CHECK_FAILED');
+
+      // 3. Dockerfile MUST use official apify/actor-node:20 base image
+      const dockerfile = await fs.readFile(path.join(actorDir, 'Dockerfile'), 'utf8');
+      expect(dockerfile).toContain('FROM apify/actor-node:20');
+
+      // 4. .actor/actor.json MUST enable Standby MCP on /mcp
+      const actorJson = JSON.parse(
+        await fs.readFile(path.join(actorDir, '.actor', 'actor.json'), 'utf8'),
+      );
+      expect(actorJson.actorSpecification).toBe(1);
+      expect(actorJson.usesStandbyMode).toBe(true);
+      expect(actorJson.webServerMcpPath).toBe('/mcp');
+      expect(actorJson.outputSchema).toBe('./output_schema.json');
+
+      const outputSchema = JSON.parse(
+        await fs.readFile(path.join(actorDir, '.actor', 'output_schema.json'), 'utf8'),
+      );
+      expect(outputSchema.actorOutputSchemaVersion).toBe(1);
+      expect(outputSchema.properties?.results?.template).toBe(
+        '{{links.apiDefaultDatasetUrl}}/items',
+      );
+
+      // 5. .actor/input_schema.json MUST have pre-filled Start-ready defaults and Apify-required descriptions
+      const inputSchema = JSON.parse(
+        await fs.readFile(path.join(actorDir, '.actor', 'input_schema.json'), 'utf8'),
+      );
+      const propValues = Object.values(inputSchema.properties ?? {}) as Array<Record<string, any>>;
+      const hasSampleInput = propValues.some(
+        (p) => [p.prefill, p.default].some((sample) => Array.isArray(sample) && sample.length > 0),
+      );
+      expect(hasSampleInput).toBe(true);
+      for (const prop of propValues) {
+        expect(typeof prop.title).toBe('string');
+        expect(prop.title.length).toBeGreaterThan(0);
+        expect(typeof prop.description).toBe('string');
+        expect(prop.description.length).toBeGreaterThan(0);
+      }
+
+      // 6. Web One-Click Cloud Upload collector packs all required files & excludes node_modules / sourcemaps
+      const cloudSourceFiles = await collectActorSourceFiles(actorDir);
+      const fileNames = cloudSourceFiles.map((f) => f.name);
+      expect(fileNames).toContain('.actor/actor.json');
+      expect(fileNames).toContain('.actor/input_schema.json');
+      expect(fileNames).toContain('.actor/output_schema.json');
+      expect(fileNames).toContain('.actor/dataset_schema.json');
+      expect(fileNames).toContain('Dockerfile');
+      expect(fileNames).toContain('package.json');
+      expect(fileNames).toContain('README.md');
+      expect(fileNames).toContain('dist/main.js');
+      expect(fileNames.some((n) => n.includes('node_modules'))).toBe(false);
+      expect(fileNames.some((n) => n.endsWith('.map'))).toBe(false);
+    });
+  }
+
+  it('uses the documented CLI event and price instead of silently applying defaults', async () => {
+    const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'apify-cli-test-'));
+    try {
+      const cliDir = path.join(tempRoot, 'tools/create-actor/src');
+      await fs.cp(path.join(repoRoot, 'tools/create-actor/src'), cliDir, { recursive: true });
+      await fs.writeFile(path.join(tempRoot, 'package.json'), '{"type":"module"}');
+      await promisify(execFile)(process.execPath, [
+        '--import', 'tsx', path.join(cliDir, 'cli.ts'), 'test-actor',
+        '--event', 'row-verified', '--price', '2.5',
+      ], { cwd: repoRoot });
+      const main = await fs.readFile(path.join(tempRoot, 'actors/test-actor/src/main.ts'), 'utf8');
+      expect(main).toContain("'row-verified'");
+      expect(main).toContain('priceUsd: 0.0025');
+      for (const options of [{ pricePerThousandUsd: NaN }, { pricePerThousandUsd: -1 }, { eventName: 'apify-actor-start' }]) {
+        await expect(scaffoldActor({ ...options, rootDir: tempRoot, slug: 'invalid-input' })).rejects.toThrow();
+      }
+      expect(await fs.readdir(path.join(tempRoot, 'actors'))).toEqual(['test-actor']);
+    } finally {
+      await fs.rm(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('scaffolds a standalone Actor that compiles against the shared core', async () => {
+    const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'apify-factory-test-'));
+    try {
+      const { actorDir, filesCreated } = await scaffoldActor({
+        slug: 'trustpilot-reviews-extractor',
+        rootDir: tempRoot,
+        pricePerThousandUsd: 2.5,
+      });
+
+      expect(filesCreated).toContain('.actor/actor.json');
+      expect(filesCreated).toContain('.actor/input_schema.json');
+      expect(filesCreated).toContain('.actor/output_schema.json');
+      expect(filesCreated).toContain('.actor/dataset_schema.json');
+      expect(filesCreated).toContain('Dockerfile');
+      expect(filesCreated).toContain('README.md');
+
+      const generatedPkg = JSON.parse(
+        await fs.readFile(path.join(actorDir, 'package.json'), 'utf8'),
+      );
+      expect(Object.keys(generatedPkg.dependencies)).not.toContain('@factory/actor-core');
+
+      const generatedActorJson = JSON.parse(
+        await fs.readFile(path.join(actorDir, '.actor', 'actor.json'), 'utf8'),
+      );
+      expect(generatedActorJson.usesStandbyMode).toBe(true);
+      expect(generatedActorJson.webServerMcpPath).toBe('/mcp');
+
+      await fs.copyFile(path.join(repoRoot, 'tsconfig.base.json'), path.join(tempRoot, 'tsconfig.base.json'));
+      await fs.cp(path.join(repoRoot, 'packages/actor-core/src'), path.join(tempRoot, 'packages/actor-core/src'), { recursive: true });
+      await fs.symlink(path.join(repoRoot, 'node_modules'), path.join(tempRoot, 'node_modules'), 'junction');
+      const compiler = path.join(repoRoot, 'node_modules/typescript/bin/tsc');
+      await promisify(execFile)(process.execPath, [compiler, '--noEmit', '-p', path.join(actorDir, 'tsconfig.json')]);
+    } finally {
+      await fs.rm(tempRoot, { recursive: true, force: true });
+    }
+  });
+});

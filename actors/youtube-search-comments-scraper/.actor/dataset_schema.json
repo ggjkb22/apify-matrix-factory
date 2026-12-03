@@ -1,0 +1,39 @@
+{
+  "actorSpecification": 1,
+  "fields": {
+    "type": "object",
+    "properties": {
+      "recordType": { "type": "string", "title": "Type" },
+      "videoId": { "type": "string", "title": "Video ID" },
+      "title": { "type": "string", "title": "Title" },
+      "channelName": { "type": "string", "title": "Channel / Author" },
+      "viewCountText": { "type": ["string", "null"], "title": "Views" },
+      "text": { "type": "string", "title": "Comment Text" },
+      "likeCountText": { "type": ["string", "null"], "title": "Likes" },
+      "publishedTimeText": { "type": ["string", "null"], "title": "Published" },
+      "videoUrl": { "type": "string", "title": "Video Link" }
+    }
+  },
+  "views": {
+    "overview": {
+      "title": "YouTube Search & Comments",
+      "transformation": {
+        "fields": ["recordType", "videoId", "title", "channelName", "viewCountText", "text", "likeCountText", "publishedTimeText", "videoUrl"]
+      },
+      "display": {
+        "component": "table",
+        "properties": {
+          "recordType": { "label": "Type", "format": "text" },
+          "videoId": { "label": "Video ID", "format": "text" },
+          "title": { "label": "Video Title", "format": "text" },
+          "channelName": { "label": "Channel / Author", "format": "text" },
+          "viewCountText": { "label": "Views", "format": "text" },
+          "text": { "label": "Comment", "format": "text" },
+          "likeCountText": { "label": "Likes", "format": "text" },
+          "publishedTimeText": { "label": "Published", "format": "text" },
+          "videoUrl": { "label": "URL", "format": "link" }
+        }
+      }
+    }
+  }
+}

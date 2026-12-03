@@ -1,0 +1,16 @@
+{
+  "actorSpecification": 1,
+  "name": "website-contact-email-scraper",
+  "title": "Website Contact, Email, Social & Tech Stack Scraper (+ MCP)",
+  "description": "Fast pure-HTTP B2B lead enrichment: extract verified business emails, phone numbers, LinkedIn/X/Instagram/Facebook/TikTok links, and tech stack from any list of company domains + Standby MCP Server.",
+  "version": "1.0",
+  "buildTag": "latest",
+  "usesStandbyMode": true,
+  "webServerMcpPath": "/mcp",
+  "inputSchema": "./input_schema.json",
+  "outputSchema": "./output_schema.json",
+  "dockerfile": "../Dockerfile",
+  "storages": {
+    "dataset": "./dataset_schema.json"
+  }
+}

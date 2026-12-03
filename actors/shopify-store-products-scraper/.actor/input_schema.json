@@ -1,0 +1,49 @@
+{
+  "title": "Shopify Store Products Scraper Input",
+  "type": "object",
+  "schemaVersion": 1,
+  "properties": {
+    "storeUrls": {
+      "title": "Shopify Store Domains or URLs",
+      "type": "array",
+      "description": "Enter one or more public Shopify stores (e.g., allbirds.com, gymshark.com). Pre-filled so clicking Start works immediately.",
+      "editor": "stringList",
+      "default": ["https://www.allbirds.com"],
+      "prefill": ["https://www.allbirds.com"]
+    },
+    "collectionHandle": {
+      "title": "Collection Handle (Optional)",
+      "type": "string",
+      "description": "Filter by Shopify collection slug (e.g., best-sellers).",
+      "editor": "textfield"
+    },
+    "maxProductsPerStore": {
+      "title": "Max Products Per Store",
+      "type": "integer",
+      "description": "Maximum number of Shopify products to collect per store domain.",
+      "default": 25,
+      "prefill": 25,
+      "minimum": 1,
+      "maximum": 2000
+    },
+    "onlyInStock": {
+      "title": "Only In-Stock Products",
+      "type": "boolean",
+      "description": "When enabled, returns only products that have at least one variant currently in stock.",
+      "default": false
+    },
+    "maxTotalChargeUsd": {
+      "title": "Max Total Charge (USD Cap)",
+      "type": "number",
+      "description": "Optional hard spend cap in USD. Execution stops cleanly once this budget limit is reached.",
+      "minimum": 0.01,
+      "sectionCaption": "Cost Control & Proxy Settings"
+    },
+    "proxyConfiguration": {
+      "title": "Proxy Configuration (Optional)",
+      "type": "object",
+      "description": "Works out-of-the-box with $0 direct Shopify JSON requests. Optional proxy override.",
+      "editor": "proxy"
+    }
+  }
+}

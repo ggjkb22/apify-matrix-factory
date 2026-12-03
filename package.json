@@ -1,0 +1,44 @@
+{
+  "name": "apify-matrix-factory",
+  "version": "1.0.0",
+  "private": true,
+  "description": "High-margin Apify Pay-Per-Event (PPE) commercial data scraping & Standby MCP matrix monorepo factory",
+  "type": "module",
+  "engines": {
+    "node": "^20.19.0 || >=22.12.0"
+  },
+  "workspaces": [
+    "packages/*",
+    "tools/*",
+    "actors/*"
+  ],
+  "scripts": {
+    "build": "npm run build --workspaces --if-present",
+    "build:core": "npm run build -w @factory/actor-core",
+    "web": "tsx tools/web-console/src/server.ts",
+    "radar": "tsx tools/market-radar/src/cli.ts",
+    "create-actor": "tsx tools/create-actor/src/cli.ts",
+    "generate-icons": "tsx scripts/generate-icons.ts",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:live": "tsx scripts/smoke-live.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@resvg/resvg-js": "^2.6.2",
+    "@types/node": "^20.17.0",
+    "tsup": "^8.4.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2",
+    "vitest": "4.1.12"
+  },
+  "overrides": {
+    "@crawlee/core@3.18.2": {
+      "minimatch": "11.0.10"
+    },
+    "get-uri@6.0.5": {
+      "basic-ftp": "6.2.6"
+    },
+    "esbuild": "0.28.2"
+  }
+}

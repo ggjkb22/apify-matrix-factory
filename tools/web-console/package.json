@@ -1,0 +1,13 @@
+{
+  "name": "@factory/web-console",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Visual Web Control Center for Apify Matrix Factory (Market Radar, Live Playground, Scaffolder & Publish Guide)",
+  "type": "module",
+  "scripts": {
+    "start": "tsx src/server.ts"
+  },
+  "dependencies": {
+    "got-scraping": "^4.2.0"
+  }
+}

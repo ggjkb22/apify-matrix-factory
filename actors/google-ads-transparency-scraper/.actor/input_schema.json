@@ -1,0 +1,69 @@
+{
+  "title": "Google Ads Transparency Scraper Input",
+  "type": "object",
+  "schemaVersion": 1,
+  "properties": {
+    "domains": {
+      "title": "Advertiser Domains",
+      "type": "array",
+      "description": "Competitor domains to extract live Google Ads creatives for (e.g., shopify.com, monday.com, hubspot.com). Pre-filled so clicking Start works immediately!",
+      "editor": "stringList",
+      "prefill": ["shopify.com", "monday.com"]
+    },
+    "advertiserNames": {
+      "title": "Advertiser Names (Optional)",
+      "type": "array",
+      "description": "Search by brand or legal advertiser name (automatically resolved via Google Ads Transparency SearchSuggestions).",
+      "editor": "stringList"
+    },
+    "advertiserIds": {
+      "title": "Google Advertiser IDs (Optional)",
+      "type": "array",
+      "description": "Exact Google Ads Transparency Advertiser IDs starting with AR (e.g., AR01625195283841286145).",
+      "editor": "stringList"
+    },
+    "region": {
+      "title": "Target Country / Region",
+      "type": "string",
+      "description": "Select a supported market or ALL for worldwide ads.",
+      "enum": ["ALL", "US", "GB", "UK", "CA", "AU", "DE", "FR", "ES", "IT", "NL", "SE", "CH", "PL", "BR", "MX", "AR", "IN", "JP", "KR", "SG", "HK", "TW", "AE", "IL", "ZA", "NZ"],
+      "default": "US",
+      "prefill": "US"
+    },
+    "adFormat": {
+      "title": "Ad Creative Format",
+      "type": "string",
+      "description": "Filter ads by creative format.",
+      "enum": ["ALL", "TEXT", "IMAGE", "VIDEO"],
+      "default": "ALL"
+    },
+    "maxAdsPerTarget": {
+      "title": "Max Ads Per Target",
+      "type": "integer",
+      "description": "Maximum number of verified active ads to scrape per domain or advertiser.",
+      "default": 15,
+      "prefill": 15,
+      "minimum": 1,
+      "maximum": 2000
+    },
+    "enrichDetails": {
+      "title": "Enrich Ad Copy, YouTube Video Links & Regional Impressions",
+      "type": "boolean",
+      "description": "Enable deep per-creative lookup (extracts headline, ad copy, YouTube ad video ID, legal entity, and per-country impression lower bounds). Triggers optional ad-detail-enriched event.",
+      "default": false
+    },
+    "maxTotalChargeUsd": {
+      "title": "Max Total Charge (USD Budget Cap)",
+      "type": "number",
+      "description": "Optional hard spend cap in USD. Execution stops cleanly as soon as this limit is reached.",
+      "minimum": 0.01,
+      "sectionCaption": "Cost Control & Proxy Settings"
+    },
+    "proxyConfiguration": {
+      "title": "Proxy Configuration (Optional)",
+      "type": "object",
+      "description": "Works out-of-the-box with $0 direct HTTP/2 requests. Optional datacenter proxy fallback.",
+      "editor": "proxy"
+    }
+  }
+}

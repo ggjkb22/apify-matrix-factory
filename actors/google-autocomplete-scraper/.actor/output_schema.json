@@ -1,0 +1,18 @@
+{
+  "$schema": "https://apify.com/schemas/v1/output.ide.json",
+  "actorOutputSchemaVersion": 1,
+  "title": "Google Autocomplete Keywords Output",
+  "description": "Deduplicated Google, YouTube, News, and Shopping autocomplete long-tail SEO keyword suggestions.",
+  "properties": {
+    "results": {
+      "type": "string",
+      "title": "Expanded Keywords (Full JSON)",
+      "template": "{{links.apiDefaultDatasetUrl}}/items"
+    },
+    "overview": {
+      "type": "string",
+      "title": "Keywords Overview Table",
+      "template": "{{links.apiDefaultDatasetUrl}}/items?view=overview"
+    }
+  }
+}

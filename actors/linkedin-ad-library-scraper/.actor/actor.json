@@ -1,0 +1,16 @@
+{
+  "actorSpecification": 1,
+  "name": "linkedin-ad-library-scraper",
+  "title": "LinkedIn Ad Library B2B Ads Scraper (No Cookies + MCP)",
+  "description": "Extract B2B competitor ads, full ad copy, advertiser names, paid-for-by disclosures, preview images, and detail links from LinkedIn Ad Library via pure HTTP (no login) + Standby MCP.",
+  "version": "1.0",
+  "buildTag": "latest",
+  "usesStandbyMode": true,
+  "webServerMcpPath": "/mcp",
+  "inputSchema": "./input_schema.json",
+  "outputSchema": "./output_schema.json",
+  "dockerfile": "../Dockerfile",
+  "storages": {
+    "dataset": "./dataset_schema.json"
+  }
+}

@@ -1,0 +1,155 @@
+name: Daily Live Canary & Matrix Health Check
+
+on:
+  schedule:
+    # Runs every day at 02:15 UTC (10:15 Beijing Time) to catch upstream DOM/API changes before users notice
+    - cron: '15 2 * * *'
+  workflow_dispatch:
+    inputs:
+      trigger_apify_cloud_canary:
+        description: 'Also trigger $0.01 max-budget canary runs on deployed Apify Cloud Actors'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  unit-and-bundle-check:
+    name: Build, Bundle Isolation & Unit Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build core & standalone Actor bundles
+        run: npm run build
+
+      - name: Typecheck entire monorepo
+        run: npm run typecheck
+
+      - name: Run Vitest unit & bundle integrity suite
+        run: npm test
+
+  live-canary-smoke:
+    name: Real-Network Upstream Canary Smoke Test
+    needs: unit-and-bundle-check
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies & build
+        id: prepare
+        run: npm ci && npm run build
+
+      - name: Execute live upstream canary verification (<$0.01 / $0 direct HTTP)
+        run: npm run test:live
+
+      - name: Optional Apify Cloud $0.01 PPE Canary Trigger
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && (github.event_name == 'schedule' || inputs.trigger_apify_cloud_canary == 'true') }}
+        env:
+          APIFY_API_TOKEN: ${{ secrets.APIFY_API_TOKEN }}
+          APIFY_USERNAME: ${{ secrets.APIFY_USERNAME }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$APIFY_API_TOKEN" || -z "$APIFY_USERNAME" ]]; then
+            if [[ "${{ inputs.trigger_apify_cloud_canary }}" == 'true' ]]; then
+              echo "::error::Configure APIFY_API_TOKEN and APIFY_USERNAME to run the cloud canary"
+              exit 1
+            fi
+            echo "Cloud canary skipped (credentials not configured)"
+            exit 0
+          fi
+          ACTORS=(
+            google-ads-transparency-scraper
+            youtube-transcript-extractor
+            apple-app-store-scraper
+            google-news-rss-scraper
+            shopify-store-products-scraper
+            website-contact-email-scraper
+            google-play-store-scraper
+            youtube-search-comments-scraper
+            google-autocomplete-scraper
+            ats-tech-jobs-scraper
+            email-verifier-validator
+            youtube-channel-videos-scraper
+            linkedin-ad-library-scraper
+            website-markdown-rag-scraper
+          )
+          api=https://api.apify.com/v2
+          auth=(-H "Authorization: Bearer ${APIFY_API_TOKEN}")
+          failed=0
+          for slug in "${ACTORS[@]}"; do
+            echo "Checking ${slug} with a 0.01 USD per-run cap"
+            if ! run=$(curl -fsS --max-time 80 -X POST "${auth[@]}" -H "Content-Type: application/json" \
+              -d '{}' "${api}/acts/${APIFY_USERNAME}~${slug}/runs?waitForFinish=60&timeout=120&maxTotalChargeUsd=0.01"); then
+              echo "::error::Could not confirm run creation for ${slug}"
+              failed=1
+              continue
+            fi
+            id=$(jq -er '.data.id' <<< "$run")
+            for poll in 1 2; do
+              status=$(jq -r '.data.status' <<< "$run")
+              case "$status" in READY|RUNNING|TIMING-OUT|ABORTING) ;; *) break ;; esac
+              if ! run=$(curl -fsS --max-time 75 "${auth[@]}" "${api}/actor-runs/${id}?waitForFinish=60"); then
+                echo "::error::Could not confirm status for ${slug} run ${id}"
+                failed=1
+                break
+              fi
+            done
+            if [[ $(jq -r '.data.status' <<< "$run") != SUCCEEDED ]]; then
+              echo "::error::Unsuccessful or incomplete run for ${slug} (${id})"
+              failed=1
+              continue
+            fi
+            dataset=$(jq -er '.data.defaultDatasetId' <<< "$run")
+            if ! curl -fsS --max-time 30 "${auth[@]}" "${api}/datasets/${dataset}/items?limit=1" | jq -e 'type == "array" and length == 1' >/dev/null; then
+              echo "::error::No verified dataset output for ${slug} (${id})"
+              failed=1
+            fi
+          done
+          exit "$failed"
+
+  alert:
+    needs: [unit-and-bundle-check, live-canary-smoke]
+    if: always() && (needs.unit-and-bundle-check.result == 'failure' || needs.live-canary-smoke.result == 'failure')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send failure alert
+        env:
+          WEBHOOK_URL: ${{ secrets.CANARY_ALERT_WEBHOOK_URL }}
+        run: |
+          set -euo pipefail
+          [[ -n "$WEBHOOK_URL" ]] || exit 0
+          message="Apify matrix check failed in ${GITHUB_REPOSITORY}: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          case "$WEBHOOK_URL" in
+            https://open.feishu.cn/*|https://open.larksuite.com/*) format='{msg_type:"text",content:{text:$message}}' ;;
+            https://oapi.dingtalk.com/*) format='{msgtype:"text",text:{content:$message}}' ;;
+            https://discord.com/*|https://discordapp.com/*) format='{content:$message}' ;;
+            *) format='{text:$message}' ;;
+          esac
+          jq -n --arg message "$message" "$format" | curl -fsS --max-time 20 -o /dev/null \
+            -H 'Content-Type: application/json' --data-binary @- "$WEBHOOK_URL"

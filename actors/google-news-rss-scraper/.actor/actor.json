@@ -1,0 +1,16 @@
+{
+  "actorSpecification": 1,
+  "name": "google-news-rss-scraper",
+  "title": "Google News Real-Time Scraper & AI Monitor (Fast + MCP)",
+  "description": "Fast, pure-HTTP Google News scraper for real-time keyword, brand, competitor, and market news monitoring with 1h/1d/7d/30d filters, deduplication, and Standby MCP Server.",
+  "version": "1.0",
+  "buildTag": "latest",
+  "usesStandbyMode": true,
+  "webServerMcpPath": "/mcp",
+  "inputSchema": "./input_schema.json",
+  "outputSchema": "./output_schema.json",
+  "dockerfile": "../Dockerfile",
+  "storages": {
+    "dataset": "./dataset_schema.json"
+  }
+}

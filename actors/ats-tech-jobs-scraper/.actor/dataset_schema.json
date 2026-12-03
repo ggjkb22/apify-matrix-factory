@@ -1,0 +1,39 @@
+{
+  "actorSpecification": 1,
+  "fields": {
+    "type": "object",
+    "properties": {
+      "atsProvider": { "type": "string", "title": "ATS" },
+      "companySlug": { "type": "string", "title": "Company" },
+      "title": { "type": "string", "title": "Job Title" },
+      "department": { "type": "string", "title": "Department" },
+      "location": { "type": "string", "title": "Location" },
+      "isRemote": { "type": "boolean", "title": "Remote" },
+      "employmentType": { "type": "string", "title": "Type" },
+      "updatedAt": { "type": ["string", "null"], "title": "Posted / Updated" },
+      "applyUrl": { "type": "string", "title": "Apply Link" }
+    }
+  },
+  "views": {
+    "overview": {
+      "title": "Tech Job Postings",
+      "transformation": {
+        "fields": ["atsProvider", "companySlug", "title", "department", "location", "isRemote", "employmentType", "updatedAt", "applyUrl"]
+      },
+      "display": {
+        "component": "table",
+        "properties": {
+          "atsProvider": { "label": "ATS", "format": "text" },
+          "companySlug": { "label": "Company", "format": "text" },
+          "title": { "label": "Job Title", "format": "text" },
+          "department": { "label": "Department", "format": "text" },
+          "location": { "label": "Location", "format": "text" },
+          "isRemote": { "label": "Remote", "format": "boolean" },
+          "employmentType": { "label": "Employment", "format": "text" },
+          "updatedAt": { "label": "Updated", "format": "date" },
+          "applyUrl": { "label": "Apply", "format": "link" }
+        }
+      }
+    }
+  }
+}

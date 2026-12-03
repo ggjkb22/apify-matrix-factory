@@ -1,0 +1,16 @@
+{
+  "actorSpecification": 1,
+  "name": "youtube-search-comments-scraper",
+  "title": "YouTube Search & Comments Scraper (Fast Innertube + MCP)",
+  "description": "Fast pure-HTTP YouTube keyword video search and paginated video comments extractor (views, channel info, publish dates, comment authors, likes, and reply counts) + Standby MCP Server.",
+  "version": "1.0",
+  "buildTag": "latest",
+  "usesStandbyMode": true,
+  "webServerMcpPath": "/mcp",
+  "inputSchema": "./input_schema.json",
+  "outputSchema": "./output_schema.json",
+  "dockerfile": "../Dockerfile",
+  "storages": {
+    "dataset": "./dataset_schema.json"
+  }
+}

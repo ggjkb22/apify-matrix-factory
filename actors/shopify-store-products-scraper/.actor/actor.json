@@ -1,0 +1,16 @@
+{
+  "actorSpecification": 1,
+  "name": "shopify-store-products-scraper",
+  "title": "Shopify Store Products, Prices & Stock Scraper (Fast + MCP)",
+  "description": "Scrape full product catalogs, SKU variants, min/max prices, discount percentages, inventory status, and images from any public Shopify store via pure HTTP + Standby MCP Server.",
+  "version": "1.0",
+  "buildTag": "latest",
+  "usesStandbyMode": true,
+  "webServerMcpPath": "/mcp",
+  "inputSchema": "./input_schema.json",
+  "outputSchema": "./output_schema.json",
+  "dockerfile": "../Dockerfile",
+  "storages": {
+    "dataset": "./dataset_schema.json"
+  }
+}

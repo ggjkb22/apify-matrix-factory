@@ -1,0 +1,16 @@
+{
+  "actorSpecification": 1,
+  "name": "email-verifier-validator",
+  "title": "Bulk Email Verifier & MX/SPF/DMARC Validator (+ MCP)",
+  "description": "Fast bulk email verification via live DNS-over-HTTPS MX, SPF & DMARC checks, disposable domain detection, role/free email flags, typo suggestions, and 0–100 deliverability scoring + Standby MCP Server.",
+  "version": "1.0",
+  "buildTag": "latest",
+  "usesStandbyMode": true,
+  "webServerMcpPath": "/mcp",
+  "inputSchema": "./input_schema.json",
+  "outputSchema": "./output_schema.json",
+  "dockerfile": "../Dockerfile",
+  "storages": {
+    "dataset": "./dataset_schema.json"
+  }
+}

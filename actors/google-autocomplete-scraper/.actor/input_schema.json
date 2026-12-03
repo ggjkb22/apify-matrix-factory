@@ -1,0 +1,67 @@
+{
+  "title": "Google Autocomplete Keyword Expander Input",
+  "type": "object",
+  "schemaVersion": 1,
+  "properties": {
+    "seedKeywords": {
+      "title": "Seed Keywords",
+      "type": "array",
+      "description": "Base SEO keywords or topics to expand via Google Autocomplete. Pre-filled so clicking Start works immediately.",
+      "editor": "stringList",
+      "default": ["ai agent", "shopify"],
+      "prefill": ["ai agent", "shopify"]
+    },
+    "expansionMode": {
+      "title": "Expansion Mode",
+      "type": "string",
+      "description": "NONE = base keyword only; QUESTIONS = adds how/what/why/best/vs/for modifiers; ALPHABET_AZ = adds a..z suffixes; BOTH = questions + a..z.",
+      "enum": ["NONE", "QUESTIONS", "ALPHABET_AZ", "BOTH"],
+      "default": "QUESTIONS"
+    },
+    "source": {
+      "title": "Suggestion Engine",
+      "type": "string",
+      "description": "Choose Google Web Search, YouTube Search, Google News, or Google Shopping suggestions.",
+      "enum": ["web", "youtube", "news", "shopping"],
+      "default": "web"
+    },
+    "country": {
+      "title": "Country Code",
+      "type": "string",
+      "description": "2-letter ISO country code (US, GB, DE, FR, JP, CA, AU, BR...).",
+      "editor": "textfield",
+      "default": "US",
+      "prefill": "US"
+    },
+    "language": {
+      "title": "Language Code",
+      "type": "string",
+      "description": "Language code (en, es, de, fr, ja, pt, zh-CN...).",
+      "editor": "textfield",
+      "default": "en",
+      "prefill": "en"
+    },
+    "maxSuggestionsPerSeed": {
+      "title": "Max Deduplicated Keywords Per Seed",
+      "type": "integer",
+      "description": "Maximum number of unique autocomplete suggestions to return per seed keyword.",
+      "default": 30,
+      "prefill": 30,
+      "minimum": 1,
+      "maximum": 500
+    },
+    "maxTotalChargeUsd": {
+      "title": "Max Total Charge (USD Cap)",
+      "type": "number",
+      "description": "Optional hard spend ceiling in USD. Stops cleanly when budget is reached.",
+      "minimum": 0.01,
+      "sectionCaption": "Cost Control & Proxy Settings"
+    },
+    "proxyConfiguration": {
+      "title": "Proxy Configuration (Optional)",
+      "type": "object",
+      "description": "Works out-of-the-box with $0 direct HTTP JSON requests. Optional proxy override.",
+      "editor": "proxy"
+    }
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "actorSpecification": 1,
+  "name": "google-play-store-scraper",
+  "title": "Google Play Store & Reviews Scraper (Android ASO + MCP)",
+  "description": "Fast pure-HTTP Google Play Store scraper: extract Android app metadata, ratings, install counts, ASO keyword rankings, and paginated 1–5 star customer reviews with developer replies + Standby MCP Server.",
+  "version": "1.0",
+  "buildTag": "latest",
+  "usesStandbyMode": true,
+  "webServerMcpPath": "/mcp",
+  "inputSchema": "./input_schema.json",
+  "outputSchema": "./output_schema.json",
+  "dockerfile": "../Dockerfile",
+  "storages": {
+    "dataset": "./dataset_schema.json"
+  }
+}

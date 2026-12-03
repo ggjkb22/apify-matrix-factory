@@ -1,0 +1,59 @@
+{
+  "title": "YouTube & Shorts Transcript Extractor Input",
+  "type": "object",
+  "schemaVersion": 1,
+  "properties": {
+    "videoUrls": {
+      "title": "YouTube Video / Shorts URLs or IDs",
+      "type": "array",
+      "description": "Batch of YouTube watch links, Shorts links, youtu.be links, or 11-character video IDs. Pre-filled so clicking Start works immediately!",
+      "editor": "stringList",
+      "default": [
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+      ],
+      "prefill": [
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+      ]
+    },
+    "preferredLanguage": {
+      "title": "Preferred Subtitle Language",
+      "type": "string",
+      "description": "ISO language code (e.g., en, es, zh-Hans, ja, de, fr) or auto. Human subtitles are prioritized over auto-generated ASR.",
+      "editor": "textfield",
+      "default": "en",
+      "prefill": "en"
+    },
+    "fallbackToAnyLanguage": {
+      "title": "Fallback to Available Track",
+      "type": "boolean",
+      "description": "If preferredLanguage is not available, fall back to the video's primary available subtitle language.",
+      "default": true
+    },
+    "translateToLanguage": {
+      "title": "Auto-Translate Into Language (Optional)",
+      "type": "string",
+      "description": "Optional target language code (e.g., zh-Hans, en, es) to translate translatable subtitle tracks into.",
+      "editor": "textfield"
+    },
+    "includeSegments": {
+      "title": "Include Millisecond Timestamp Segments",
+      "type": "boolean",
+      "description": "Return detailed millisecond-level segments array in addition to clean merged fullText (disable to shrink LLM context payloads).",
+      "default": true
+    },
+    "maxTotalChargeUsd": {
+      "title": "Max Total Charge (USD Budget Cap)",
+      "type": "number",
+      "description": "Optional hard spend cap in USD. Execution stops cleanly once reached.",
+      "minimum": 0.01,
+      "sectionCaption": "Cost Control & Proxy Settings"
+    },
+    "proxyConfiguration": {
+      "title": "Proxy Configuration (Optional)",
+      "type": "object",
+      "description": "Pure HTTP (<15KB/video) works with direct or low-cost datacenter proxies — no video stream is ever downloaded.",
+      "editor": "proxy"
+    }
+  },
+  "required": ["videoUrls"]
+}

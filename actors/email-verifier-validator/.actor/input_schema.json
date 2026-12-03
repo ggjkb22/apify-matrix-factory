@@ -1,0 +1,50 @@
+{
+  "title": "Bulk Email Verifier & Deliverability Validator Input",
+  "type": "object",
+  "schemaVersion": 1,
+  "properties": {
+    "emails": {
+      "title": "Email Addresses to Verify",
+      "type": "array",
+      "description": "List of email addresses to validate against syntax, disposable lists, and live DNS MX/SPF/DMARC records. Pre-filled so clicking Start works immediately.",
+      "editor": "stringList",
+      "prefill": [
+        "jan@apify.com",
+        "hello@apify.com",
+        "demo@mailinator.com",
+        "contact@gmial.com"
+      ]
+    },
+    "bulkEmailsText": {
+      "title": "Bulk CSV / Paste Emails (Optional)",
+      "type": "string",
+      "description": "Paste raw CSV rows, spreadsheet columns, or multi-line text containing email addresses. Automatically extracted and deduplicated so duplicates are never double-charged.",
+      "editor": "textarea"
+    },
+    "checkSpfDmarc": {
+      "title": "Check Domain SPF & DMARC Records",
+      "type": "boolean",
+      "description": "Verify whether the recipient domain publishes valid SPF and DMARC DNS authentication records (improves B2B deliverability scoring).",
+      "default": true
+    },
+    "onlyDeliverable": {
+      "title": "Only Output Deliverable (Valid/Risky) Emails",
+      "type": "boolean",
+      "description": "When enabled, filters out invalid/disposable addresses and only emits & charges for deliverable addresses.",
+      "default": false
+    },
+    "maxTotalChargeUsd": {
+      "title": "Max Total Charge (USD Cap)",
+      "type": "number",
+      "description": "Optional hard spend ceiling in USD. Execution stops cleanly once this budget limit is reached.",
+      "minimum": 0.01,
+      "sectionCaption": "Cost Control & Proxy Settings"
+    },
+    "proxyConfiguration": {
+      "title": "Proxy Configuration (Optional)",
+      "type": "object",
+      "description": "Works out-of-the-box with $0 direct DNS-over-HTTPS queries. Optional proxy override.",
+      "editor": "proxy"
+    }
+  }
+}

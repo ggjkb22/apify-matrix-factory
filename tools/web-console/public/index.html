@@ -1,0 +1,382 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Apify 矩阵工作台 · Matrix Workbench</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <header class="app-header">
+      <div class="header-inner">
+        <div class="brand-group">
+          <div class="brand-mark">AF</div>
+          <span class="brand-title">Apify 矩阵工作台</span>
+          <span class="brand-meta" id="sidebarNodeInfo">PPE 商业采集与 MCP 管理</span>
+        </div>
+
+        <div class="header-controls">
+          <div class="proxy-control">
+            <label for="proxyInput">出站代理</label>
+            <input id="proxyInput" type="text" placeholder="留空直连，如 http://127.0.0.1:7890" />
+            <button id="saveProxyBtn" class="btn btn-default btn-xs">测速</button>
+            <span id="proxyStatusTag" class="tag"><span class="tag-dot"></span>检测中</span>
+          </div>
+
+          <div class="header-divider"></div>
+
+          <div class="proxy-control">
+            <span id="apifyAuthTag" class="tag"><span class="tag-dot"></span>Apify 未登录</span>
+            <button id="openAuthModalBtn" class="btn btn-primary btn-xs">登录 Apify</button>
+          </div>
+        </div>
+      </div>
+
+      <nav class="subnav">
+        <button class="nav-item active" data-view="matrix">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+          项目矩阵与发布
+        </button>
+        <button class="nav-item" data-view="debugger">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+          实网采集调试
+        </button>
+        <button class="nav-item" data-view="radar">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          商店选品雷达
+        </button>
+        <button class="nav-item" data-view="scaffold">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+          新建 Actor 项目
+        </button>
+      </nav>
+    </header>
+
+    <main class="content">
+      <!-- VIEW 1: PROJECT MATRIX & PUBLISH GUIDE -->
+      <section id="view-matrix" class="view-panel active">
+        <div class="workflow-bar">
+          <div class="wf-step">
+            <div class="wf-index">STEP 01</div>
+            <div class="wf-title">定量选品立项</div>
+            <div class="wf-desc">在「商店选品雷达」筛选月活 ≥300、月活占累计用户 ≥35% 的 PPE 项目，查看细分词前 5 名的月活合计。</div>
+          </div>
+          <div class="wf-step">
+            <div class="wf-index">STEP 02</div>
+            <div class="wf-title">实网调试与核算毛利</div>
+            <div class="wf-desc">在「实网采集调试」在线验证抓取结果、单条流量消耗（KB）及预估净利率（目标 ≥70%）。</div>
+          </div>
+          <div class="wf-step">
+            <div class="wf-index">STEP 03</div>
+            <div class="wf-title">单文件独立构建</div>
+            <div class="wf-desc">子项目自动将共享核心库内联编译至 <code>dist/main.js</code>，确保单独上传云端 Docker 构建零依赖报错。</div>
+          </div>
+          <div class="wf-step">
+            <div class="wf-index">STEP 04</div>
+            <div class="wf-title">云端部署</div>
+            <div class="wf-desc">右上角粘贴 API Token 登录账号，点击项目右侧「一键上传云端」即可自动打包部署并实时查看云端构建日志。</div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <h2>本地仓库 Actor 资产清单</h2>
+            <button id="rebuildAllBtn" class="btn btn-default btn-xs">重新编译全部项目</button>
+          </div>
+          <div id="actorsListContainer" class="actor-list"></div>
+        </div>
+      </section>
+
+      <!-- VIEW 2: LIVE DEBUGGER -->
+      <section id="view-debugger" class="view-panel">
+        <div class="segmented">
+          <button class="seg-btn active" data-dbg="ads">Google Ads 透明度检索</button>
+          <button class="seg-btn" data-dbg="yt">YouTube 字幕提取</button>
+          <button class="seg-btn" data-dbg="mcp">Standby MCP 协议联调 (/mcp)</button>
+        </div>
+
+        <!-- Debugger 1: Google Ads -->
+        <div id="dbg-ads" class="panel">
+          <div class="panel-header">
+            <h2>Google Ads Transparency Center 在投创意检索</h2>
+            <span class="tag">纯 HTTP 接口 · 免登录态</span>
+          </div>
+          <div class="panel-body">
+            <div class="preset-row">
+              <span>快速填充：</span>
+              <button class="preset-link ads-preset" data-q="shopify.com">shopify.com</button>
+              <button class="preset-link ads-preset" data-q="monday.com">monday.com</button>
+              <button class="preset-link ads-preset" data-q="notion.so">notion.so</button>
+              <button class="preset-link ads-preset" data-q="AR01625195283841286145">AR01625195283841286145</button>
+            </div>
+            <div class="form-grid">
+              <div class="field" style="flex: 2">
+                <label>广告主域名 / 品牌名 / AR 编号</label>
+                <input id="adsQueryInput" type="text" value="shopify.com" />
+              </div>
+              <div class="field">
+                <label>投放地区</label>
+                <select id="adsRegionInput">
+                  <option value="US" selected>US - 美国</option>
+                  <option value="GB">GB - 英国</option>
+                  <option value="DE">DE - 德国</option>
+                  <option value="CA">CA - 加拿大</option>
+                  <option value="AU">AU - 澳大利亚</option>
+                  <option value="JP">JP - 日本</option>
+                  <option value="ALL">ALL - 全球</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>广告格式</label>
+                <select id="adsFormatInput">
+                  <option value="ALL" selected>全部格式</option>
+                  <option value="TEXT">TEXT 文字</option>
+                  <option value="IMAGE">IMAGE 图片</option>
+                  <option value="VIDEO">VIDEO 视频</option>
+                </select>
+              </div>
+              <div class="field" style="max-width: 100px">
+                <label>条数上限</label>
+                <input id="adsMaxInput" type="number" value="6" min="1" max="50" />
+              </div>
+              <div class="field" style="max-width: 170px">
+                <label>深层详情解析</label>
+                <select id="adsEnrichInput">
+                  <option value="false" selected>关闭 (仅列表)</option>
+                  <option value="true">开启 (+文案/视频链接)</option>
+                </select>
+              </div>
+              <button id="runAdsBtn" class="btn btn-primary">执行检索</button>
+            </div>
+
+            <div id="adsStatusArea"></div>
+            <div id="adsKpiArea"></div>
+            <div id="adsOutputArea"></div>
+          </div>
+        </div>
+
+        <!-- Debugger 2: YouTube Transcript -->
+        <div id="dbg-yt" class="panel" style="display: none">
+          <div class="panel-header">
+            <h2>YouTube & Shorts 多语言字幕与时间轴提取</h2>
+            <span class="tag">FieldMask 裁剪 · 单视频 &lt;15KB</span>
+          </div>
+          <div class="panel-body">
+            <div class="preset-row">
+              <span>测试样例：</span>
+              <button class="preset-link yt-preset" data-url="https://www.youtube.com/watch?v=dQw4w9WgXcQ" data-lang="en">标准视频 (英文人工字幕)</button>
+              <button class="preset-link yt-preset" data-url="https://www.youtube.com/shorts/dQw4w9WgXcQ" data-lang="es">Shorts 链接 (西语轨道)</button>
+              <button class="preset-link yt-preset" data-url="https://www.youtube.com/watch?v=dQw4w9WgXcQ" data-lang="ja">多语言切换 (日语轨道)</button>
+              <button class="preset-link yt-preset" data-url="https://www.youtube.com/watch?v=___________" data-lang="en">无效链接 (验证免扣费门禁)</button>
+            </div>
+            <div class="form-grid">
+              <div class="field" style="flex: 3">
+                <label>视频链接、Shorts 链接或 11 位 ID（支持换行输入多条）</label>
+                <textarea id="ytUrlsInput" rows="2">https://www.youtube.com/watch?v=dQw4w9WgXcQ</textarea>
+              </div>
+              <div class="field" style="max-width: 140px">
+                <label>首选语言代码</label>
+                <input id="ytLangInput" type="text" value="en" />
+              </div>
+              <div class="field" style="max-width: 150px">
+                <label>自动翻译目标语言</label>
+                <input id="ytTranslateInput" type="text" placeholder="选填，如 zh-Hans" />
+              </div>
+              <button id="runYtBtn" class="btn btn-primary">提取字幕</button>
+            </div>
+
+            <div id="ytStatusArea"></div>
+            <div id="ytKpiArea"></div>
+            <div id="ytOutputArea"></div>
+          </div>
+        </div>
+
+        <!-- Debugger 3: Standby MCP Tester -->
+        <div id="dbg-mcp" class="panel" style="display: none">
+          <div class="panel-header">
+            <h2>Standby Streamable HTTP MCP 服务本地联调</h2>
+            <span class="tag">验证探针与 POST /mcp JSON-RPC</span>
+          </div>
+          <div class="panel-body">
+            <div class="form-grid">
+              <div class="field">
+                <label>目标 Actor 服务</label>
+                <select id="mcpActorSelect">
+                  <option value="google-ads-transparency-scraper">google-ads-transparency-scraper (Google 广告库)</option>
+                  <option value="youtube-transcript-extractor">youtube-transcript-extractor (YouTube 字幕提取)</option>
+                  <option value="apple-app-store-scraper">apple-app-store-scraper (苹果应用商店与差评)</option>
+                  <option value="google-news-rss-scraper">google-news-rss-scraper (Google 实时新闻监控)</option>
+                  <option value="shopify-store-products-scraper">shopify-store-products-scraper (Shopify 竞品商品库)</option>
+                  <option value="website-contact-email-scraper">website-contact-email-scraper (企业网站邮箱与社媒提取)</option>
+                  <option value="google-play-store-scraper">google-play-store-scraper (Google Play 安卓商店与差评)</option>
+                  <option value="youtube-search-comments-scraper">youtube-search-comments-scraper (YouTube 搜索与评论)</option>
+                  <option value="google-autocomplete-scraper">google-autocomplete-scraper (Google 长尾词联想挖掘)</option>
+                  <option value="ats-tech-jobs-scraper">ats-tech-jobs-scraper (Greenhouse/Lever/Ashby 科技招聘)</option>
+                  <option value="email-verifier-validator">email-verifier-validator (批量邮箱 MX/SPF/DMARC 验证)</option>
+                  <option value="youtube-channel-videos-scraper">youtube-channel-videos-scraper (YouTube 频道视频与 Shorts)</option>
+                  <option value="linkedin-ad-library-scraper">linkedin-ad-library-scraper (LinkedIn B2B 竞品广告库)</option>
+                  <option value="website-markdown-rag-scraper">website-markdown-rag-scraper (网页与 Sitemap 转 LLM Markdown)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>JSON-RPC 方法</label>
+                <select id="mcpMethodSelect">
+                  <option value="tools/call" selected>tools/call (执行工具调用)</option>
+                  <option value="tools/list">tools/list (枚举可用工具)</option>
+                </select>
+              </div>
+              <div class="field" style="flex: 2">
+                <label>工具调用参数 (JSON)</label>
+                <input id="mcpArgsInput" type="text" value='{"domain":"shopify.com","region":"US","maxAds":3}' />
+              </div>
+              <button id="runMcpBtn" class="btn btn-primary">发送 MCP 请求</button>
+            </div>
+            <div id="mcpOutputArea" style="margin-top: 16px"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 3: STORE RADAR -->
+      <section id="view-radar" class="view-panel">
+        <div class="segmented">
+          <button class="seg-btn active" data-radar="breakouts">黑马项目筛选</button>
+          <button class="seg-btn" data-radar="niche">关键词需求验真</button>
+          <button class="seg-btn" data-radar="creator">对标账号剖析</button>
+        </div>
+
+        <!-- Radar 1: Breakouts -->
+        <div id="radar-breakouts" class="panel">
+          <div class="panel-header">
+            <h2>按近 30 天活跃用户筛选独立开发者 PPE 项目</h2>
+          </div>
+          <div class="panel-body">
+            <div class="form-grid">
+              <div class="field">
+                <label>扫描范围</label>
+                <select id="rbScanInput">
+                  <option value="500" selected>热门榜前 500 名</option>
+                  <option value="1000">热门榜前 1,000 名</option>
+                  <option value="2000">热门榜前 2,000 名</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>30 天最低活跃用户数</label>
+                <input id="rbMinUsers" type="number" value="300" min="20" />
+              </div>
+              <div class="field">
+                <label>最低月活占比 (30 天活跃 / 累计用户)</label>
+                <input id="rbMinFresh" type="number" value="0.35" step="0.05" min="0.05" max="1" />
+              </div>
+              <button id="runBreakoutsBtn" class="btn btn-primary">查询黑马列表</button>
+              <button id="refreshBreakoutsBtn" class="btn btn-default">强制刷新</button>
+            </div>
+            <div id="rbOutput"></div>
+          </div>
+        </div>
+
+        <!-- Radar 2: Niche -->
+        <div id="radar-niche" class="panel" style="display: none">
+          <div class="panel-header">
+            <h2>关键词相关项目的活跃度（前 5 名月活合计阈值为 150）</h2>
+          </div>
+          <div class="panel-body">
+            <div class="preset-row">
+              <span>常用词对比：</span>
+              <button class="preset-link rn-preset" data-kw="youtube transcript">youtube transcript</button>
+              <button class="preset-link rn-preset" data-kw="google ads transparency">google ads transparency</button>
+              <button class="preset-link rn-preset" data-kw="letterboxd">letterboxd</button>
+              <button class="preset-link rn-preset" data-kw="unsplash">unsplash</button>
+            </div>
+            <div class="form-grid">
+              <div class="field" style="flex: 3">
+                <label>英文搜索关键词</label>
+                <input id="rnKeywordInput" type="text" value="google ads transparency" />
+              </div>
+              <button id="runNicheBtn" class="btn btn-primary">验证关键词盘子</button>
+            </div>
+            <div id="rnOutput"></div>
+          </div>
+        </div>
+
+        <!-- Radar 3: Creator -->
+        <div id="radar-creator" class="panel" style="display: none">
+          <div class="panel-header">
+            <h2>竞争对手矩阵全量作品与爆款率统计</h2>
+          </div>
+          <div class="panel-body">
+            <div class="preset-row">
+              <span>头部矩阵账号：</span>
+              <button class="preset-link rc-preset" data-user="lergassy">lergassy</button>
+              <button class="preset-link rc-preset" data-user="johnvc">johnvc</button>
+              <button class="preset-link rc-preset" data-user="scrapesage">scrapesage</button>
+              <button class="preset-link rc-preset" data-user="memo23">memo23</button>
+            </div>
+            <div class="form-grid">
+              <div class="field" style="flex: 3">
+                <label>Apify 开发者用户名</label>
+                <input id="rcUserInput" type="text" value="lergassy" />
+              </div>
+              <button id="runCreatorBtn" class="btn btn-primary">拉取账号数据</button>
+            </div>
+            <div id="rcOutput"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 4: SCAFFOLD NEW ACTOR -->
+      <section id="view-scaffold" class="view-panel">
+        <div class="panel" style="max-width: 780px">
+          <div class="panel-header">
+            <h2>生成标准 PPE + Standby MCP 新项目骨架</h2>
+          </div>
+          <div class="panel-body">
+            <p style="color: var(--ink-muted); font-size: 12.5px; margin-bottom: 16px">
+              自动在 <code>actors/&lt;slug&gt;</code> 下创建符合 Apify v1 规范的目录结构、预填默认参数的输入表单、Dockerfile 与英文 README，并立即使用 <code>tsup</code> 内联打包独立产物 <code>dist/main.js</code>。
+            </p>
+            <div class="form-grid">
+              <div class="field" style="flex: 2">
+                <label>项目英文标识 (小写连字符 kebab-case)</label>
+                <input id="genSlugInput" type="text" placeholder="例如: trustpilot-reviews-scraper" />
+              </div>
+              <div class="field">
+                <label>主计费事件名</label>
+                <input id="genEventInput" type="text" value="item-scraped" />
+              </div>
+              <div class="field" style="max-width: 150px">
+                <label>每千条定价 (USD)</label>
+                <input id="genPriceInput" type="number" value="2.5" step="0.1" min="0.1" />
+              </div>
+              <button id="createActorBtn" class="btn btn-primary">创建并编译</button>
+            </div>
+            <div id="genOutput"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Actor Detail Inspection Drawer -->
+    <div id="actorDrawerBackdrop" class="drawer-backdrop">
+      <div class="drawer">
+        <div class="drawer-header">
+          <strong id="drawerTitle" style="font-size: 14px">项目配置详情</strong>
+          <button id="closeDrawerBtn" class="btn btn-default btn-xs">关闭</button>
+        </div>
+        <div id="drawerBody" class="drawer-body"></div>
+      </div>
+    </div>
+
+    <!-- Apify Account Login / Manage Modal -->
+    <div id="authModalBackdrop" class="modal-backdrop">
+      <div class="modal-card">
+        <div class="modal-header">
+          <strong style="font-size: 14px">连接 Apify 云端账号</strong>
+          <button id="closeAuthModalBtn" class="btn btn-default btn-xs">关闭</button>
+        </div>
+        <div class="modal-body" id="authModalBody"></div>
+      </div>
+    </div>
+
+    <div id="toast" class="toast"></div>
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

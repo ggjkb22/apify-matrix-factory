@@ -1,0 +1,243 @@
+import { z } from 'zod';
+import { defineMcpTool, withTargetDefaults, type BillingGuard, type DualModeActorDefinition } from '@factory/actor-core';
+import {
+  normalizeDomain,
+  scrapeGoogleAdsForTarget,
+  type AdFormatFilter,
+  type GoogleAdCreativeRecord,
+} from './google-ads-client.js';
+
+const inputFields = z.object({
+  domains: z
+    .array(z.string().min(1))
+    .default([])
+    .describe('Advertiser domains to search in Google Ads Transparency Center (e.g., "shopify.com", "monday.com")'),
+  advertiserNames: z
+    .array(z.string().min(1))
+    .default([])
+    .describe('Optional advertiser brand or legal names (resolved via SearchSuggestions RPC)'),
+  advertiserIds: z
+    .array(z.string().regex(/^AR\d+$/, 'Advertiser ID must start with AR followed by digits'))
+    .default([])
+    .describe('Optional exact Google Advertiser IDs (e.g., "AR01625195283841286145")'),
+  region: z
+    .string()
+    .default('US')
+    .describe('ISO country code (e.g., "US", "GB", "DE", "CA", "AU", "FR", "JP") or "ALL" for worldwide'),
+  adFormat: z
+    .enum(['ALL', 'TEXT', 'IMAGE', 'VIDEO'])
+    .default('ALL')
+    .describe('Filter creatives by format'),
+  maxAdsPerTarget: z
+    .number()
+    .int()
+    .min(1)
+    .max(2000)
+    .default(15)
+    .describe('Maximum creatives to extract per target domain/advertiser'),
+  enrichDetails: z
+    .boolean()
+    .default(false)
+    .describe('Fetch deep creative breakdown (headline, ad copy, YouTube video link, per-country impressions); triggers optional ad-detail-enriched event'),
+  maxTotalChargeUsd: z
+    .number()
+    .positive()
+    .optional()
+    .describe('Optional hard USD spend cap for this run'),
+  proxyConfiguration: z
+    .object({
+      useApifyProxy: z.boolean().optional(),
+      apifyProxyGroups: z.array(z.string()).optional(),
+      proxyUrls: z.array(z.string()).optional(),
+    })
+    .optional(),
+});
+
+export const GoogleAdsInputSchema = z.preprocess(
+  (input) => withTargetDefaults(input, ['domains', 'advertiserNames', 'advertiserIds'], {
+    domains: ['shopify.com'],
+  }),
+  inputFields,
+);
+
+export type GoogleAdsInput = z.infer<typeof GoogleAdsInputSchema>;
+
+export async function chargeDeliveredDetails(billing: BillingGuard, creative: GoogleAdCreativeRecord): Promise<void> {
+  if (creative.enrichedDetails) {
+    await billing.charge({ eventName: 'ad-detail-enriched', count: 1, payload: creative.enrichedDetails });
+  }
+}
+
+function isCreativeValid(item: GoogleAdCreativeRecord): { valid: boolean; reason?: string } {
+  if (!item.advertiserId?.startsWith('AR')) {
+    return { valid: false, reason: 'Invalid or missing advertiserId (AR...)' };
+  }
+  if (!item.creativeId?.startsWith('CR')) {
+    return { valid: false, reason: 'Invalid or missing creativeId (CR...)' };
+  }
+  if (!item.advertiserName || item.advertiserName.trim().length === 0) {
+    return { valid: false, reason: 'Missing advertiserName' };
+  }
+  if (!item.transparencyUrl?.startsWith('https://adstransparency.google.com/')) {
+    return { valid: false, reason: 'Missing canonical transparencyUrl' };
+  }
+  return { valid: true };
+}
+
+export const googleAdsActorDefinition: DualModeActorDefinition<typeof GoogleAdsInputSchema> = {
+  name: 'google-ads-transparency-scraper',
+  version: '1.0.0',
+  description:
+    'Extract verified active ads, formats (Text/Image/Video), timestamps, landing domains, and creative intelligence from Google Ads Transparency Center via pure HTTP + MCP.',
+  inputSchema: GoogleAdsInputSchema,
+  events: {
+    'ad-scraped': {
+      priceUsd: 0.002, // $2.00 / 1,000 ads on FREE tier
+      title: 'Ad Creative Scraped',
+      description: 'Charged once per verified Google Ads creative record returned.',
+      requiredFields: ['advertiserId', 'creativeId', 'advertiserName', 'transparencyUrl'],
+      validator: isCreativeValid,
+    },
+    'ad-detail-enriched': {
+      priceUsd: 0.003, // +$3.00 / 1,000 enriched creatives ($5.00/1k combined)
+      title: 'Ad Creative Detail Enriched',
+      description: 'Optional add-on charged only when enrichDetails=true returns deep creative copy/regional breakdown.',
+      validator: (detail: unknown) => {
+        if (!detail || typeof detail !== 'object') {
+          return { valid: false, reason: 'Empty enrichment object' };
+        }
+        const d = detail as Record<string, unknown>;
+        const hasUsefulData =
+          Boolean(d.legalEntityName) ||
+          Boolean(d.headline) ||
+          Boolean(d.youtubeVideoId) ||
+          (Array.isArray(d.regionalBreakdown) && d.regionalBreakdown.length > 0);
+        return hasUsefulData
+          ? { valid: true }
+          : { valid: false, reason: 'Enrichment returned no meaningful creative metadata' };
+      },
+    },
+  },
+  httpOptions: {
+    maxConcurrency: 6,
+    maxRetries: 3,
+    timeoutMs: 20_000,
+  },
+  extractProxyConfig: (input) => input.proxyConfiguration,
+  extractMaxChargeUsd: (input) => input.maxTotalChargeUsd,
+  runBatch: async ({ input, http, billing, log, isAborting }) => {
+    const targets: Array<{ query: string; type: 'domain' | 'advertiserId' | 'advertiserName' }> = [];
+
+    for (const d of input.domains) {
+      const clean = normalizeDomain(d);
+      if (clean) targets.push({ query: clean, type: 'domain' });
+    }
+    for (const id of input.advertiserIds) {
+      if (id.trim()) targets.push({ query: id.trim(), type: 'advertiserId' });
+    }
+    for (const name of input.advertiserNames) {
+      if (name.trim()) targets.push({ query: name.trim(), type: 'advertiserName' });
+    }
+
+    let totalEmitted = 0;
+    const seen = new Set<string>();
+    for (const target of targets) {
+      if (isAborting()) break;
+      log.info(
+        `[GoogleAds] Scraping ${target.type}="${target.query}" (region=${input.region}, format=${input.adFormat}, max=${input.maxAdsPerTarget}, enrich=${input.enrichDetails})`,
+      );
+
+      const creatives = await scrapeGoogleAdsForTarget(target, {
+        http,
+        billing,
+        region: input.region,
+        adFormat: input.adFormat as AdFormatFilter,
+        maxAds: input.maxAdsPerTarget,
+        enrichDetails: input.enrichDetails,
+        isAborting,
+      });
+
+      let targetPushed = 0;
+      for (const creative of creatives) {
+        if (isAborting()) break;
+        const id = `${creative.advertiserId}/${creative.creativeId}`;
+        if (seen.has(id)) continue;
+        const { pushed } = await billing.chargeAndPush(creative, {
+          eventName: 'ad-scraped',
+        });
+        if (pushed) {
+          seen.add(id);
+          await chargeDeliveredDetails(billing, creative);
+          targetPushed += 1;
+          totalEmitted += 1;
+        }
+      }
+
+      log.info(
+        `[GoogleAds] Completed ${target.type}="${target.query}" -> pushed ${targetPushed} verified creatives.`,
+      );
+    }
+
+    return { targetsProcessed: targets.length, totalCreativesEmitted: totalEmitted };
+  },
+  mcpTools: [
+    defineMcpTool({
+      requiresBudget: true,
+      name: 'search_google_ads_by_domain',
+      description:
+        'Search Google Ads Transparency Center for live competitor ads by domain (e.g. "shopify.com"), advertiser name, or AR advertiser ID. Returns verified advertiser info, creative IDs, formats (TEXT/IMAGE/VIDEO), active timestamps, target regions, and optional ad copy/video links.',
+      inputShape: {
+        domain: z
+          .string()
+          .min(1)
+          .describe('Competitor domain (e.g. "shopify.com", "monday.com"), advertiser name, or AR... ID'),
+        region: z
+          .string()
+          .default('US')
+          .describe('ISO country code such as "US", "GB", "DE", or "ALL"'),
+        adFormat: z
+          .enum(['ALL', 'TEXT', 'IMAGE', 'VIDEO'])
+          .default('ALL')
+          .describe('Creative format filter'),
+        maxAds: z
+          .number()
+          .int()
+          .min(1)
+          .max(100)
+          .default(10)
+          .describe('Maximum number of verified ads to return'),
+        enrichDetails: z
+          .boolean()
+          .default(false)
+          .describe('Set true to also fetch ad headline/copy, YouTube video ID, and regional impression breakdown'),
+      },
+      handler: async ({ args, http, billing }) => {
+        const rawQuery = args.domain.trim();
+        const searchType: 'domain' | 'advertiserId' | 'advertiserName' = /^AR\d+$/.test(rawQuery)
+          ? 'advertiserId'
+          : rawQuery.includes('.') && !rawQuery.includes(' ')
+            ? 'domain'
+            : 'advertiserName';
+
+        const creatives = await scrapeGoogleAdsForTarget(
+          { query: rawQuery, type: searchType },
+          {
+            http,
+            billing,
+            region: args.region,
+            adFormat: args.adFormat,
+            maxAds: args.maxAds,
+            enrichDetails: args.enrichDetails,
+          },
+        );
+
+        return {
+          items: creatives,
+          chargeEventName: 'ad-scraped',
+          onItemCharged: (creative) => chargeDeliveredDetails(billing, creative),
+          summaryText: `Found ${creatives.length} active Google Ads creatives for "${rawQuery}" (region: ${args.region}, format: ${args.adFormat}).`,
+        };
+      },
+    }),
+  ],
+};

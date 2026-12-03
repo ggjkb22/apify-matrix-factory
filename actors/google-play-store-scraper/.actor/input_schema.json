@@ -1,0 +1,84 @@
+{
+  "title": "Google Play Store & Reviews Scraper Input",
+  "type": "object",
+  "schemaVersion": 1,
+  "properties": {
+    "appIdsOrUrls": {
+      "title": "Google Play App URLs or Package IDs",
+      "type": "array",
+      "description": "Google Play app URLs or Android package IDs (e.g., com.instagram.android). Pre-filled so clicking Start works immediately.",
+      "editor": "stringList",
+      "prefill": ["https://play.google.com/store/apps/details?id=com.instagram.android"]
+    },
+    "searchTerms": {
+      "title": "ASO Search Keywords (Optional)",
+      "type": "array",
+      "description": "Optional Play Store search queries (e.g., 'ai note taker', 'habit tracker') to extract top ranking Android apps.",
+      "editor": "stringList"
+    },
+    "country": {
+      "title": "Country Code",
+      "type": "string",
+      "description": "2-letter ISO country code (US, GB, DE, JP, BR, IN, CA, AU...).",
+      "editor": "textfield",
+      "default": "US",
+      "prefill": "US"
+    },
+    "language": {
+      "title": "Language Code",
+      "type": "string",
+      "description": "Language code for app descriptions and reviews (en, es, de, fr, ja, pt, zh...).",
+      "editor": "textfield",
+      "default": "en",
+      "prefill": "en"
+    },
+    "includeReviews": {
+      "title": "Extract Customer Reviews",
+      "type": "boolean",
+      "description": "Fetch paginated Google Play user reviews (with star rating, thumbs up, and developer replies) for each targeted app.",
+      "default": true
+    },
+    "maxReviewsPerApp": {
+      "title": "Max Reviews Per App",
+      "type": "integer",
+      "description": "Maximum number of customer reviews to collect per targeted app (supports cursor pagination up to 2,000).",
+      "default": 25,
+      "prefill": 25,
+      "minimum": 1,
+      "maximum": 2000
+    },
+    "reviewSortBy": {
+      "title": "Review Sort Order",
+      "type": "string",
+      "description": "Sort customer reviews by newest or most relevant.",
+      "enum": ["newest", "relevant"],
+      "default": "newest"
+    },
+    "maxRating": {
+      "title": "Max Star Rating Filter (Optional)",
+      "type": "integer",
+      "description": "Set to 3 to mine only 1–3 star Android competitor pain-point reviews!",
+      "minimum": 1,
+      "maximum": 5
+    },
+    "onlyWithPainPoints": {
+      "title": "Only Actionable Pain-Point Reviews",
+      "type": "boolean",
+      "description": "When enabled, filters out generic reviews and only emits (and charges for) reviews matching product pain-point tags (crash_bug, pricing_paywall, ui_ux, etc.).",
+      "default": false
+    },
+    "maxTotalChargeUsd": {
+      "title": "Max Total Charge (USD Cap)",
+      "type": "number",
+      "description": "Optional hard spend ceiling in USD. Execution stops cleanly when limit is reached.",
+      "minimum": 0.01,
+      "sectionCaption": "Cost Control & Proxy Settings"
+    },
+    "proxyConfiguration": {
+      "title": "Proxy Configuration (Optional)",
+      "type": "object",
+      "description": "Works out-of-the-box with $0 direct HTTP requests. Optional proxy override.",
+      "editor": "proxy"
+    }
+  }
+}

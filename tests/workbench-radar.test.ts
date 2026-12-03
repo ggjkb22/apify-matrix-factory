@@ -1,0 +1,163 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import os from 'node:os';
+import type { AddressInfo } from 'node:net';
+import { gotScraping } from 'got-scraping';
+import { createWebConsoleServer, isSuccessfulDebugRpc } from '../tools/web-console/src/server.js';
+import { runRadarCli } from '../tools/market-radar/src/cli.js';
+import {
+  collectActorSourceFiles, deployActorToApifyCloud, getCloudBuildStatusAndLog,
+  saveApifyAuthFile, clearApifyAuthFile, listMyCloudActors,
+} from '../tools/web-console/src/apify-cloud.js';
+import {
+  analyzeCreatorPortfolio, analyzeNicheDemand, formatPricingSummaryZh, parseRadarFilters,
+} from '../tools/market-radar/src/analyzer.js';
+
+vi.mock('got-scraping', async (original) => ({
+  ...await original<typeof import('got-scraping')>(), gotScraping: vi.fn(),
+}));
+
+const http = vi.mocked(gotScraping);
+function reply(statusCode: number, data: unknown) {
+  return { statusCode, rawBody: Buffer.from(JSON.stringify(data)), body: JSON.stringify(data) } as Awaited<ReturnType<typeof gotScraping>>;
+}
+
+describe('工作台的云端操作', () => {
+  let dir: string;
+  beforeEach(async () => {
+    http.mockReset();
+    dir = await fs.mkdtemp(path.join(os.tmpdir(), 'workbench-test-'));
+    await fs.mkdir(path.join(dir, '.actor'));
+    await fs.writeFile(path.join(dir, '.actor/actor.json'), '{"version":"1.0"}');
+  });
+  afterEach(async () => fs.rm(dir, { recursive: true, force: true }));
+
+  it('retains binary source bytes and omits local credentials', async () => {
+    await fs.writeFile(path.join(dir, 'asset.bin'), Buffer.from([0xfa, 0xfe]));
+    await fs.writeFile(path.join(dir, '.env.local'), 'fixture');
+    await fs.writeFile(path.join(dir, '.npmrc'), 'fixture');
+    const files = await collectActorSourceFiles(dir);
+    expect(files.map((f) => f.name)).toEqual(['.actor/actor.json', 'asset.bin']);
+    expect(files[1]).toMatchObject({ format: 'BASE64', content: '+v4=' });
+  });
+
+  it.each([
+    { phase: 'metadata', statuses: [200, 403] },
+    { phase: 'version lookup', statuses: [200, 200, 503] },
+  ])('stops after a failed $phase response', async ({ statuses }) => {
+    for (const status of statuses) http.mockResolvedValueOnce(reply(status, { data: { id: 'example' } }));
+    await expect(deployActorToApifyCloud({
+      username: 'test', slug: 'demo', token: 'test', title: 'Demo', description: '', actorDir: dir,
+    })).rejects.toThrow(/HTTP/);
+    expect(http).toHaveBeenCalledTimes(statuses.length);
+    expect(http).not.toHaveBeenCalledWith(expect.objectContaining({ method: 'POST' }));
+  });
+
+  it('paginates cloud actors even when the server returns a smaller page', async () => {
+    for (const id of ['1', '2']) {
+      http.mockResolvedValueOnce(reply(200, { data: { total: 2, items: [{ id, username: 'test', name: 'a' + id }] } }));
+    }
+    expect(await listMyCloudActors('test')).toHaveLength(2);
+    expect(http.mock.calls[1]?.[0]).toMatchObject({ searchParams: { offset: 1 } });
+  });
+
+  it('reports unavailable build status as an error', async () => {
+    http.mockResolvedValueOnce(reply(403, {})).mockResolvedValueOnce(reply(200, {}));
+    await expect(getCloudBuildStatusAndLog({ token: 'test', buildId: 'b' })).rejects.toThrow(/403/);
+  });
+
+  it('preserves other CLI profiles on login and logout', async () => {
+    const auth = path.join(dir, 'auth.json');
+    await fs.writeFile(auth, JSON.stringify({ current: 'one', profiles: { one: {}, two: { token: 'second' } } }));
+    await saveApifyAuthFile('first', { id: '1', username: 'one' }, auth);
+    await clearApifyAuthFile('different', auth);
+    const saved = JSON.parse(await fs.readFile(auth, 'utf8'));
+    expect(saved.profiles.one.token).toBe('first');
+    await clearApifyAuthFile('first', auth);
+    const after = JSON.parse(await fs.readFile(auth, 'utf8'));
+    expect(after.token).toBeUndefined();
+    expect(after.profiles).toEqual({ one: {}, two: { token: 'second' } });
+  });
+});
+
+describe('工作台本地 API', () => {
+  const server = createWebConsoleServer();
+  let origin: string;
+  beforeEach(async () => {
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  });
+  afterEach(async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  it('accepts same-origin and rejects other browser origins', async () => {
+    const status = await fetch(`${origin}/api/status`, { headers: { origin } });
+    expect(status.status).toBe(200);
+    const foreign = await fetch(`${origin}/api/status`, { headers: { origin: 'https://example.org' } });
+    expect(foreign.status).toBe(403);
+  });
+  it('rejects malformed build instructions and unknown debugger targets', async () => {
+    const invalid = await fetch(`${origin}/api/factory/build-all`, { method: 'POST', body: '[' });
+    expect(invalid.status).toBe(400);
+    const unknown = await fetch(`${origin}/api/playground/mcp-call`, {
+      method: 'POST', body: JSON.stringify({ actorSlug: 'unknown', method: 'tools/list' }),
+    });
+    expect(unknown.status).toBe(400);
+  });
+});
+
+describe('MCP 调试响应', () => {
+  const request = { method: 'tools/call', id: 2 };
+  const valid = { jsonrpc: '2.0', id: 2, result: { content: [] } };
+  it('recognizes matching successful replies for both debugger methods', () => {
+    expect(isSuccessfulDebugRpc(true, request, valid)).toBe(true);
+    expect(isSuccessfulDebugRpc(true, { method: 'tools/list', id: 1 }, {
+      jsonrpc: '2.0', id: 1, result: { tools: [] },
+    })).toBe(true);
+  });
+  it('rejects transport errors, mismatched replies, malformed results and tool errors', () => {
+    expect(isSuccessfulDebugRpc(false, request, valid)).toBe(false);
+    for (const invalid of [null, {}, { ...valid, id: 3 }, { ...valid, jsonrpc: '1.0' },
+      { ...valid, result: {} }, { ...valid, result: null }, { ...valid, result: { tools: [] } },
+      { ...valid, error: { code: -32603 } }, { ...valid, result: { content: [], isError: true } }]) {
+      expect(isSuccessfulDebugRpc(true, request, invalid)).toBe(false);
+    }
+  });
+});
+
+describe('选品雷达的数据口径', () => {
+  const actor = { id: '1', username: 'dev', name: 'email-parser', title: 'Email Parser', stats: { totalUsers30Days: 2000 } };
+  it('queries the requested sample size and emits parseable JSON on stdout', async () => {
+    http.mockReset().mockResolvedValue(reply(200, { data: { items: [], total: 0 } }));
+    const output = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const progress = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await runRadarCli(['breakouts', '--scan', '125', '--json']);
+      expect(http.mock.calls.map(([options]) => options)).toEqual([
+        expect.objectContaining({ searchParams: { limit: 100, offset: 0 } }),
+        expect.objectContaining({ searchParams: { limit: 25, offset: 100 } }),
+      ]);
+      expect(JSON.parse(output.mock.calls.map(([line]) => line).join('\n'))).toMatchObject({ scanned: 0, count: 0 });
+    } finally {
+      output.mockRestore();
+      progress.mockRestore();
+    }
+  });
+  it('excludes duplicate page entries and unrelated search and portfolio results', () => {
+    const other = { ...actor, id: '2', name: 'calendar', title: 'Calendar', username: 'other' };
+    const sample = [actor, actor, other];
+    const niche = analyzeNicheDemand('email', sample, 3);
+    expect(niche.top5Users30dSum).toBe(2000);
+    expect(niche.verdict).toContain('0/1');
+    expect(analyzeCreatorPortfolio('dev', sample)).toMatchObject({ totalActors: 1, totalUsers30d: 2000 });
+  });
+  it('keeps startup events out of per-result prices and validates scan options', () => {
+    expect(formatPricingSummaryZh({ pricingModel: 'PAY_PER_EVENT', pricingPerEvent: { actorChargeEvents: {
+      'apify-actor-start': { eventPriceUsd: 0.00005 }, result: { eventPriceUsd: 0.002 },
+    } } })).toContain('$2.00');
+    expect(() => parseRadarFilters('Infinity', '1', '0')).toThrow();
+    expect(() => parseRadarFilters('100', '10', '1.1')).toThrow();
+    expect(parseRadarFilters('25', '30', '0.35').scanTotal).toBe(25);
+  });
+});

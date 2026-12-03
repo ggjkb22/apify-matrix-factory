@@ -1,0 +1,76 @@
+{
+  "title": "Apple App Store & Reviews Scraper Input",
+  "type": "object",
+  "schemaVersion": 1,
+  "properties": {
+    "appIdsOrUrls": {
+      "title": "App Store URLs or Numeric App IDs",
+      "type": "array",
+      "description": "Paste Apple App Store links or numeric IDs (pre-filled with Instagram so clicking Start works immediately).",
+      "editor": "stringList",
+      "prefill": ["https://apps.apple.com/us/app/instagram/id389801252"]
+    },
+    "searchTerms": {
+      "title": "ASO Search Keywords (Optional)",
+      "type": "array",
+      "description": "Search App Store rankings by keyword (e.g., 'ai note taker', 'budget tracker').",
+      "editor": "stringList"
+    },
+    "country": {
+      "title": "Storefront Country Code",
+      "type": "string",
+      "description": "2-letter ISO code (us, gb, jp, de, ca, au, fr, sg...).",
+      "editor": "textfield",
+      "default": "us",
+      "prefill": "us"
+    },
+    "includeReviews": {
+      "title": "Extract Customer Reviews",
+      "type": "boolean",
+      "description": "Fetch verified customer reviews for each targeted App ID.",
+      "default": true
+    },
+    "maxReviewsPerApp": {
+      "title": "Max Reviews Per App",
+      "type": "integer",
+      "description": "Maximum number of customer reviews to collect per targeted app (supports deep pagination up to 2,000 per storefront).",
+      "default": 25,
+      "prefill": 25,
+      "minimum": 1,
+      "maximum": 2000
+    },
+    "reviewSortBy": {
+      "title": "Review Sort Order",
+      "type": "string",
+      "description": "Sort customer reviews by most recent or most helpful.",
+      "enum": ["mostrecent", "mosthelpful"],
+      "default": "mostrecent"
+    },
+    "maxRating": {
+      "title": "Max Star Rating Filter (Optional)",
+      "type": "integer",
+      "description": "Set to 3 to mine only 1–3 star competitor pain-point reviews!",
+      "minimum": 1,
+      "maximum": 5
+    },
+    "onlyWithPainPoints": {
+      "title": "Only Actionable Pain-Point Reviews",
+      "type": "boolean",
+      "description": "When enabled, filters out generic comments and only returns (and charges for) reviews tagged with specific product pain points (crash_bug, pricing_paywall, ui_ux, etc.).",
+      "default": false
+    },
+    "maxTotalChargeUsd": {
+      "title": "Max Total Charge (USD Cap)",
+      "type": "number",
+      "description": "Optional hard spend cap in USD. Execution stops cleanly once this budget limit is reached.",
+      "minimum": 0.01,
+      "sectionCaption": "Cost Control & Proxy Settings"
+    },
+    "proxyConfiguration": {
+      "title": "Proxy Configuration (Optional)",
+      "type": "object",
+      "description": "Works out-of-the-box with $0 direct Apple JSON API requests. Optional proxy override.",
+      "editor": "proxy"
+    }
+  }
+}

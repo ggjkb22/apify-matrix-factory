@@ -1,0 +1,55 @@
+{
+  "title": "Greenhouse, Lever & Ashby Jobs Scraper Input",
+  "type": "object",
+  "schemaVersion": 1,
+  "properties": {
+    "boards": {
+      "title": "Company ATS Boards or Career URLs",
+      "type": "array",
+      "description": "Use prefix format (greenhouse:anthropic, lever:spotify, ashby:openai), career board URLs, or bare company slugs. Pre-filled so clicking Start works immediately.",
+      "editor": "stringList",
+      "default": ["greenhouse:anthropic", "lever:spotify"],
+      "prefill": ["greenhouse:anthropic", "lever:spotify"]
+    },
+    "keywordFilter": {
+      "title": "Title / Department Keyword Filter (Optional)",
+      "type": "string",
+      "description": "Optional case-insensitive filter matching job title, department, or team (e.g., 'engineer', 'product', 'AI').",
+      "editor": "textfield"
+    },
+    "locationFilter": {
+      "title": "Location Filter (Optional)",
+      "type": "string",
+      "description": "Optional case-insensitive filter matching job location (e.g., 'Remote', 'New York', 'London').",
+      "editor": "textfield"
+    },
+    "remoteOnly": {
+      "title": "Remote Jobs Only",
+      "type": "boolean",
+      "description": "When enabled, returns only jobs marked as remote or containing 'remote' in their location/workplace type.",
+      "default": false
+    },
+    "maxJobsPerBoard": {
+      "title": "Max Jobs Per Company Board",
+      "type": "integer",
+      "description": "Maximum number of verified active job postings to emit per company board.",
+      "default": 15,
+      "prefill": 15,
+      "minimum": 1,
+      "maximum": 500
+    },
+    "maxTotalChargeUsd": {
+      "title": "Max Total Charge (USD Cap)",
+      "type": "number",
+      "description": "Optional hard spend ceiling in USD. Execution stops cleanly once limit is reached.",
+      "minimum": 0.01,
+      "sectionCaption": "Cost Control & Proxy Settings"
+    },
+    "proxyConfiguration": {
+      "title": "Proxy Configuration (Optional)",
+      "type": "object",
+      "description": "Works out-of-the-box with $0 direct official JSON API calls. Optional proxy override.",
+      "editor": "proxy"
+    }
+  }
+}

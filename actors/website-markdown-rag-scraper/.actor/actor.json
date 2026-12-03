@@ -1,0 +1,16 @@
+{
+  "actorSpecification": 1,
+  "name": "website-markdown-rag-scraper",
+  "title": "Fast Website & Sitemap to LLM Markdown Extractor (+ MCP)",
+  "description": "Convert any webpage or XML sitemap into clean, boilerplate-free Markdown with OpenGraph/JSON-LD metadata, headings, links, and LLM token counts via pure HTTP + Standby MCP Server.",
+  "version": "1.0",
+  "buildTag": "latest",
+  "usesStandbyMode": true,
+  "webServerMcpPath": "/mcp",
+  "inputSchema": "./input_schema.json",
+  "outputSchema": "./output_schema.json",
+  "dockerfile": "../Dockerfile",
+  "storages": {
+    "dataset": "./dataset_schema.json"
+  }
+}

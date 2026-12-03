@@ -1,0 +1,18 @@
+{
+  "$schema": "https://apify.com/schemas/v1/output.ide.json",
+  "actorOutputSchemaVersion": 1,
+  "title": "YouTube Transcript Extractor Output",
+  "description": "Clean LLM-ready full-text transcripts, millisecond-aligned timestamp segments, language tracks, and video metadata.",
+  "properties": {
+    "results": {
+      "type": "string",
+      "title": "Extracted Transcripts (Full JSON)",
+      "template": "{{links.apiDefaultDatasetUrl}}/items"
+    },
+    "overview": {
+      "type": "string",
+      "title": "Transcripts Overview Table",
+      "template": "{{links.apiDefaultDatasetUrl}}/items?view=overview"
+    }
+  }
+}

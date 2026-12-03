@@ -1,0 +1,63 @@
+{
+  "title": "LinkedIn Ad Library Scraper Input",
+  "type": "object",
+  "schemaVersion": 1,
+  "properties": {
+    "advertisers": {
+      "title": "Advertiser / Company Names",
+      "type": "array",
+      "description": "Company or advertiser names to search in LinkedIn Ad Library (e.g., 'Shopify', 'Stripe', 'HubSpot'). Pre-filled so clicking Start works immediately.",
+      "editor": "stringList",
+      "prefill": ["Shopify"]
+    },
+    "keywords": {
+      "title": "Ad Copy Keywords (Optional)",
+      "type": "array",
+      "description": "Optional keywords to search across all LinkedIn ad creatives (e.g., 'AI agent', 'CRM software').",
+      "editor": "stringList"
+    },
+    "country": {
+      "title": "Target Country Code (Optional)",
+      "type": "string",
+      "description": "2-letter ISO country filter (e.g., 'US', 'GB', 'DE') or 'ALL' for global ads.",
+      "editor": "textfield",
+      "default": "ALL",
+      "prefill": "ALL"
+    },
+    "dateOption": {
+      "title": "Date Window",
+      "type": "string",
+      "description": "Filter ads by recent activity window in LinkedIn Ad Library.",
+      "enum": ["last-30-days", "current-year", "last-year", "all-time"],
+      "default": "last-30-days"
+    },
+    "maxAdsPerQuery": {
+      "title": "Max Ads Per Query",
+      "type": "integer",
+      "description": "Maximum number of LinkedIn ad creatives to extract per advertiser or keyword query.",
+      "default": 20,
+      "prefill": 20,
+      "minimum": 1,
+      "maximum": 200
+    },
+    "enrichDetails": {
+      "title": "Fetch Full Ad Detail Page (Untruncated Copy & Disclosures)",
+      "type": "boolean",
+      "description": "When enabled, fetches each ad's /ad-library/detail/<id> page to extract untruncated commentary, ad type, paid-for-by disclosures, and impressions range.",
+      "default": false
+    },
+    "maxTotalChargeUsd": {
+      "title": "Max Total Charge (USD Cap)",
+      "type": "number",
+      "description": "Optional hard spend ceiling in USD. Execution stops cleanly once budget is reached.",
+      "minimum": 0.01,
+      "sectionCaption": "Cost Control & Proxy Settings"
+    },
+    "proxyConfiguration": {
+      "title": "Proxy Configuration (Optional)",
+      "type": "object",
+      "description": "Works out-of-the-box with pure HTTP and automatic Apify proxy fallback on rate limits.",
+      "editor": "proxy"
+    }
+  }
+}

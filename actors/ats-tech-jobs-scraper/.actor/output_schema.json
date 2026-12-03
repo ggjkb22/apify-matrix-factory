@@ -1,0 +1,18 @@
+{
+  "$schema": "https://apify.com/schemas/v1/output.ide.json",
+  "actorOutputSchemaVersion": 1,
+  "title": "ATS Tech Jobs Output",
+  "description": "Live structured job postings extracted from Greenhouse, Lever, and Ashby company career boards.",
+  "properties": {
+    "results": {
+      "type": "string",
+      "title": "Job Postings (Full JSON)",
+      "template": "{{links.apiDefaultDatasetUrl}}/items"
+    },
+    "overview": {
+      "type": "string",
+      "title": "Jobs Overview Table",
+      "template": "{{links.apiDefaultDatasetUrl}}/items?view=overview"
+    }
+  }
+}

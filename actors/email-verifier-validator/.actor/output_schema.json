@@ -1,0 +1,18 @@
+{
+  "$schema": "https://apify.com/schemas/v1/output.ide.json",
+  "actorOutputSchemaVersion": 1,
+  "title": "Email Verification Results Output",
+  "description": "Structured email validation records including deliverability status, MX/SPF/DMARC diagnostics, provider fingerprint, and quality score.",
+  "properties": {
+    "results": {
+      "type": "string",
+      "title": "Verification Results (Full JSON)",
+      "template": "{{links.apiDefaultDatasetUrl}}/items"
+    },
+    "overview": {
+      "type": "string",
+      "title": "Verification Overview Table",
+      "template": "{{links.apiDefaultDatasetUrl}}/items?view=overview"
+    }
+  }
+}

@@ -1,0 +1,41 @@
+{
+  "actorSpecification": 1,
+  "fields": {
+    "type": "object",
+    "properties": {
+      "storeDomain": { "type": "string", "title": "Store" },
+      "title": { "type": "string", "title": "Product Title" },
+      "vendor": { "type": "string", "title": "Brand / Vendor" },
+      "productType": { "type": "string", "title": "Category" },
+      "priceMin": { "type": ["number", "null"], "title": "Min Price" },
+      "compareAtPriceMax": { "type": ["number", "null"], "title": "Original Price" },
+      "discountPct": { "type": ["number", "null"], "title": "Discount %" },
+      "inStock": { "type": ["boolean", "null"], "title": "In Stock" },
+      "totalVariantCount": { "type": "integer", "title": "Variants" },
+      "productUrl": { "type": "string", "title": "Product Link" }
+    }
+  },
+  "views": {
+    "overview": {
+      "title": "Store Products",
+      "transformation": {
+        "fields": ["storeDomain", "title", "vendor", "productType", "priceMin", "compareAtPriceMax", "discountPct", "inStock", "totalVariantCount", "productUrl"]
+      },
+      "display": {
+        "component": "table",
+        "properties": {
+          "storeDomain": { "label": "Store", "format": "text" },
+          "title": { "label": "Product", "format": "text" },
+          "vendor": { "label": "Vendor", "format": "text" },
+          "productType": { "label": "Type", "format": "text" },
+          "priceMin": { "label": "Price", "format": "number" },
+          "compareAtPriceMax": { "label": "Compare At", "format": "number" },
+          "discountPct": { "label": "Discount %", "format": "number" },
+          "inStock": { "label": "In Stock", "format": "boolean" },
+          "totalVariantCount": { "label": "SKUs", "format": "number" },
+          "productUrl": { "label": "URL", "format": "link" }
+        }
+      }
+    }
+  }
+}

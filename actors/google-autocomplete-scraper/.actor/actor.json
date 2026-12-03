@@ -1,0 +1,16 @@
+{
+  "actorSpecification": 1,
+  "name": "google-autocomplete-scraper",
+  "title": "Google Autocomplete & SEO Keyword Expander (A-Z + MCP)",
+  "description": "Ultra-fast (<1KB/req) pure-HTTP Google, YouTube, Shopping & News autocomplete long-tail keyword scraper with A–Z alphabet & question modifier expansion + Standby MCP Server.",
+  "version": "1.0",
+  "buildTag": "latest",
+  "usesStandbyMode": true,
+  "webServerMcpPath": "/mcp",
+  "inputSchema": "./input_schema.json",
+  "outputSchema": "./output_schema.json",
+  "dockerfile": "../Dockerfile",
+  "storages": {
+    "dataset": "./dataset_schema.json"
+  }
+}

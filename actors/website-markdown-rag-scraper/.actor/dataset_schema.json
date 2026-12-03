@@ -1,0 +1,48 @@
+{
+  "actorSpecification": 1,
+  "fields": {
+    "type": "object",
+    "properties": {
+      "url": { "type": "string", "title": "URL" },
+      "canonicalUrl": { "type": ["string", "null"], "title": "Canonical URL" },
+      "domain": { "type": "string", "title": "Domain" },
+      "title": { "type": "string", "title": "Title" },
+      "metaDescription": { "type": ["string", "null"], "title": "Description" },
+      "author": { "type": ["string", "null"], "title": "Author" },
+      "publishedAt": { "type": ["string", "null"], "title": "Published" },
+      "language": { "type": ["string", "null"], "title": "Lang" },
+      "wordCount": { "type": "integer", "title": "Words" },
+      "estimatedTokens": { "type": "integer", "title": "Est. Tokens" },
+      "headings": { "type": "array", "items": { "type": "string" }, "title": "Headings" },
+      "markdown": { "type": "string", "title": "Markdown" }
+    }
+  },
+  "views": {
+    "overview": {
+      "title": "LLM-Ready Markdown Pages",
+      "transformation": {
+        "fields": [
+          "url",
+          "title",
+          "wordCount",
+          "estimatedTokens",
+          "language",
+          "publishedAt",
+          "metaDescription"
+        ]
+      },
+      "display": {
+        "component": "table",
+        "properties": {
+          "url": { "label": "Page URL", "format": "link" },
+          "title": { "label": "Title", "format": "text" },
+          "wordCount": { "label": "Words", "format": "number" },
+          "estimatedTokens": { "label": "Est. Tokens", "format": "number" },
+          "language": { "label": "Lang", "format": "text" },
+          "publishedAt": { "label": "Published", "format": "text" },
+          "metaDescription": { "label": "Meta Description", "format": "text" }
+        }
+      }
+    }
+  }
+}

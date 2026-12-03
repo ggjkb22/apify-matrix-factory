@@ -1,0 +1,16 @@
+{
+  "actorSpecification": 1,
+  "name": "youtube-transcript-extractor",
+  "title": "YouTube & Shorts Transcript Extractor (Multilingual + MCP)",
+  "description": "Extract clean full-text transcripts, millisecond timestamps, language tracks (manual vs auto-generated), and video metadata from YouTube & Shorts URLs in <15KB per video. Zero charge on captionless/private videos + Standby MCP Server.",
+  "version": "1.0",
+  "buildTag": "latest",
+  "usesStandbyMode": true,
+  "webServerMcpPath": "/mcp",
+  "inputSchema": "./input_schema.json",
+  "outputSchema": "./output_schema.json",
+  "dockerfile": "../Dockerfile",
+  "storages": {
+    "dataset": "./dataset_schema.json"
+  }
+}

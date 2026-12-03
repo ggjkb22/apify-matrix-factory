@@ -1,0 +1,167 @@
+import { z } from 'zod';
+import { defineMcpTool, type DualModeActorDefinition } from '@factory/actor-core';
+import {
+  extractMarkdownPage,
+  discoverSitemapPages,
+  type MarkdownPageRecord,
+} from './markdown-client.js';
+
+export const WebsiteMarkdownInputSchema = z.object({
+  urls: z
+    .array(z.string().min(1))
+    .min(1)
+    .default([
+      'https://docs.apify.com/platform/actors',
+      'https://modelcontextprotocol.io/introduction',
+    ])
+    .describe('Webpage URLs (or XML sitemap URLs) to convert into LLM-ready Markdown'),
+  crawlSitemap: z.boolean().default(false),
+  maxPagesPerSite: z.number().int().min(1).max(200).default(10),
+  maxCharsPerPage: z.number().int().min(500).max(250_000).default(50_000),
+  includeLinks: z.boolean().default(true),
+  maxTotalChargeUsd: z.number().positive().optional(),
+  proxyConfiguration: z
+    .object({
+      useApifyProxy: z.boolean().optional(),
+      apifyProxyGroups: z.array(z.string()).optional(),
+      proxyUrls: z.array(z.string()).optional(),
+    })
+    .optional(),
+});
+
+export const websiteMarkdownRagActorDefinition: DualModeActorDefinition<
+  typeof WebsiteMarkdownInputSchema
+> = {
+  name: 'website-markdown-rag-scraper',
+  version: '1.0.0',
+  description:
+    'Convert any webpage or XML sitemap into clean, boilerplate-free Markdown with OpenGraph metadata, headings, links, and LLM token counts via pure HTTP + Standby MCP Server.',
+  inputSchema: WebsiteMarkdownInputSchema,
+  events: {
+    'page-extracted': {
+      priceUsd: 0.0015, // $1.50 / 1,000 LLM-ready Markdown pages
+      title: 'Webpage Converted to Markdown',
+      description: 'Charged once per reachable webpage successfully converted into clean Markdown.',
+      requiredFields: ['url', 'title', 'markdown'],
+      validator: (item: MarkdownPageRecord) =>
+        Boolean(item.url && item.markdown && item.wordCount >= 5)
+          ? { valid: true }
+          : { valid: false, reason: 'Empty or unreadable webpage content' },
+    },
+  },
+  httpOptions: {
+    maxConcurrency: 8,
+    maxRetries: 1,
+    timeoutMs: 15_000,
+    maxResponseBytes: 5 * 1024 * 1024,
+  },
+  extractProxyConfig: (input) => input.proxyConfiguration,
+  extractMaxChargeUsd: (input) => input.maxTotalChargeUsd,
+  runBatch: async ({ input, http, billing, log, isAborting }) => {
+    const queue: string[] = [];
+    const seenUrls = new Set<string>();
+    const sitemaps = new Set<string>();
+    const discoveredPerSite = new Map<string, number>();
+
+    const enqueue = (u: string) => {
+      const key = new URL(u);
+      key.hash = '';
+      if (!seenUrls.has(key.href)) {
+        seenUrls.add(key.href);
+        queue.push(key.href);
+        return true;
+      }
+      return false;
+    };
+
+    for (const seed of input.urls) {
+      if (isAborting()) break;
+      const trimmed = seed.trim();
+      const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+
+      if (!URL.canParse(withProto)) continue;
+      const parsed = new URL(withProto);
+      if (/\.xml$/i.test(parsed.pathname)) {
+        sitemaps.add(parsed.href);
+      } else {
+        enqueue(parsed.href);
+        if (input.crawlSitemap) sitemaps.add(`${parsed.origin}/sitemap.xml`);
+      }
+    }
+
+    for (const sitemap of sitemaps) {
+      if (isAborting()) break;
+      const origin = new URL(sitemap).origin;
+      let count = discoveredPerSite.get(origin) ?? 0;
+      if (count >= input.maxPagesPerSite) continue;
+      try {
+        const pages = await discoverSitemapPages(http, sitemap, input.maxPagesPerSite, isAborting);
+        for (const page of pages) {
+          if (count >= input.maxPagesPerSite) break;
+          if (URL.canParse(page) && enqueue(page)) count++;
+        }
+        discoveredPerSite.set(origin, count);
+      } catch (error) {
+        log.warning(`[WebMarkdown] Failed to read sitemap ${sitemap}: ${String(error)}`);
+      }
+    }
+
+    let pagesExtracted = 0;
+    for (const url of queue) {
+      if (isAborting()) break;
+      let page: MarkdownPageRecord | null;
+      try {
+        page = await extractMarkdownPage(http, {
+          url,
+          maxChars: input.maxCharsPerPage,
+          includeLinks: input.includeLinks,
+        });
+      } catch (err) {
+        log.warning(
+          `[WebMarkdown] Error on "${url}" (${err instanceof Error ? err.message : String(err)}).`,
+        );
+        continue;
+      }
+      if (!page) {
+        log.warning(`[WebMarkdown] Skipped unreadable page "${url}" — $0.00 charged.`);
+        continue;
+      }
+      const { pushed } = await billing.chargeAndPush(page, { eventName: 'page-extracted' });
+      if (pushed) {
+        pagesExtracted += 1;
+        log.info(
+          `[WebMarkdown] ${page.url} -> ${page.wordCount} words (~${page.estimatedTokens} tokens).`,
+        );
+      }
+    }
+
+    return { urlsQueued: queue.length, pagesExtracted };
+  },
+  mcpTools: [
+    defineMcpTool({
+      requiresBudget: true,
+      name: 'fetch_webpage_markdown',
+      description:
+        'Fetch any webpage URL via fast pure HTTP and convert its main content into clean, boilerplate-free Markdown with title, headings, metadata, and estimated LLM token count.',
+      inputShape: {
+        url: z.string().min(1).describe('Webpage URL to fetch and convert to Markdown'),
+        maxChars: z.number().int().min(500).max(100_000).default(25_000),
+        includeLinks: z.boolean().default(false),
+      },
+      handler: async ({ args, http }) => {
+        const page = await extractMarkdownPage(http, {
+          url: args.url,
+          maxChars: args.maxChars,
+          includeLinks: args.includeLinks,
+        });
+        return {
+          items: page ? [page] : [],
+          chargeEventName: 'page-extracted',
+          summaryText: page
+            ? `Converted "${page.title}" (${page.wordCount} words, ~${page.estimatedTokens} tokens) to clean Markdown.`
+            : `Could not extract readable Markdown from "${args.url}" ($0.00 charged).`,
+        };
+      },
+    }),
+  ],
+};

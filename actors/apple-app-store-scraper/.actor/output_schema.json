@@ -1,0 +1,18 @@
+{
+  "$schema": "https://apify.com/schemas/v1/output.ide.json",
+  "actorOutputSchemaVersion": 1,
+  "title": "Apple App Store & Reviews Output",
+  "description": "iOS app metadata, ASO search rankings, ratings, versions, and verified customer reviews across Apple storefronts.",
+  "properties": {
+    "results": {
+      "type": "string",
+      "title": "App Metadata & Reviews (Full JSON)",
+      "template": "{{links.apiDefaultDatasetUrl}}/items"
+    },
+    "overview": {
+      "type": "string",
+      "title": "App Store Results Overview Table",
+      "template": "{{links.apiDefaultDatasetUrl}}/items?view=overview"
+    }
+  }
+}

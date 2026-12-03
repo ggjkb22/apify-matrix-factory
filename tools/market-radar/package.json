@@ -1,0 +1,13 @@
+{
+  "name": "@factory/market-radar",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Quantitative Apify Store v2 API market selection and competitor intelligence CLI",
+  "type": "module",
+  "scripts": {
+    "start": "tsx src/cli.ts"
+  },
+  "dependencies": {
+    "got-scraping": "^4.2.0"
+  }
+}

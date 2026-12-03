@@ -1,0 +1,450 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+
+export interface CreateActorOptions {
+  slug: string;
+  rootDir: string;
+  title?: string;
+  eventName?: string;
+  pricePerThousandUsd?: number;
+  force?: boolean;
+}
+
+function slugToTitle(slug: string): string {
+  return slug
+    .split('-')
+    .filter(Boolean)
+    .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
+    .join(' ');
+}
+
+function slugToSnake(slug: string): string {
+  return slug.replace(/-/g, '_');
+}
+
+export function validateActorSlug(slug: string): void {
+  if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug)) {
+    throw new Error(
+      `Invalid Actor slug "${slug}". Must be lowercase kebab-case (e.g., "tiktok-shop-product-scraper").`,
+    );
+  }
+}
+
+export async function scaffoldActor(options: CreateActorOptions): Promise<{
+  actorDir: string;
+  filesCreated: string[];
+}> {
+  validateActorSlug(options.slug);
+
+  const actorDir = path.resolve(options.rootDir, 'actors', options.slug);
+  const title = options.title ?? slugToTitle(options.slug);
+  const eventName = options.eventName ?? 'item-scraped';
+  const pricePerThousand = options.pricePerThousandUsd ?? 3.0;
+  const pricePerItem = Number((pricePerThousand / 1000).toFixed(6));
+  if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(eventName) || eventName.startsWith('apify-')) {
+    throw new Error('Choose a lowercase, hyphen-separated custom event name.');
+  }
+  if (!Number.isFinite(pricePerThousand) || pricePerThousand <= 0 || pricePerItem <= 0) {
+    throw new Error('Price per 1,000 events must be finite and yield a positive per-event price.');
+  }
+  const mcpToolName = `run_${slugToSnake(options.slug)}`;
+
+  const actorJson = {
+    actorSpecification: 1,
+    name: options.slug,
+    title,
+    description: `Fast, pure-HTTP ${title} with Pay-Per-Event pricing and built-in Standby MCP Server for AI Agents.`,
+    version: '1.0',
+    buildTag: 'latest',
+    usesStandbyMode: true,
+    webServerMcpPath: '/mcp',
+    meta: {
+      templateId: 'apify-matrix-factory-ppe-mcp',
+    },
+    inputSchema: './input_schema.json',
+    outputSchema: './output_schema.json',
+    dockerfile: '../Dockerfile',
+    storages: {
+      dataset: './dataset_schema.json',
+    },
+  };
+
+  const inputSchemaJson = {
+    title: `${title} Input`,
+    type: 'object',
+    schemaVersion: 1,
+    properties: {
+      queries: {
+        title: 'Target Queries or URLs',
+        type: 'array',
+        description: 'Enter one or more target queries, domains, or URLs. Pre-filled so you can click Start immediately!',
+        editor: 'stringList',
+        default: ['apify.com'],
+        prefill: ['apify.com'],
+      },
+      maxItems: {
+        title: 'Max Results',
+        type: 'integer',
+        description: 'Maximum number of verified items to return.',
+        default: 20,
+        prefill: 20,
+        minimum: 1,
+        maximum: 10000,
+      },
+      maxTotalChargeUsd: {
+        title: 'Max Total Charge (USD Safety Cap)',
+        type: 'number',
+        description: 'Optional hard budget ceiling in USD for this run.',
+        minimum: 0.01,
+      },
+      proxyConfiguration: {
+        title: 'Proxy Configuration (Optional)',
+        type: 'object',
+        description: 'Defaults to $0 direct HTTP/2 fingerprint rotation. Configure datacenter proxies only if needed.',
+        editor: 'proxy',
+        sectionCaption: 'Advanced & Proxy Settings',
+      },
+    },
+    required: ['queries'],
+  };
+
+  const datasetSchemaJson = {
+    actorSpecification: 1,
+    fields: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', title: 'Query' },
+        title: { type: 'string', title: 'Title' },
+        url: { type: 'string', title: 'URL' },
+        scrapedAt: { type: 'string', title: 'Scraped At' },
+      },
+    },
+    views: {
+      overview: {
+        title: 'Overview',
+        transformation: {
+          fields: ['query', 'title', 'url', 'scrapedAt'],
+        },
+        display: {
+          component: 'table',
+          properties: {
+            query: { label: 'Query', format: 'text' },
+            title: { label: 'Title', format: 'text' },
+            url: { label: 'Target URL', format: 'link' },
+            scrapedAt: { label: 'Scraped At', format: 'date' },
+          },
+        },
+      },
+    },
+  };
+
+  const packageJson = {
+    name: options.slug,
+    version: '1.0.0',
+    private: true,
+    description: `${title} — Standalone Apify PPE + Standby MCP Actor`,
+    type: 'module',
+    main: 'dist/main.js',
+    scripts: {
+      build: 'tsup',
+      start: 'node dist/main.js',
+      'start:standby': 'node dist/main.js --standby',
+      prepush: 'npm run build',
+    },
+    dependencies: {
+      '@modelcontextprotocol/sdk': '^1.32.0',
+      apify: '^3.8.0',
+      'got-scraping': '^4.2.0',
+      zod: '^4.6.7',
+    },
+    overrides: {
+      '@crawlee/core@3.18.2': { minimatch: '11.0.10' },
+      'get-uri@6.0.5': { 'basic-ftp': '6.2.6' },
+    },
+  };
+
+  const tsconfigJson = {
+    extends: '../../tsconfig.base.json',
+    compilerOptions: {
+      baseUrl: '.',
+      paths: {
+        '@factory/actor-core': ['../../packages/actor-core/src/index.ts'],
+      },
+      noEmit: true,
+    },
+    include: ['src/**/*.ts', 'tsup.config.ts'],
+  };
+
+  const tsupConfigTs = `import { defineConfig } from 'tsup';
+
+export default defineConfig({
+  entry: ['src/main.ts'],
+  format: ['esm'],
+  target: 'node20',
+  platform: 'node',
+  outDir: 'dist',
+  clean: true,
+  splitting: false,
+  sourcemap: true,
+  // Bundle @factory/actor-core directly into dist/main.js for 100% standalone Apify Cloud Docker builds
+  noExternal: [/^@factory\\//],
+  external: [
+    'apify',
+    'got-scraping',
+    '@modelcontextprotocol/sdk',
+    /^@modelcontextprotocol\\/sdk\\//,
+    'zod',
+    /^zod\\//,
+  ],
+});
+`;
+
+  const dockerfile = `FROM apify/actor-node:20
+
+COPY package*.json ./
+
+RUN npm --quiet set progress=false \\
+    && npm --no-audit --no-fund install --omit=dev --omit=optional \\
+    && echo "Installed NPM packages:" \\
+    && (npm list --omit=dev --all || true) \\
+    && echo "Node.js version:" \\
+    && node --version
+
+COPY .actor ./.actor
+COPY dist ./dist
+
+CMD ["node", "dist/main.js"]
+`;
+
+  const dockerignore = `node_modules
+storage
+apify_storage
+crawlee_storage
+*.test.ts
+tsconfig.json
+tsup.config.ts
+.env
+`;
+
+  const mainTs = `import { z } from 'zod';
+import { defineMcpTool, isUnusableHtmlPage, runDualModeActor, type HttpEngine } from '@factory/actor-core';
+
+const actorTitle = ${JSON.stringify(title)};
+
+export const InputSchema = z.object({
+  queries: z.array(z.string().min(1)).min(1).default(['apify.com']),
+  maxItems: z.number().int().min(1).max(10000).default(20),
+  maxTotalChargeUsd: z.number().positive().optional(),
+  proxyConfiguration: z
+    .object({
+      useApifyProxy: z.boolean().optional(),
+      apifyProxyGroups: z.array(z.string()).optional(),
+      proxyUrls: z.array(z.string()).optional(),
+    })
+    .optional(),
+});
+
+export type ActorInput = z.infer<typeof InputSchema>;
+
+export interface ScrapedRecord {
+  [key: string]: unknown;
+  query: string;
+  title: string;
+  url: string;
+  scrapedAt: string;
+}
+
+async function fetchVerifiedPage(http: HttpEngine, query: string): Promise<ScrapedRecord | null> {
+  const targetUrl = query.includes('://') ? query : \`https://\${query}\`;
+  const res = await http.request({ url: targetUrl, method: 'GET', publicTarget: true });
+  if (res.statusCode !== 200 || isUnusableHtmlPage(res.text, res.headers)) return null;
+  const title = res.text.match(/<title[^>]*>([^<]+)<\\/title>/i)?.[1]?.trim();
+  if (!title) return null;
+  return { query, title, url: res.url, statusCode: res.statusCode, scrapedAt: new Date().toISOString() };
+}
+
+await runDualModeActor({
+  name: '${options.slug}',
+  version: '1.0.0',
+  description: ${JSON.stringify(title + ' with Pay-Per-Event billing guard and Standby MCP endpoint.')},
+  inputSchema: InputSchema,
+  events: {
+    '${eventName}': {
+      priceUsd: ${pricePerItem},
+      title: 'Scraped Item',
+      description: 'Charged once per verified, non-empty item returned.',
+      requiredFields: ['query', 'title', 'url'],
+    },
+  },
+  extractProxyConfig: (input) => input.proxyConfiguration,
+  extractMaxChargeUsd: (input) => input.maxTotalChargeUsd,
+  runBatch: async ({ input, http, billing, log, isAborting }) => {
+    let emitted = 0;
+    for (const query of input.queries) {
+      if (isAborting() || emitted >= input.maxItems) break;
+
+      const record = await fetchVerifiedPage(http, query);
+      if (!record) continue;
+
+      const { pushed } = await billing.chargeAndPush(record, {
+        eventName: '${eventName}',
+      });
+      if (pushed) {
+        emitted += 1;
+        log.info(\`Scraped verified item #\${emitted}: \${record.title}\`);
+      }
+    }
+    return { emitted };
+  },
+  mcpTools: [
+    defineMcpTool({
+      requiresBudget: true,
+      name: '${mcpToolName}',
+      description: ${JSON.stringify('Run ' + title + ' in real time and return structured JSON records.')},
+      inputShape: {
+        queries: z.array(z.string().min(1)).min(1).describe('Target queries or URLs'),
+        maxItems: z.number().int().min(1).max(100).default(10).describe('Max items to return'),
+      },
+      handler: async ({ args, http }) => {
+        const items: ScrapedRecord[] = [];
+        for (const query of args.queries) {
+          if (items.length >= args.maxItems) break;
+          const record = await fetchVerifiedPage(http, query);
+          if (record) items.push(record);
+        }
+        return {
+          items,
+          chargeEventName: '${eventName}',
+          summaryText: \`Extracted \${items.length} verified records via \${actorTitle}.\`,
+        };
+      },
+    }),
+  ],
+});
+`;
+
+  const readmeMd = `# ${title} (Pay-Per-Event + MCP Server)
+
+Extract clean, structured data in seconds with **zero login cookies**, **zero browser overhead**, and **strict Pay-Per-Event protection** — you only pay for verified, non-empty results. Built-in **Apify Standby MCP Server** lets Claude Desktop, Cursor, n8n, and custom AI Agents invoke this scraper in real time.
+
+---
+
+## 1. What Goes In (Input Parameters)
+
+Click **Start** right away using the pre-filled defaults, or customize your run:
+
+| Field | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| \`queries\` | \`string[]\` | \`["apify.com"]\` | Target domains, keywords, or URLs to extract |
+| \`maxItems\` | \`integer\` | \`20\` | Maximum verified records to output |
+| \`maxTotalChargeUsd\` | \`number\` | *(optional)* | Hard USD budget cap — stops immediately when reached |
+
+---
+
+## 2. Sample JSON Output
+
+\`\`\`json
+{
+  "query": "apify.com",
+  "title": "Apify: Full-stack web scraping and data extraction platform",
+  "url": "https://apify.com/",
+  "scrapedAt": "2026-12-01T09:00:00.000Z"
+}
+\`\`\`
+
+---
+
+## 3. Transparent Pay-Per-Event Pricing
+
+These are the suggested result-event prices. The Actor's Pricing tab shows the configured prices and any separate platform events.
+
+| Event Name | FREE Tier | BRONZE | SILVER | GOLD | When Charged |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| \`${eventName}\` | **$${pricePerThousand.toFixed(2)} / 1,000** | **$${(pricePerThousand * 0.9).toFixed(2)} / 1,000** | **$${(pricePerThousand * 0.8).toFixed(2)} / 1,000** | **$${(pricePerThousand * 0.7).toFixed(2)} / 1,000** | Only when a non-empty, verified record passes sanity check |
+
+---
+
+## 4. Connect to Claude / Cursor / AI Agents via Standby MCP
+
+This Actor natively exposes a **Streamable HTTP MCP Server** at \`/mcp\`:
+
+\`\`\`json
+{
+  "mcpServers": {
+    "${options.slug}": {
+      "type": "streamable-http",
+      "url": "https://<YOUR-USERNAME>--${options.slug}.apify.actor/mcp",
+      "headers": {
+        "Authorization": "Bearer <YOUR_APIFY_API_TOKEN>"
+      }
+    }
+  }
+}
+\`\`\`
+
+**Available MCP Tool:** \`${mcpToolName}\`
+
+---
+
+## 5. Frequently Asked Questions (FAQ)
+
+- **Am I charged if a target returns 404, empty data, or blocks the request?**
+  No result event is charged. Our built-in \`BillingGuard\` inspects every record before billing and suppresses charges on empty or blocked responses.
+- **Do I need expensive residential proxies or cookies?**
+  **No.** Pure HTTP/2 fingerprint rotation works out of the box with zero cookies required.
+- **How do I cap my spend?**
+  Set \`maxTotalChargeUsd\` in input or configure Apify's native *Maximum cost per run* limit in Console.
+`;
+
+  const outputSchemaJson = {
+    $schema: 'https://apify.com/schemas/v1/output.ide.json',
+    actorOutputSchemaVersion: 1,
+    title: `${title} Output`,
+    description: `Verified structured results extracted by ${title}.`,
+    properties: {
+      results: {
+        type: 'string',
+        title: 'Results (Full JSON)',
+        template: '{{links.apiDefaultDatasetUrl}}/items',
+      },
+      overview: {
+        type: 'string',
+        title: 'Overview Table',
+        template: '{{links.apiDefaultDatasetUrl}}/items?view=overview',
+      },
+    },
+  };
+
+  const filesToWrite: Array<[string, string]> = [
+    ['.actor/actor.json', `${JSON.stringify(actorJson, null, 2)}\n`],
+    ['.actor/input_schema.json', `${JSON.stringify(inputSchemaJson, null, 2)}\n`],
+    ['.actor/output_schema.json', `${JSON.stringify(outputSchemaJson, null, 2)}\n`],
+    ['.actor/dataset_schema.json', `${JSON.stringify(datasetSchemaJson, null, 2)}\n`],
+    ['package.json', `${JSON.stringify(packageJson, null, 2)}\n`],
+    ['tsconfig.json', `${JSON.stringify(tsconfigJson, null, 2)}\n`],
+    ['tsup.config.ts', tsupConfigTs],
+    ['Dockerfile', dockerfile],
+    ['.dockerignore', dockerignore],
+    ['src/main.ts', mainTs],
+    ['README.md', readmeMd],
+  ];
+
+  await fs.mkdir(path.dirname(actorDir), { recursive: true });
+  try {
+    await fs.mkdir(actorDir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    if (!options.force || !(await fs.lstat(actorDir)).isDirectory()) {
+      throw new Error(`Directory already exists: ${actorDir} (pass --force to overwrite an Actor directory)`);
+    }
+  }
+  const created: string[] = [];
+  for (const [relPath, content] of filesToWrite) {
+    const fullPath = path.join(actorDir, relPath);
+    await fs.mkdir(path.dirname(fullPath), { recursive: true });
+    await fs.writeFile(fullPath, content, 'utf8');
+    created.push(relPath);
+  }
+
+  return { actorDir, filesCreated: created };
+}

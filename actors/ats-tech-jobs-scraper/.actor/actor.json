@@ -1,0 +1,16 @@
+{
+  "actorSpecification": 1,
+  "name": "ats-tech-jobs-scraper",
+  "title": "Greenhouse, Lever & Ashby Tech Jobs Scraper (Official + MCP)",
+  "description": "Scrape live job openings, departments, locations, remote status, compensation details, and apply URLs from Greenhouse, Lever, and Ashby company boards via official JSON APIs + Standby MCP Server.",
+  "version": "1.0",
+  "buildTag": "latest",
+  "usesStandbyMode": true,
+  "webServerMcpPath": "/mcp",
+  "inputSchema": "./input_schema.json",
+  "outputSchema": "./output_schema.json",
+  "dockerfile": "../Dockerfile",
+  "storages": {
+    "dataset": "./dataset_schema.json"
+  }
+}

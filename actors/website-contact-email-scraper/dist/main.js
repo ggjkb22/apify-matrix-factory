@@ -1,0 +1,1733 @@
+// ../../packages/actor-core/src/billing-guard.ts
+import { Actor, log as crawleeLog } from "apify";
+var ANTI_BOT_OR_ERROR_PATTERNS = [
+  /attention required!\s*\|\s*cloudflare/i,
+  /just a moment\.{3}/i,
+  /cf-chl-bypass/i,
+  /verify you are human/i,
+  /pardon our interruption/i,
+  /access denied/i,
+  /404\s+not\s+found/i,
+  /403\s+forbidden/i,
+  /rate\s+limit\s+exceeded/i,
+  /unusual traffic from your computer network/i,
+  /enable javascript and cookies to continue/i
+];
+function isUnusableHtmlPage(html, headers) {
+  if (headers["cf-mitigated"] === "challenge") return true;
+  const title = html.match(/<title\b[^>]*>([\s\S]*?)<\/title\s*>/i)?.[1]?.trim();
+  return Boolean(title && ANTI_BOT_OR_ERROR_PATTERNS.some((pattern) => title.search(pattern) === 0));
+}
+function isEmptyValue(val) {
+  if (val === null || val === void 0) return true;
+  if (typeof val === "string") return val.trim().length === 0;
+  if (Array.isArray(val)) return val.length === 0;
+  if (typeof val === "object") return Object.keys(val).length === 0;
+  return false;
+}
+function runBaselineSanityCheck(item, requiredFields) {
+  if (item === null || item === void 0) {
+    return { valid: false, reason: "Payload is null or undefined" };
+  }
+  if (typeof item !== "object" || Array.isArray(item)) {
+    return { valid: false, reason: "Payload must be a non-empty record object" };
+  }
+  const record = item;
+  const keys = Object.keys(record);
+  if (keys.length === 0) {
+    return { valid: false, reason: "Payload object has zero keys" };
+  }
+  const statusCandidate = record.statusCode ?? record.httpStatus ?? record.status;
+  if (typeof statusCandidate === "number" && statusCandidate >= 400 && statusCandidate <= 599) {
+    return { valid: false, reason: `Upstream returned error HTTP status ${statusCandidate}` };
+  }
+  if (record.isBlocked === true || record.isError === true) {
+    return { valid: false, reason: "Record explicitly flagged as blocked or error" };
+  }
+  for (const field of ["pageTitle", "html", "rawHtml", "errorMessage", "blockReason"]) {
+    const val = record[field];
+    if (typeof val === "string" && val.length > 0) {
+      for (const pattern of ANTI_BOT_OR_ERROR_PATTERNS) {
+        if (pattern.test(val)) {
+          return {
+            valid: false,
+            reason: `Detected anti-bot/error page signature in "${field}" (${pattern.source})`
+          };
+        }
+      }
+    }
+  }
+  if (requiredFields && requiredFields.length > 0) {
+    for (const reqKey of requiredFields) {
+      if (isEmptyValue(record[reqKey])) {
+        return { valid: false, reason: `Required field "${reqKey}" is missing or empty` };
+      }
+    }
+  } else {
+    const hasAnyNonEmpty = keys.some((k) => !isEmptyValue(record[k]));
+    if (!hasAnyNonEmpty) {
+      return { valid: false, reason: "All fields in payload are empty" };
+    }
+  }
+  return { valid: true };
+}
+function normalizeValidatorResult(res) {
+  if (typeof res === "boolean") {
+    return res ? { valid: true } : { valid: false, reason: "Custom sanity validator returned false" };
+  }
+  return res.valid ? { valid: true } : { valid: false, reason: res.reason || "Custom sanity validation failed" };
+}
+function parseNonnegativeEnvNumber(names) {
+  for (const name of names) {
+    const raw = process.env[name];
+    if (raw !== void 0 && raw.trim() !== "") {
+      const num = Number(raw);
+      if (Number.isFinite(num) && num >= 0) {
+        return num;
+      }
+    }
+  }
+  return void 0;
+}
+var BillingGuard = class {
+  actorName;
+  events;
+  maxTotalChargeUsd;
+  maxPaidDatasetItems;
+  requestId;
+  estimatedProxyCostPerGbUsd;
+  chargeAdapter;
+  pushDataAdapter;
+  getBytesDownloadedFn;
+  simulationMode;
+  grossRevenueEstimated;
+  getEstimatedProxyCostUsd;
+  exhaustedEvents = /* @__PURE__ */ new Set();
+  pendingCharge = Promise.resolve();
+  budgetExhausted = false;
+  startedAtMs = Date.now();
+  peakMemoryMb = Math.round(process.memoryUsage().rss / (1024 * 1024) * 100) / 100;
+  manualBytesDownloaded = 0;
+  chargedCounts = {};
+  totalDatasetItemsCharged = 0;
+  skippedSanityFailures = 0;
+  sanityFailureReasons = {};
+  constructor(options) {
+    this.actorName = options.actorName;
+    this.events = { ...options.events };
+    this.requestId = options.requestId;
+    this.chargeAdapter = options.chargeAdapter;
+    this.pushDataAdapter = options.pushDataAdapter;
+    this.getBytesDownloadedFn = options.getBytesDownloaded;
+    this.getEstimatedProxyCostUsd = options.getEstimatedProxyCostUsd;
+    this.estimatedProxyCostPerGbUsd = options.estimatedProxyCostPerGbUsd ?? 0;
+    let platformPpeEnabled = false;
+    let usesRunPrices = false;
+    if (!options.chargeAdapter && Actor.isAtHome() && options.simulationMode !== true) {
+      const manager = Actor.getChargingManager();
+      const pricing = manager.getPricingInfo();
+      platformPpeEnabled = pricing.isPayPerEvent;
+      if (platformPpeEnabled) {
+        for (const [name, spec] of Object.entries(this.events)) {
+          if (!Object.hasOwn(pricing.perEventPrices, name)) {
+            throw new Error(`Pay-per-event pricing is missing event "${name}"`);
+          }
+          if (!manager.isMultiTenant) {
+            const priceUsd = pricing.perEventPrices[name];
+            if (priceUsd === void 0 || !Number.isFinite(priceUsd) || priceUsd < 0) {
+              throw new Error(`Missing run price for pay-per-event event "${name}"`);
+            }
+            this.events[name] = { ...spec, priceUsd };
+          }
+        }
+        usesRunPrices = !manager.isMultiTenant;
+      }
+    }
+    this.grossRevenueEstimated = !usesRunPrices;
+    this.simulationMode = options.simulationMode ?? !(options.chargeAdapter || platformPpeEnabled);
+    const envMaxUsd = parseNonnegativeEnvNumber([
+      "ACTOR_MAX_TOTAL_CHARGE_USD",
+      "APIFY_MAX_TOTAL_CHARGE_USD"
+    ]);
+    if (options.maxTotalChargeUsd !== void 0 && envMaxUsd !== void 0) {
+      this.maxTotalChargeUsd = Math.min(options.maxTotalChargeUsd, envMaxUsd);
+    } else {
+      this.maxTotalChargeUsd = options.maxTotalChargeUsd ?? envMaxUsd;
+    }
+    const envMaxItems = parseNonnegativeEnvNumber(["ACTOR_MAX_PAID_DATASET_ITEMS"]);
+    if (options.maxPaidDatasetItems !== void 0 && envMaxItems !== void 0) {
+      this.maxPaidDatasetItems = Math.min(options.maxPaidDatasetItems, envMaxItems);
+    } else {
+      this.maxPaidDatasetItems = options.maxPaidDatasetItems ?? envMaxItems;
+    }
+    for (const [eventName, spec] of Object.entries(this.events)) {
+      if (!Number.isFinite(spec.priceUsd) || spec.priceUsd < 0) throw new Error(`Invalid price for "${eventName}"`);
+      this.chargedCounts[eventName] = 0;
+    }
+    this.refreshBudget();
+  }
+  linkByteCounter(fn) {
+    this.getBytesDownloadedFn = fn;
+  }
+  addBytesDownloaded(bytes) {
+    if (Number.isFinite(bytes) && bytes > 0) {
+      this.manualBytesDownloaded += bytes;
+    }
+  }
+  isBudgetExhausted() {
+    return this.budgetExhausted;
+  }
+  getGrossRevenueUsd() {
+    let total = 0;
+    for (const [eventName, count] of Object.entries(this.chargedCounts)) {
+      const spec = this.events[eventName];
+      if (spec) {
+        total += count * spec.priceUsd;
+      }
+    }
+    return Math.round(total * 1e6) / 1e6;
+  }
+  sampleMemory() {
+    const rssMb = Math.round(process.memoryUsage().rss / (1024 * 1024) * 100) / 100;
+    if (rssMb > this.peakMemoryMb) {
+      this.peakMemoryMb = rssMb;
+    }
+  }
+  recordSanityFailure(reason) {
+    this.skippedSanityFailures += 1;
+    this.sanityFailureReasons[reason] = (this.sanityFailureReasons[reason] ?? 0) + 1;
+  }
+  /**
+   * Validates an item against both built-in anti-404/anti-WAF checks and event/caller validators.
+   */
+  validateItem(eventName, item, overrideValidator) {
+    const spec = this.events[eventName];
+    const baseline = runBaselineSanityCheck(item, spec?.requiredFields);
+    if (!baseline.valid) {
+      return baseline;
+    }
+    if (spec?.validator) {
+      const specCheck = normalizeValidatorResult(spec.validator(item));
+      if (!specCheck.valid) {
+        return specCheck;
+      }
+    }
+    if (overrideValidator) {
+      const customCheck = normalizeValidatorResult(overrideValidator(item));
+      if (!customCheck.valid) {
+        return customCheck;
+      }
+    }
+    return { valid: true };
+  }
+  refreshBudget() {
+    const remaining = (this.maxTotalChargeUsd ?? Infinity) - this.getGrossRevenueUsd();
+    this.budgetExhausted = this.maxPaidDatasetItems !== void 0 && this.totalDatasetItemsCharged >= Math.floor(this.maxPaidDatasetItems) || Object.entries(this.events).every(([name, spec]) => this.exhaustedEvents.has(name) || spec.priceUsd > remaining + Number.EPSILON);
+  }
+  enqueue(operation) {
+    const next = this.pendingCharge.then(operation);
+    this.pendingCharge = next.catch(() => void 0);
+    return next;
+  }
+  charge(params) {
+    return this.enqueue(() => this.applyCharge(params));
+  }
+  async applyCharge(params, persist) {
+    this.sampleMemory();
+    const { eventName, count = 1, payload, validator, countsAsDatasetItem = false } = params;
+    const result = (chargedCount, reason, detail) => ({
+      charged: chargedCount > 0,
+      chargedCount,
+      simulated: this.simulationMode,
+      budgetExhausted: this.budgetExhausted,
+      reason,
+      detail
+    });
+    if (!Number.isSafeInteger(count) || count <= 0) return result(0, "ZERO_COUNT");
+    if (!Object.hasOwn(this.events, eventName)) return result(0, "UNKNOWN_EVENT");
+    const spec = this.events[eventName];
+    if (payload !== void 0 || validator || spec.requiredFields?.length || spec.validator) {
+      const validation = this.validateItem(eventName, payload, validator);
+      if (!validation.valid) {
+        const detail = validation.reason ?? "Sanity check failed";
+        this.recordSanityFailure(detail);
+        return result(0, "SANITY_CHECK_FAILED", detail);
+      }
+    }
+    let allowed = count;
+    if (countsAsDatasetItem && this.budgetExhausted || this.exhaustedEvents.has(eventName)) {
+      return result(0, "BUDGET_LIMIT_REACHED");
+    }
+    if (this.maxPaidDatasetItems !== void 0 && countsAsDatasetItem) {
+      allowed = Math.min(allowed, Math.floor(this.maxPaidDatasetItems - this.totalDatasetItemsCharged));
+    }
+    if (this.maxTotalChargeUsd !== void 0 && spec.priceUsd > 0) {
+      const remaining = this.maxTotalChargeUsd - this.getGrossRevenueUsd();
+      allowed = Math.min(allowed, Math.floor((remaining + Number.EPSILON) / spec.priceUsd));
+    }
+    if (!this.simulationMode && !this.chargeAdapter) {
+      const manager = Actor.getChargingManager();
+      if (!manager.isMultiTenant) {
+        allowed = Math.min(allowed, manager.calculateMaxEventChargeCountWithinLimit(eventName));
+      }
+    }
+    if (allowed <= 0) {
+      this.exhaustedEvents.add(eventName);
+      this.refreshBudget();
+      return result(0, "BUDGET_LIMIT_REACHED");
+    }
+    let receipt;
+    if (!this.simulationMode && persist && !this.chargeAdapter && !this.pushDataAdapter) {
+      const combined = await Actor.pushData(persist, eventName);
+      receipt = { ...combined, chargedCount: Math.min(1, combined.chargedCount) };
+    } else {
+      if (!this.simulationMode) {
+        const chargeParams = { eventName, count: allowed, ...this.requestId ? { requestId: this.requestId } : {} };
+        receipt = this.chargeAdapter ? await this.chargeAdapter(chargeParams) : await Actor.charge(chargeParams);
+      }
+      if (persist && (!receipt || receipt.chargedCount > 0)) {
+        if (this.pushDataAdapter) await this.pushDataAdapter(persist);
+        else await Actor.pushData(persist);
+      }
+    }
+    const actual = receipt?.chargedCount ?? allowed;
+    if (!Number.isSafeInteger(actual) || actual < 0 || actual > allowed) throw new Error("Invalid charge receipt");
+    if (actual === 0 && !receipt?.eventChargeLimitReached) {
+      throw new Error(`Charge for "${eventName}" was not acknowledged`);
+    }
+    this.chargedCounts[eventName] = (this.chargedCounts[eventName] ?? 0) + actual;
+    if (countsAsDatasetItem) this.totalDatasetItemsCharged += actual;
+    if (receipt?.eventChargeLimitReached || actual < allowed) {
+      this.exhaustedEvents.add(eventName);
+      for (const [name, remaining] of Object.entries(receipt?.chargeableWithinLimit ?? {})) {
+        if (remaining <= 0) this.exhaustedEvents.add(name);
+      }
+    }
+    this.refreshBudget();
+    return result(actual, actual > 0 ? "OK" : "BUDGET_LIMIT_REACHED");
+  }
+  async chargeAndPush(item, options) {
+    const persist = options.pushToDataset !== false;
+    const chargeResult = await this.enqueue(() => this.applyCharge(
+      { eventName: options.eventName, payload: item, validator: options.validator, countsAsDatasetItem: true },
+      persist ? item : void 0
+    ));
+    return { pushed: persist && chargeResult.charged, chargeResult };
+  }
+  /**
+   * Calculates unit economics & net margin under Apify's official PPE formula:
+   * `Profit = (0.8 * Paid_Revenue) - Platform_Usage_Costs`
+   */
+  getTelemetryReport() {
+    this.sampleMemory();
+    const durationMs = Math.max(1, Date.now() - this.startedAtMs);
+    const durationHours = durationMs / 36e5;
+    const effectiveMemoryGb = Math.max(0.25, (parseNonnegativeEnvNumber(["ACTOR_MEMORY_MBYTES", "APIFY_MEMORY_MBYTES"]) ?? this.peakMemoryMb) / 1024);
+    const estimatedComputeUnits = effectiveMemoryGb * durationHours;
+    const estimatedComputeCostUsd = estimatedComputeUnits * 0.3;
+    const bytesDownloaded = (this.getBytesDownloadedFn ? this.getBytesDownloadedFn() : 0) + this.manualBytesDownloaded;
+    const gigabytesDownloaded = bytesDownloaded / (1024 * 1024 * 1024);
+    const estimatedProxyTrafficCostUsd = this.getEstimatedProxyCostUsd?.() ?? gigabytesDownloaded * this.estimatedProxyCostPerGbUsd;
+    const estimatedPlatformUsageCostUsd = estimatedComputeCostUsd + estimatedProxyTrafficCostUsd;
+    const grossRevenueUsd = this.getGrossRevenueUsd();
+    const developerRevenueShareUsd = 0.8 * grossRevenueUsd;
+    const estimatedNetProfitUsd = developerRevenueShareUsd - estimatedPlatformUsageCostUsd;
+    const estimatedNetMarginPct = grossRevenueUsd > 0 ? Math.round(estimatedNetProfitUsd / grossRevenueUsd * 1e4) / 100 : 0;
+    const totalChargedEvents = Object.values(this.chargedCounts).reduce((acc, n) => acc + n, 0);
+    const kilobytesPerChargedEvent = totalChargedEvents > 0 ? Math.round(bytesDownloaded / 1024 / totalChargedEvents * 100) / 100 : 0;
+    return {
+      actorName: this.actorName,
+      mode: this.simulationMode ? "local-simulation" : "cloud-ppe",
+      durationMs,
+      peakMemoryMb: this.peakMemoryMb,
+      bytesDownloaded,
+      kilobytesPerChargedEvent,
+      eventsCharged: { ...this.chargedCounts },
+      totalChargedEvents,
+      skippedSanityFailures: this.skippedSanityFailures,
+      sanityFailureReasons: { ...this.sanityFailureReasons },
+      budgetExhausted: this.budgetExhausted,
+      grossRevenueUsd: Number(grossRevenueUsd.toFixed(6)),
+      grossRevenueEstimated: this.grossRevenueEstimated,
+      developerRevenueShareUsd: Number(developerRevenueShareUsd.toFixed(6)),
+      estimatedComputeUnits: Number(estimatedComputeUnits.toFixed(6)),
+      estimatedComputeCostUsd: Number(estimatedComputeCostUsd.toFixed(6)),
+      estimatedProxyTrafficCostUsd: Number(estimatedProxyTrafficCostUsd.toFixed(6)),
+      estimatedPlatformUsageCostUsd: Number(estimatedPlatformUsageCostUsd.toFixed(6)),
+      estimatedNetProfitUsd: Number(estimatedNetProfitUsd.toFixed(6)),
+      estimatedNetMarginPct
+    };
+  }
+  printMarginReport() {
+    const r = this.getTelemetryReport();
+    const marginBadge = r.totalChargedEvents === 0 ? "N/A (0 billable events)" : r.estimatedNetMarginPct >= 70 ? `${r.estimatedNetMarginPct.toFixed(2)}% (HEALTHY >=70%)` : `${r.estimatedNetMarginPct.toFixed(2)}% (BELOW 70% TARGET - OPTIMIZE TRAFFIC/CU!)`;
+    crawleeLog.info(
+      [
+        `================ [PPE Margin Telemetry: ${r.actorName}] ================`,
+        `Billing Mode         : ${r.mode}`,
+        `Charged Events       : ${r.totalChargedEvents} ${JSON.stringify(r.eventsCharged)}`,
+        `Sanity Skips (Saved) : ${r.skippedSanityFailures}`,
+        `Duration / Peak RSS  : ${(r.durationMs / 1e3).toFixed(2)}s / ${r.peakMemoryMb.toFixed(1)} MB (${r.estimatedComputeUnits.toFixed(5)} CU)`,
+        `Downstream Traffic   : ${(r.bytesDownloaded / 1024).toFixed(2)} KB (${r.kilobytesPerChargedEvent.toFixed(2)} KB/event)`,
+        `${r.grossRevenueEstimated ? "Estimated Revenue    " : "Gross Paid Revenue   "}: $${r.grossRevenueUsd.toFixed(5)}`,
+        `80% Dev Share        : $${r.developerRevenueShareUsd.toFixed(5)}`,
+        `Platform Usage Cost  : $${r.estimatedPlatformUsageCostUsd.toFixed(6)} (CU: $${r.estimatedComputeCostUsd.toFixed(6)}, Proxy: $${r.estimatedProxyTrafficCostUsd.toFixed(6)})`,
+        `Estimated Net Profit : $${r.estimatedNetProfitUsd.toFixed(5)} | Net Margin: ${marginBadge}`,
+        `========================================================================`
+      ].join("\n")
+    );
+    return r;
+  }
+};
+
+// ../../packages/actor-core/src/dual-mode-runner.ts
+import http from "http";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { Actor as Actor3, log as crawleeLog3 } from "apify";
+
+// ../../packages/actor-core/src/http-engine.ts
+import { Actor as Actor2, log as crawleeLog2 } from "apify";
+import { gotScraping as gotScraping2 } from "got-scraping";
+import { isIP as isIP2 } from "net";
+import { setTimeout as delay } from "timers/promises";
+
+// ../../packages/actor-core/src/public-target.ts
+import { gotScraping } from "got-scraping";
+import { lookup } from "dns/promises";
+import { BlockList, isIP } from "net";
+var reserved = new BlockList();
+var reservedV4 = [
+  ["0.0.0.0", 8],
+  ["10.0.0.0", 8],
+  ["100.64.0.0", 10],
+  ["127.0.0.0", 8],
+  ["169.254.0.0", 16],
+  ["172.16.0.0", 12],
+  ["192.0.0.0", 24],
+  ["192.0.2.0", 24],
+  ["192.88.99.0", 24],
+  ["192.168.0.0", 16],
+  ["198.18.0.0", 15],
+  ["198.51.100.0", 24],
+  ["203.0.113.0", 24],
+  ["224.0.0.0", 4],
+  ["240.0.0.0", 4]
+];
+for (const [address, prefix] of reservedV4) reserved.addSubnet(address, prefix);
+reserved.addSubnet("2001::", 23, "ipv6");
+reserved.addSubnet("2001:db8::", 32, "ipv6");
+reserved.addSubnet("2002::", 16, "ipv6");
+reserved.addSubnet("3fff::", 20, "ipv6");
+var globalV6 = new BlockList();
+globalV6.addSubnet("2000::", 3, "ipv6");
+function publicAddress(address) {
+  if (isIP(address) === 4) return !reserved.check(address, "ipv4");
+  return isIP(address) === 6 && globalV6.check(address, "ipv6") && !reserved.check(address, "ipv6");
+}
+async function resolvePublicDns(host, proxyUrl, resolver, cache) {
+  const key = resolver.href + "|" + host;
+  const cached = cache?.get(key);
+  if (cached && cached.expiresAt > Date.now()) return cached.addresses;
+  for (const type of [1, 28]) {
+    const data = await gotScraping({
+      url: resolver,
+      searchParams: { name: host, type },
+      headers: { accept: "application/dns-json" },
+      proxyUrl,
+      http2: false,
+      useHeaderGenerator: false,
+      followRedirect: false,
+      https: { rejectUnauthorized: true },
+      retry: { limit: 0 },
+      timeout: { request: 5e3 }
+    }).json();
+    if (data.Status !== 0) break;
+    const addresses = (data.Answer ?? []).filter((record) => record.type === type).map((record) => ({ address: record.data, family: isIP(record.data) }));
+    if (addresses.length) {
+      const ttl = Math.min(60, ...(data.Answer ?? []).map((record) => record.TTL ?? 0));
+      if (cache && ttl > 0 && addresses.every(({ address }) => publicAddress(address))) {
+        if (cache.size >= 128) cache.delete(cache.keys().next().value);
+        cache.set(key, { addresses, expiresAt: Date.now() + ttl * 1e3 });
+      }
+      return addresses;
+    }
+  }
+  return [];
+}
+async function pinPublicTarget(origin, localProxyUrl, cache) {
+  if (!["https:", "http:"].includes(origin.protocol) || origin.username || origin.password) {
+    throw new Error("[TargetGuard] Expected a public HTTP(S) URL without credentials");
+  }
+  const host = origin.hostname.replace(/^\[|\]$/g, "");
+  const family = isIP(host);
+  const resolverUrl = process.env.ACTOR_PUBLIC_DNS_RESOLVER_URL;
+  const name = host.toLowerCase().replace(/\.$/, "");
+  if (!family && (!name.includes(".") || /(?:^|\.)(localhost|local|localdomain|internal|lan|home|corp|arpa|invalid|test|example|onion)$/.test(name))) {
+    throw new Error("[TargetGuard] A public DNS name is required");
+  }
+  let addresses;
+  if (family) {
+    addresses = [{ address: host, family }];
+  } else if (resolverUrl && localProxyUrl) {
+    const resolver = new URL(resolverUrl);
+    if (resolver.protocol !== "https:") throw new Error("[TargetGuard] Public DNS resolver must use HTTPS");
+    addresses = await resolvePublicDns(name, localProxyUrl, resolver, cache);
+  } else {
+    addresses = await lookup(host, { all: true });
+  }
+  if (!addresses.length || addresses.some(({ address: address2 }) => !publicAddress(address2))) {
+    throw new Error("[TargetGuard] Destination did not resolve exclusively to public IP addresses");
+  }
+  const { address, family: version } = addresses.find((entry) => entry.family === 4) ?? addresses[0];
+  const pinned = new URL(origin);
+  pinned.hostname = version === 6 ? `[${address}]` : address;
+  return pinned;
+}
+
+// ../../packages/actor-core/src/http-engine.ts
+var BROWSER_PROFILES = [
+  {
+    os: "windows",
+    browser: "chrome",
+    acceptLanguage: "en-US,en;q=0.9",
+    userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    secChUa: '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
+    secChUaPlatform: '"Windows"'
+  },
+  {
+    os: "macos",
+    browser: "chrome",
+    acceptLanguage: "en-US,en;q=0.9",
+    userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    secChUa: '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
+    secChUaPlatform: '"macOS"'
+  },
+  {
+    os: "windows",
+    browser: "edge",
+    acceptLanguage: "en-US,en;q=0.9,en-GB;q=0.8",
+    userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0",
+    secChUa: '"Microsoft Edge";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
+    secChUaPlatform: '"Windows"'
+  },
+  {
+    os: "macos",
+    browser: "chrome",
+    acceptLanguage: "en-GB,en-US;q=0.9,en;q=0.8",
+    userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
+    secChUa: '"Google Chrome";v="130", "Chromium";v="130", "Not_A Brand";v="24"',
+    secChUaPlatform: '"macOS"'
+  }
+];
+var RETRIABLE_STATUS_CODES = /* @__PURE__ */ new Set([408, 425, 429, 500, 502, 503, 504]);
+var BLOCK_ESCALATION_CODES = /* @__PURE__ */ new Set([403, 429]);
+var AsyncSemaphore = class {
+  constructor(maxConcurrency) {
+    this.maxConcurrency = maxConcurrency;
+  }
+  maxConcurrency;
+  active = 0;
+  queue = [];
+  async acquire() {
+    if (this.active < this.maxConcurrency) {
+      this.active += 1;
+      return;
+    }
+    await new Promise((resolve) => {
+      this.queue.push(() => {
+        this.active += 1;
+        resolve();
+      });
+    });
+  }
+  release() {
+    this.active = Math.max(0, this.active - 1);
+    const next = this.queue.shift();
+    if (next) next();
+  }
+};
+function getEnvProxyUrl() {
+  const raw = process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy || process.env.ALL_PROXY;
+  return raw && raw.trim().length > 0 ? raw.trim() : void 0;
+}
+var HttpEngine = class {
+  signal;
+  maxConcurrency;
+  maxRetries;
+  baseRetryDelayMs;
+  timeoutMs;
+  maxResponseBytes;
+  rejectMediaStreams;
+  defaultProxyTier;
+  escalateToDatacenterOnBlock;
+  proxyConfigInput;
+  customDatacenterResolver;
+  semaphore;
+  publicDnsCache = /* @__PURE__ */ new Map();
+  profileCursor = 0;
+  totalBytesDownloaded = 0;
+  estimatedProxyCostUsd = 0;
+  totalRequests = 0;
+  retriedRequests = 0;
+  proxyTierCounts = {
+    direct: 0,
+    datacenter: 0,
+    custom: 0
+  };
+  cachedApifyProxy;
+  constructor(options = {}) {
+    this.signal = options.signal;
+    this.maxConcurrency = Math.max(1, options.maxConcurrency ?? 8);
+    this.maxRetries = Math.max(0, options.maxRetries ?? 3);
+    this.baseRetryDelayMs = Math.max(100, options.baseRetryDelayMs ?? 600);
+    this.timeoutMs = Math.max(1e3, options.timeoutMs ?? 2e4);
+    this.maxResponseBytes = options.maxResponseBytes ?? 5 * 1024 * 1024;
+    this.rejectMediaStreams = options.rejectMediaStreams ?? true;
+    this.escalateToDatacenterOnBlock = options.escalateToDatacenterOnBlock ?? true;
+    this.proxyConfigInput = options.proxyConfiguration;
+    this.customDatacenterResolver = options.datacenterProxyUrlResolver;
+    this.semaphore = new AsyncSemaphore(this.maxConcurrency);
+    if (options.defaultProxyTier) {
+      this.defaultProxyTier = options.defaultProxyTier;
+    } else if (options.proxyConfiguration?.proxyUrls?.length || options.proxyConfiguration?.apifyProxyGroups?.some((g) => /residential/i.test(g))) {
+      crawleeLog2.warning(
+        "[HttpEngine][CostGuard] Residential/custom proxy detected in input ($8+/GB risk). Media streams & oversize responses remain strictly blocked."
+      );
+      this.defaultProxyTier = "custom";
+    } else if (options.proxyConfiguration?.useApifyProxy) {
+      this.defaultProxyTier = "datacenter";
+    } else {
+      this.defaultProxyTier = "direct";
+    }
+  }
+  getBytesDownloaded() {
+    return this.totalBytesDownloaded;
+  }
+  getEstimatedProxyCostUsd() {
+    return this.estimatedProxyCostUsd;
+  }
+  getEstimatedProxyCostPerGbUsd() {
+    if (this.proxyTierCounts.custom > 0) {
+      const usesResidential = this.proxyConfigInput?.apifyProxyGroups?.some(
+        (g) => /residential/i.test(g)
+      );
+      return usesResidential ? 8 : 0.5;
+    }
+    if (this.proxyTierCounts.datacenter > 0) {
+      return 0.1;
+    }
+    return 0;
+  }
+  getStats() {
+    return {
+      totalRequests: this.totalRequests,
+      retriedRequests: this.retriedRequests,
+      totalBytesDownloaded: this.totalBytesDownloaded,
+      proxyTierCounts: { ...this.proxyTierCounts }
+    };
+  }
+  nextBrowserProfile() {
+    const profile = BROWSER_PROFILES[this.profileCursor % BROWSER_PROFILES.length];
+    this.profileCursor += 1;
+    return profile;
+  }
+  async resolveProxyUrl(tier) {
+    if (tier === "direct") {
+      return getEnvProxyUrl();
+    }
+    if (tier === "custom" && this.proxyConfigInput?.proxyUrls?.length) {
+      const idx = this.totalRequests % this.proxyConfigInput.proxyUrls.length;
+      return this.proxyConfigInput.proxyUrls[idx];
+    }
+    if (this.customDatacenterResolver) {
+      const resolved = await this.customDatacenterResolver();
+      if (resolved) return resolved;
+    }
+    if (Actor2.isAtHome() || Boolean(process.env.APIFY_PROXY_PASSWORD)) {
+      if (this.cachedApifyProxy === void 0) {
+        try {
+          const customGroups = tier === "custom" && this.proxyConfigInput?.apifyProxyGroups?.length ? this.proxyConfigInput.apifyProxyGroups : void 0;
+          const cfg = customGroups ? await Actor2.createProxyConfiguration({ groups: customGroups }) : await Actor2.createProxyConfiguration();
+          this.cachedApifyProxy = cfg ?? null;
+        } catch (err) {
+          crawleeLog2.warning(
+            `[HttpEngine] Could not initialize Apify Proxy (${err instanceof Error ? err.message : String(err)}); continuing without Apify Proxy.`
+          );
+          this.cachedApifyProxy = null;
+        }
+      }
+      if (this.cachedApifyProxy) {
+        return await this.cachedApifyProxy.newUrl(`sess_${this.totalRequests % 32}`);
+      }
+    }
+    return getEnvProxyUrl();
+  }
+  async request(options) {
+    this.signal?.throwIfAborted();
+    await this.semaphore.acquire();
+    try {
+      return await this.executeWithRetry(options);
+    } finally {
+      this.semaphore.release();
+    }
+  }
+  async getJson(url, options = {}) {
+    return await this.request({ ...options, url, method: "GET", parseJson: true });
+  }
+  async postJson(url, jsonBody, options = {}) {
+    return await this.request({
+      ...options,
+      url,
+      method: "POST",
+      json: jsonBody,
+      parseJson: true
+    });
+  }
+  async postFormJson(url, formFields, options = {}) {
+    return await this.request({
+      ...options,
+      url,
+      method: "POST",
+      form: formFields,
+      parseJson: true
+    });
+  }
+  async executeWithRetry(options) {
+    const maxRetries = options.maxRetries ?? this.maxRetries;
+    const timeoutMs = options.timeoutMs ?? this.timeoutMs;
+    let currentTier = options.proxyTier ?? this.defaultProxyTier;
+    const startedAt = Date.now();
+    let lastError;
+    for (let attempt = 1; attempt <= maxRetries + 1; attempt++) {
+      this.signal?.throwIfAborted();
+      this.totalRequests += 1;
+      if (attempt > 1) {
+        this.retriedRequests += 1;
+      }
+      const profile = this.nextBrowserProfile();
+      const proxyUrl = await this.resolveProxyUrl(currentTier);
+      this.proxyTierCounts[currentTier] += 1;
+      const customHeaderKeys = new Set(
+        Object.keys(options.headers ?? {}).map((h) => h.toLowerCase())
+      );
+      const hasCustomUa = customHeaderKeys.has("user-agent");
+      const wantBrowserHeaders = options.useBrowserHeaders ?? !hasCustomUa;
+      const useHeaderGenerator = !options.publicTarget && wantBrowserHeaders;
+      const defaultHeaders = {
+        "accept-encoding": "gzip, deflate, br",
+        ...options.parseJson ? { accept: "application/json, text/plain, */*" } : {},
+        ...useHeaderGenerator ? { "accept-language": profile.acceptLanguage } : {},
+        ...options.publicTarget && wantBrowserHeaders ? {
+          "user-agent": profile.userAgent,
+          "accept-language": profile.acceptLanguage,
+          "sec-ch-ua": profile.secChUa,
+          "sec-ch-ua-mobile": "?0",
+          "sec-ch-ua-platform": profile.secChUaPlatform,
+          "sec-fetch-dest": options.parseJson ? "empty" : "document",
+          "sec-fetch-mode": options.parseJson ? "cors" : "navigate",
+          "sec-fetch-site": options.parseJson ? "same-origin" : "none",
+          ...options.parseJson ? {} : {
+            accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+            "upgrade-insecure-requests": "1"
+          }
+        } : {}
+      };
+      const headers = {};
+      for (const [k, v] of Object.entries(defaultHeaders)) {
+        if (!customHeaderKeys.has(k.toLowerCase())) {
+          headers[k] = v;
+        }
+      }
+      if (options.headers) {
+        Object.assign(headers, options.headers);
+      }
+      let bodyPayload = options.body;
+      if (options.form) {
+        bodyPayload = new URLSearchParams(options.form).toString();
+        if (!Object.keys(headers).some((k) => k.toLowerCase() === "content-type")) {
+          headers["content-type"] = "application/x-www-form-urlencoded;charset=UTF-8";
+        }
+      } else if (options.json !== void 0) {
+        bodyPayload = JSON.stringify(options.json);
+        if (!Object.keys(headers).some((k) => k.toLowerCase() === "content-type")) {
+          headers["content-type"] = "application/json";
+        }
+      }
+      const cleanSearchParams = {};
+      if (options.searchParams) {
+        for (const [k, v] of Object.entries(options.searchParams)) {
+          if (v !== void 0) {
+            cleanSearchParams[k] = v;
+          }
+        }
+      }
+      const isGoogleFrontEnd = /(?:^|\.)(?:google\.com|youtube\.com|googleusercontent\.com|googlesyndication\.com)$/i.test(
+        new URL(options.url).hostname
+      );
+      const enableHttp2 = !options.publicTarget && (options.http2 ?? (!isGoogleFrontEnd && attempt === 1));
+      try {
+        let origin = new URL(options.url);
+        for (const [key, value] of Object.entries(cleanSearchParams)) origin.searchParams.set(key, String(value));
+        const localProxyUrl = getEnvProxyUrl();
+        const target = options.publicTarget ? await pinPublicTarget(origin, localProxyUrl, this.publicDnsCache) : origin;
+        if (options.publicTarget) {
+          for (const k of Object.keys(headers)) {
+            if (k.toLowerCase() === "host") delete headers[k];
+          }
+          headers.host = origin.host;
+        }
+        const tlsName = (url) => isIP2(url.hostname.replace(/^\[|\]$/g, "")) ? void 0 : url.hostname;
+        const stream = gotScraping2.stream({
+          url: target,
+          signal: this.signal,
+          method: options.method ?? "GET",
+          headers,
+          ...bodyPayload !== void 0 ? { body: bodyPayload } : {},
+          ...proxyUrl ? { proxyUrl } : {},
+          http2: enableHttp2,
+          https: { rejectUnauthorized: true, ...options.publicTarget ? { serverName: tlsName(origin) } : {} },
+          ...options.publicTarget ? { hooks: {
+            beforeRedirect: [(async (redirect, response) => {
+              const next = new URL(response.headers.location, origin);
+              if (next.origin !== origin.origin) {
+                delete redirect.headers.authorization;
+                delete redirect.headers.cookie;
+              }
+              redirect.url = await pinPublicTarget(next, localProxyUrl, this.publicDnsCache);
+              redirect.headers.host = next.host;
+              redirect.https.serverName = tlsName(next);
+              origin = next;
+            })]
+          } } : {},
+          useHeaderGenerator,
+          ...useHeaderGenerator ? {
+            headerGeneratorOptions: {
+              browsers: [{ name: profile.browser, minVersion: 128 }],
+              devices: ["desktop"],
+              operatingSystems: [profile.os],
+              locales: ["en-US"]
+            }
+          } : {},
+          throwHttpErrors: false,
+          timeout: { request: timeoutMs },
+          retry: { limit: 0 }
+          // Managed explicitly by HttpEngine for jitter & tier escalation
+        });
+        let rawBytes = 0;
+        const chunks = [];
+        stream.once("response", (res2) => {
+          const type = String(res2.headers["content-type"] ?? "").trim().toLowerCase();
+          if (this.rejectMediaStreams && /^(video|audio)\//.test(type)) {
+            stream.destroy(new Error(`[CostGuard] Blocked media content type ${type}`));
+          } else if (Number(res2.headers["content-length"]) > this.maxResponseBytes) {
+            stream.destroy(new Error(`[CostGuard] Response exceeds ${this.maxResponseBytes} bytes`));
+          }
+        });
+        const residential = this.proxyConfigInput?.apifyProxyGroups?.some((group) => /residential/i.test(group));
+        const proxyRate = !proxyUrl || currentTier === "direct" ? 0 : currentTier === "custom" ? residential ? 8 : 0.5 : 0.1;
+        for await (const data of stream) {
+          const chunk = Buffer.isBuffer(data) ? data : Buffer.from(data);
+          rawBytes += chunk.length;
+          this.totalBytesDownloaded += chunk.length;
+          this.estimatedProxyCostUsd += chunk.length / 1024 ** 3 * proxyRate;
+          if (rawBytes > this.maxResponseBytes) {
+            throw new Error(`[CostGuard] Response exceeds ${this.maxResponseBytes} bytes`);
+          }
+          chunks.push(chunk);
+        }
+        const res = stream.response;
+        if (!res) throw new Error("Missing HTTP response");
+        const canEscalate = !options.publicTarget && BLOCK_ESCALATION_CODES.has(res.statusCode) && currentTier === "direct" && this.escalateToDatacenterOnBlock && (Boolean(this.customDatacenterResolver) || Actor2.isAtHome() || Boolean(process.env.APIFY_PROXY_PASSWORD));
+        if (attempt <= maxRetries && (RETRIABLE_STATUS_CODES.has(res.statusCode) || canEscalate)) {
+          if (canEscalate) {
+            currentTier = "datacenter";
+            crawleeLog2.info(`[HttpEngine] Escalating proxy tier direct -> datacenter after HTTP ${res.statusCode} on ${options.url}`);
+          }
+          const retryAfterHeader = res.headers["retry-after"];
+          const retryAfterSec = retryAfterHeader ? Number(retryAfterHeader) : NaN;
+          const backoffMs = canEscalate ? 300 : Number.isFinite(retryAfterSec) ? Math.min(15e3, retryAfterSec * 1e3) : this.computeBackoffMs(attempt);
+          await delay(backoffMs, void 0, { signal: this.signal });
+          continue;
+        }
+        const text = Buffer.concat(chunks, rawBytes).toString("utf8");
+        let parsedData;
+        if (options.parseJson && text.trim().length > 0) {
+          const normalized = text.replace(/^\)\]\}'\s*/, "").trim();
+          try {
+            parsedData = JSON.parse(normalized);
+          } catch (err) {
+            if (res.statusCode < 400) throw err;
+          }
+        }
+        return {
+          statusCode: res.statusCode,
+          headers: res.headers,
+          text,
+          data: parsedData,
+          bytes: rawBytes,
+          durationMs: Date.now() - startedAt,
+          attempts: attempt,
+          proxyTierUsed: currentTier,
+          url: options.publicTarget ? origin.href : res.url || options.url
+        };
+      } catch (err) {
+        this.signal?.throwIfAborted();
+        lastError = err;
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes("[CostGuard]") || msg.includes("[TargetGuard]") || attempt > maxRetries) {
+          throw err;
+        }
+        const backoffMs = this.computeBackoffMs(attempt);
+        crawleeLog2.debug(
+          `[HttpEngine] Attempt ${attempt}/${maxRetries + 1} failed (${msg}); retrying in ${backoffMs}ms`
+        );
+        await delay(backoffMs, void 0, { signal: this.signal });
+      }
+    }
+    throw lastError instanceof Error ? lastError : new Error("HTTP request failed after retries");
+  }
+  computeBackoffMs(attempt) {
+    const exp = this.baseRetryDelayMs * Math.pow(2, attempt - 1);
+    const jitter = Math.floor(Math.random() * this.baseRetryDelayMs);
+    return Math.min(15e3, exp + jitter);
+  }
+};
+
+// ../../packages/actor-core/src/dual-mode-runner.ts
+function createDefaultLogger() {
+  return {
+    info: (msg, data) => data ? crawleeLog3.info(msg, data) : crawleeLog3.info(msg),
+    warning: (msg, data) => data ? crawleeLog3.warning(msg, data) : crawleeLog3.warning(msg),
+    error: (msg, data) => data ? crawleeLog3.error(msg, data) : crawleeLog3.error(msg),
+    debug: (msg, data) => data ? crawleeLog3.debug(msg, data) : crawleeLog3.debug(msg)
+  };
+}
+function isStandbyExecution(argv = process.argv, env = process.env) {
+  return env.APIFY_META_ORIGIN === "STANDBY" || env.ACTOR_META_ORIGIN === "STANDBY" || env.ACTOR_STANDBY_MODE === "true" || argv.includes("--standby");
+}
+var InvalidMcpBody = class extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+  status;
+};
+async function readJsonBody(req, maxBytes = 2 * 1024 * 1024) {
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.byteLength;
+    if (total > maxBytes) {
+      throw new InvalidMcpBody(413, `Request body exceeded ${maxBytes} bytes`);
+    }
+    chunks.push(buf);
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  } catch {
+    throw new InvalidMcpBody(400, "Invalid JSON body");
+  }
+}
+function sendJson(res, statusCode, body) {
+  const payload = JSON.stringify(body);
+  res.writeHead(statusCode, {
+    "content-type": "application/json; charset=utf-8",
+    "content-length": Buffer.byteLength(payload)
+  });
+  res.end(payload);
+}
+var Capacity = class {
+  constructor(maximum) {
+    this.maximum = maximum;
+  }
+  maximum;
+  active = 0;
+  take() {
+    if (this.active >= this.maximum) return false;
+    this.active++;
+    return true;
+  }
+  release() {
+    this.active--;
+  }
+};
+function buildMcpServerInstance(definition, reqHeaders, toolCapacity, signal, options) {
+  const mcpServer = new McpServer({
+    name: definition.name,
+    version: definition.version
+  });
+  const log = createDefaultLogger();
+  for (const tool of definition.mcpTools) {
+    mcpServer.tool(
+      tool.name,
+      tool.description,
+      tool.inputShape,
+      async (parsedArgs) => {
+        if (!toolCapacity.take()) {
+          return { isError: true, content: [{ type: "text", text: "Standby tool capacity reached. Retry later." }] };
+        }
+        try {
+          const httpEngine = new HttpEngine({ ...definition.httpOptions, signal });
+          const headerBudgetRaw = reqHeaders["x-apify-max-total-charge-usd"];
+          const headerBudget = typeof headerBudgetRaw === "string" && Number.isFinite(Number(headerBudgetRaw)) ? Number(headerBudgetRaw) : void 0;
+          const requestIdRaw = reqHeaders["x-actor-request-id"];
+          const requestId = typeof requestIdRaw === "string" && requestIdRaw.trim().length > 0 ? requestIdRaw.trim() : void 0;
+          const billing = new BillingGuard({
+            actorName: definition.name,
+            events: definition.events,
+            maxTotalChargeUsd: headerBudget,
+            requestId,
+            simulationMode: options?.simulationMode,
+            chargeAdapter: options?.chargeAdapter,
+            getEstimatedProxyCostUsd: () => httpEngine.getEstimatedProxyCostUsd(),
+            getBytesDownloaded: () => httpEngine.getBytesDownloaded()
+          });
+          const result = tool.requiresBudget && billing.isBudgetExhausted() ? { items: [] } : await tool.handler({
+            args: parsedArgs,
+            http: httpEngine,
+            billing,
+            log,
+            requestHeaders: reqHeaders
+          });
+          const billableItems = [];
+          let partial = false;
+          if (result.chargeEventName || result.getChargeEventName) {
+            for (const item of result.items) {
+              if (signal.aborted || billing.isBudgetExhausted()) break;
+              try {
+                const chargeRes = await billing.charge({
+                  eventName: result.getChargeEventName?.(item) ?? result.chargeEventName,
+                  payload: item,
+                  countsAsDatasetItem: true
+                });
+                if (chargeRes.charged) {
+                  billableItems.push(item);
+                  await result.onItemCharged?.(item);
+                }
+              } catch (error) {
+                if (!billableItems.length) throw error;
+                partial = true;
+                log.error(`[MCP:${tool.name}] Billing interrupted after ${billableItems.length} accepted items`);
+                break;
+              }
+            }
+          } else {
+            billableItems.push(...result.items);
+          }
+          const telemetry = billing.printMarginReport();
+          const responsePayload = {
+            actor: definition.name,
+            count: billableItems.length,
+            items: billableItems,
+            ...partial ? { partial: true, warning: "Billing interrupted while preparing the remaining items." } : {},
+            billing: {
+              mode: telemetry.mode,
+              eventsCharged: telemetry.eventsCharged,
+              grossRevenueUsd: telemetry.grossRevenueUsd,
+              grossRevenueEstimated: telemetry.grossRevenueEstimated,
+              bytesDownloaded: telemetry.bytesDownloaded
+            }
+          };
+          const textBlocks = [];
+          if (result.summaryText) {
+            textBlocks.push({ type: "text", text: result.summaryText });
+          }
+          textBlocks.push({
+            type: "text",
+            text: JSON.stringify(responsePayload, null, 2)
+          });
+          return { content: textBlocks };
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          log.error(`[MCP:${tool.name}] Tool execution failed: ${message}`);
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: `Error executing ${tool.name}: ${message}`
+              }
+            ]
+          };
+        } finally {
+          toolCapacity.release();
+        }
+      }
+    );
+  }
+  return mcpServer;
+}
+async function startStandbyServer(definition, options = {}) {
+  const desiredPort = options.port ?? Number(process.env.ACTOR_STANDBY_PORT || process.env.ACTOR_WEB_SERVER_PORT || process.env.APIFY_CONTAINER_PORT || 8080);
+  const cloud = Actor3.isAtHome();
+  const host = options.host ?? (cloud ? "0.0.0.0" : "127.0.0.1");
+  const limit = options.maxConcurrentRequests ?? Number(process.env.ACTOR_STANDBY_MAX_CONCURRENT_REQUESTS || 8);
+  if (!Number.isSafeInteger(limit) || limit < 1) throw new Error("Standby concurrency must be a positive integer");
+  const requestCapacity = new Capacity(limit);
+  const toolCapacity = new Capacity(limit);
+  const serverOrigins = [
+    process.env.ACTOR_STANDBY_URL,
+    process.env.ACTOR_WEB_SERVER_URL,
+    process.env.APIFY_CONTAINER_URL
+  ].filter((value) => Boolean(value)).map((value) => new URL(value).origin);
+  const configuredOrigins = options.allowedOrigins ?? (process.env.ACTOR_STANDBY_ALLOWED_ORIGINS ?? "").split(",").map((value) => value.trim()).filter(Boolean);
+  const trustedOrigins = /* @__PURE__ */ new Set([...serverOrigins, ...configuredOrigins.map((value) => {
+    const url = new URL(value);
+    if (!["https:", "http:"].includes(url.protocol) || url.origin !== value) {
+      throw new Error("Standby allowed origins must be HTTP(S) origins without paths");
+    }
+    return url.origin;
+  })]);
+  const serverAuthorities = new Set(serverOrigins.map((origin) => new URL(origin).host));
+  const localNames = ["localhost", "127.0.0.1", "[::1]", host.includes(":") ? `[${host}]` : host];
+  const server = http.createServer({
+    headersTimeout: 15e3,
+    requestTimeout: 3e4,
+    connectionsCheckingInterval: 5e3
+  }, async (req, res) => {
+    try {
+      const urlObj = new URL(req.url ?? "/", "http://localhost");
+      const pathname = urlObj.pathname;
+      const authority = req.headers.host?.toLowerCase();
+      const localHosts = localNames.map((name) => req.socket.localPort === 80 ? name : `${name}:${req.socket.localPort}`);
+      if (!cloud && (!authority || !localHosts.includes(authority) && !serverAuthorities.has(authority))) {
+        sendJson(res, 403, { error: "Unrecognized Standby host" });
+        return;
+      }
+      const origin = req.headers.origin;
+      const sameOrigin = origin === `http://${authority}` || cloud && origin === `https://${authority}`;
+      if (origin !== void 0 && !sameOrigin && !trustedOrigins.has(origin)) {
+        sendJson(res, 403, { error: "Unrecognized Standby origin" });
+        return;
+      }
+      if ("x-apify-container-server-readiness-probe" in req.headers) {
+        sendJson(res, 200, {
+          status: "ready",
+          actor: definition.name,
+          version: definition.version,
+          standby: true,
+          mcpPath: "/mcp"
+        });
+        return;
+      }
+      if ((pathname === "/" || pathname === "/health") && req.method === "GET") {
+        sendJson(res, 200, {
+          status: "ok",
+          actor: definition.name,
+          version: definition.version,
+          description: definition.description,
+          mode: "standby",
+          mcpEndpoint: "/mcp",
+          tools: definition.mcpTools.map((t) => ({
+            name: t.name,
+            description: t.description
+          }))
+        });
+        return;
+      }
+      if (pathname === "/mcp") {
+        if (req.method === "POST") {
+          if (req.headers["content-type"]?.split(";")[0]?.trim().toLowerCase() !== "application/json") {
+            req.resume();
+            sendJson(res, 415, { jsonrpc: "2.0", id: null, error: { code: -32e3, message: "Expected application/json" } });
+            return;
+          }
+          if (!requestCapacity.take()) {
+            res.setHeader("Retry-After", "1");
+            res.setHeader("Connection", "close");
+            sendJson(res, 503, { jsonrpc: "2.0", id: null, error: { code: -32e3, message: "Standby capacity reached" } });
+            return;
+          }
+          const controller = new AbortController();
+          res.once("close", () => {
+            requestCapacity.release();
+            if (!res.writableFinished) controller.abort();
+          });
+          const parsedBody = await readJsonBody(req);
+          const mcpServer = buildMcpServerInstance(definition, req.headers, toolCapacity, controller.signal, {
+            chargeAdapter: options.chargeAdapter,
+            simulationMode: options.simulationMode
+          });
+          const transport = new StreamableHTTPServerTransport({
+            sessionIdGenerator: void 0,
+            enableJsonResponse: true
+          });
+          res.on("close", () => {
+            void transport.close().catch(() => void 0);
+            void mcpServer.close().catch(() => void 0);
+          });
+          await mcpServer.connect(transport);
+          await transport.handleRequest(req, res, parsedBody);
+          return;
+        }
+        res.setHeader("Allow", "POST");
+        sendJson(res, 405, {
+          jsonrpc: "2.0",
+          error: {
+            code: -32e3,
+            message: "Stateless Streamable HTTP MCP endpoint: send JSON-RPC requests via POST /mcp."
+          },
+          id: null
+        });
+        return;
+      }
+      sendJson(res, 404, {
+        error: "Not Found",
+        hint: "Use POST /mcp for Model Context Protocol requests or GET /health for status."
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (err instanceof InvalidMcpBody) {
+        if (err.status === 413) res.setHeader("Connection", "close");
+        req.resume();
+        sendJson(res, err.status, { jsonrpc: "2.0", id: null, error: { code: -32700, message } });
+        return;
+      }
+      crawleeLog3.error(`[StandbyServer] Unhandled request error: ${message}`);
+      if (!res.headersSent) {
+        sendJson(res, 500, {
+          jsonrpc: "2.0",
+          error: { code: -32603, message },
+          id: null
+        });
+      }
+    }
+  });
+  server.maxConnections = 4 * limit + 16;
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(desiredPort, host, () => resolve());
+  });
+  const addr = server.address();
+  const boundPort = typeof addr === "object" && addr ? addr.port : desiredPort;
+  crawleeLog3.info(
+    `[DualModeRunner] Standby MCP server for "${definition.name}" listening on http://${host}:${boundPort}/mcp`
+  );
+  return {
+    server,
+    port: boundPort,
+    close: () => new Promise((resolve, reject) => {
+      server.close((err) => err ? reject(err) : resolve());
+    })
+  };
+}
+async function runDualModeActor(definition) {
+  await Actor3.init();
+  const log = createDefaultLogger();
+  if (isStandbyExecution()) {
+    const handle = await startStandbyServer(definition);
+    const shutdown = async () => {
+      log.info(`[DualModeRunner] Shutting down Standby MCP server for ${definition.name}...`);
+      await handle.close().catch(() => void 0);
+      await Actor3.exit();
+    };
+    Actor3.on("aborting", () => void shutdown());
+    process.once("SIGTERM", () => void shutdown());
+    process.once("SIGINT", () => void shutdown());
+    return;
+  }
+  let aborting = false;
+  Actor3.on("aborting", () => {
+    aborting = true;
+    log.warning(`[DualModeRunner] Received aborting signal \u2014 finishing in-flight items cleanly.`);
+  });
+  try {
+    const rawInput = await Actor3.getInput() ?? {};
+    const parsedInput = definition.inputSchema.parse(rawInput);
+    const proxyConfiguration = definition.extractProxyConfig?.(parsedInput);
+    const maxTotalChargeUsd = definition.extractMaxChargeUsd?.(parsedInput);
+    const httpEngine = new HttpEngine({
+      ...definition.httpOptions,
+      proxyConfiguration
+    });
+    const billing = new BillingGuard({
+      actorName: definition.name,
+      events: definition.events,
+      maxTotalChargeUsd,
+      getEstimatedProxyCostUsd: () => httpEngine.getEstimatedProxyCostUsd(),
+      getBytesDownloaded: () => httpEngine.getBytesDownloaded()
+    });
+    log.info(`[DualModeRunner] Starting Batch run for "${definition.name}" v${definition.version}`);
+    const customSummary = await definition.runBatch({
+      input: parsedInput,
+      http: httpEngine,
+      billing,
+      log,
+      isAborting: () => aborting || billing.isBudgetExhausted()
+    });
+    const telemetry = billing.printMarginReport();
+    await Actor3.setValue("RUN_SUMMARY", {
+      ...telemetry,
+      httpStats: httpEngine.getStats(),
+      ...customSummary ?? {}
+    });
+    await Actor3.exit();
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    log.error(`[DualModeRunner] Batch run failed: ${message}`);
+    await Actor3.fail(message);
+  }
+}
+
+// ../../packages/actor-core/src/types.ts
+function defineMcpTool(tool) {
+  return tool;
+}
+
+// ../../packages/actor-core/src/index.ts
+function withTargetDefaults(input, targetKeys, defaults) {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return input;
+  const record = input;
+  return targetKeys.every((key) => record[key] === void 0) ? { ...record, ...defaults } : input;
+}
+
+// src/actor-definition.ts
+import { z } from "zod";
+
+// src/contact-client.ts
+var IGNORED_EMAIL_EXTENSIONS = /\.(?:png|jpe?g|gif|svg|webp|ico|css|js|mjs|woff2?|ttf|eot|mp4|pdf|zip)$/i;
+var IGNORED_EMAIL_DOMAINS = /* @__PURE__ */ new Set([
+  "example.com",
+  "example.org",
+  "domain.com",
+  "email.com",
+  "test.com",
+  "sentry.io",
+  "sentry.wixpress.com",
+  "wixpress.com",
+  "w3.org",
+  "schema.org",
+  "googleapis.com"
+]);
+var PRIORITY_SUBPAGE_RE = /\/(?:contact|contact-us|contactus|about|about-us|aboutus|team|company|imprint|impressum|legal|support|help|press|media|reach-us)(?:\/|$|\?)/i;
+var TECH_SIGNATURES = [
+  { name: "Shopify", pattern: /cdn\.shopify\.com|Shopify\.theme|myshopify\.com/i },
+  { name: "WordPress", pattern: /\/wp-content\/|\/wp-includes\/|name="generator"[^>]*WordPress/i },
+  { name: "WooCommerce", pattern: /woocommerce|wc-blocks/i },
+  { name: "Webflow", pattern: /assets\.website-files\.com|data-wf-site|webflow\.com/i },
+  { name: "Next.js", pattern: /__NEXT_DATA__|\/_next\/static\//i },
+  { name: "Wix", pattern: /static\.wixstatic\.com|X-Wix-/i },
+  { name: "Squarespace", pattern: /static1\.squarespace\.com|squarespace\.com/i },
+  { name: "Framer", pattern: /framerusercontent\.com|data-framer-hydrate|framer\.com/i },
+  { name: "Ghost", pattern: /name="generator"[^>]*Ghost|\/ghost\/api\//i },
+  { name: "Magento", pattern: /\/static\/version\d+\/frontend\/|Magento_/i },
+  { name: "BigCommerce", pattern: /cdn\d+\.bigcommerce\.com|bigcommerce\.com/i },
+  { name: "PrestaShop", pattern: /prestashop|\/themes\/[^/]+\/assets\/js\/theme\.js/i },
+  { name: "HubSpot", pattern: /js\.hs-scripts\.com|hs-analytics|hubspot\.com/i },
+  { name: "Salesforce", pattern: /force\.com|pardot\.com|sfdcstatic\.com|salesforce\.com\/servlet/i },
+  { name: "Marketo", pattern: /munchkin\.marketo\.net|mktoForms2/i },
+  { name: "Mailchimp", pattern: /chimpstatic\.com|list-manage\.com|mailchimp\.com/i },
+  { name: "ActiveCampaign", pattern: /trackcmp\.net|activehosted\.com/i },
+  { name: "Stripe", pattern: /js\.stripe\.com|checkout\.stripe\.com/i },
+  { name: "Intercom", pattern: /widget\.intercom\.io|intercomcdn\.com/i },
+  { name: "Zendesk", pattern: /static\.zdassets\.com|zendesk\.com/i },
+  { name: "Crisp", pattern: /client\.crisp\.chat|CRISP_WEBSITE_ID/i },
+  { name: "Drift", pattern: /js\.driftt\.com|drift\.load/i },
+  { name: "Google Analytics / GTM", pattern: /googletagmanager\.com|google-analytics\.com|gtag\(/i },
+  { name: "Meta Pixel", pattern: /connect\.facebook\.net\/.*\/fbevents\.js|fbq\(/i },
+  { name: "Klaviyo", pattern: /static\.klaviyo\.com|klaviyo/i },
+  { name: "PostHog", pattern: /app\.posthog\.com|us\.i\.posthog\.com|posthog\.init/i },
+  { name: "Mixpanel", pattern: /cdn\.mxpnl\.com|mixpanel\.init/i },
+  { name: "Amplitude", pattern: /cdn\.amplitude\.com|amplitude\.getInstance/i },
+  { name: "Sentry", pattern: /browser\.sentry-cdn\.com|sentry\.io\/api/i },
+  { name: "Cloudflare", pattern: /challenges\.cloudflare\.com|cloudflareinsights\.com|server:\s*cloudflare/i },
+  { name: "Vercel", pattern: /x-vercel-id:|x-vercel-cache:|vercel-insights\.com/i },
+  { name: "Netlify", pattern: /x-nf-request-id:|server:\s*netlify/i },
+  { name: "Segment", pattern: /cdn\.segment\.com\/analytics/i }
+];
+function parseBulkDomainsText(rawText) {
+  if (!rawText || !rawText.trim()) return [];
+  const extracted = [];
+  const tokens = rawText.split(/[\r\n,;\t]+/);
+  for (const token of tokens) {
+    const cleaned = token.replace(/^["'\s]+|["'\s]+$/g, "");
+    if (!cleaned || cleaned.includes("@")) continue;
+    if (/^(?:domain|domains|url|urls|website|websites|company_url|site|host|hostname)$/i.test(cleaned)) {
+      continue;
+    }
+    if (/^(?:https?:\/\/)?(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:\/[^\s"']*)?$/i.test(cleaned)) {
+      extracted.push(cleaned);
+    }
+  }
+  return extracted;
+}
+function extractCompanyNameFromHtml(html) {
+  for (const m of html.matchAll(/<script[^>]+type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)) {
+    const raw = (m[1] ?? "").trim();
+    if (!raw || raw.length > 2e5) continue;
+    try {
+      const parsed = JSON.parse(raw);
+      const nodes = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.["@graph"]) ? parsed["@graph"] : [parsed];
+      for (const node of nodes) {
+        const typeVal = String(node?.["@type"] ?? "");
+        if (/(?:Organization|Corporation|LocalBusiness|Company|Brand|WebSite)/i.test(typeVal)) {
+          const name = typeof node?.name === "string" ? decodeBasicEntities(node.name).slice(0, 120) : "";
+          if (name.length >= 2) return name;
+        }
+      }
+    } catch {
+    }
+  }
+  const ogSite = html.match(/<meta[^>]+property=["']og:site_name["'][^>]+content=["']([^"']+)["']/i) ?? html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:site_name["']/i);
+  if (ogSite?.[1]) {
+    const clean = decodeBasicEntities(ogSite[1]).slice(0, 120);
+    if (clean.length >= 2) return clean;
+  }
+  return null;
+}
+function normalizeTargetUrl(raw) {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    const u = new URL(withProto);
+    if (u.username || u.password || !u.hostname.includes(".")) return null;
+    return {
+      url: u.toString(),
+      origin: `${u.protocol}//${u.host}`,
+      domain: u.hostname.replace(/^www\./i, "").toLowerCase()
+    };
+  } catch {
+    return null;
+  }
+}
+function decodeBasicEntities(s) {
+  return s.replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/\s+/g, " ").trim();
+}
+function decodeContactLink(raw) {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return "";
+  }
+}
+function extractEmailsFromHtml(html) {
+  const found = /* @__PURE__ */ new Set();
+  for (const m of html.matchAll(/mailto:([^"'?\s<>]+)/gi)) {
+    const raw = decodeContactLink(m[1] ?? "").trim().toLowerCase();
+    for (const part of raw.split(/[,;]/)) {
+      const clean = part.trim().replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, "");
+      if (isValidBusinessEmail(clean)) found.add(clean);
+    }
+  }
+  const cleaned = html.replace(/<style[\s\S]*?<\/style>/gi, " ").replace(/\s*(?:\[at\]|\(at\))\s*/gi, "@").replace(/\s*(?:\[dot\]|\(dot\))\s*/gi, ".");
+  for (const m of cleaned.matchAll(/\b([a-zA-Z0-9._%+-]{1,64}@[a-zA-Z0-9.-]{2,190}\.[a-zA-Z]{2,12})\b/g)) {
+    const candidate = (m[1] ?? "").toLowerCase();
+    if (isValidBusinessEmail(candidate)) found.add(candidate);
+  }
+  return Array.from(found).sort((a, b) => rankEmail(b) - rankEmail(a));
+}
+function isValidBusinessEmail(email) {
+  if (!email || email.length > 120 || !email.includes("@")) return false;
+  if (IGNORED_EMAIL_EXTENSIONS.test(email)) return false;
+  const [local, domain] = email.split("@");
+  if (!local || !domain || !domain.includes(".")) return false;
+  if (IGNORED_EMAIL_DOMAINS.has(domain)) return false;
+  if (/^\d+x\d+$/i.test(local)) return false;
+  if (/^(?:u00|x00|webpack|bundle|chunk|icon|logo)/i.test(local)) return false;
+  return /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,12}$/i.test(email);
+}
+function rankEmail(email) {
+  const local = email.split("@")[0] ?? "";
+  if (/^(?:hello|hi|contact|info|sales|business|partners|partnerships|support|team|press|founders?)$/.test(local)) {
+    return 10;
+  }
+  if (/no-?reply|donotreply|bounce|mailer-daemon/i.test(local)) return -5;
+  return 5;
+}
+function extractPhonesFromHtml(html) {
+  const found = /* @__PURE__ */ new Set();
+  for (const m of html.matchAll(/href=["']tel:([^"'<>]+)["']/gi)) {
+    const cleaned = decodeContactLink(m[1] ?? "").replace(/[^\d+().\-\s]/g, "").trim();
+    const digits = cleaned.replace(/\D/g, "");
+    if (digits.length >= 7 && digits.length <= 15) {
+      found.add(cleaned);
+    }
+  }
+  return Array.from(found).slice(0, 10);
+}
+function extractSocialLinksFromHtml(html) {
+  const pick = (re, reject) => {
+    for (const m of html.matchAll(re)) {
+      const url = m[0].replace(/["'<>),;]+$/, "");
+      if (reject && reject.test(url)) continue;
+      return url;
+    }
+    return null;
+  };
+  return {
+    linkedin: pick(
+      /https?:\/\/(?:www\.)?linkedin\.com\/(?:company|in)\/[a-zA-Z0-9._%-]+/gi,
+      /\/shareArticle|\/sharing\//i
+    ),
+    twitterX: pick(
+      /https?:\/\/(?:www\.)?(?:twitter\.com|x\.com)\/[a-zA-Z0-9_]{2,30}/gi,
+      /\/(?:intent|share|home|search|hashtag|i|status)(?:\/|$)/i
+    ),
+    instagram: pick(
+      /https?:\/\/(?:www\.)?instagram\.com\/[a-zA-Z0-9._]{2,35}/gi,
+      /\/(?:p|reel|explore|accounts|sharer)(?:\/|$)/i
+    ),
+    facebook: pick(
+      /https?:\/\/(?:www\.)?facebook\.com\/[a-zA-Z0-9._-]{2,50}/gi,
+      /\/(?:sharer|share\.php|tr|plugins|dialog)(?:\/|$|\?)/i
+    ),
+    youtube: pick(
+      /https?:\/\/(?:www\.)?youtube\.com\/(?:@[a-zA-Z0-9._-]+|channel\/[a-zA-Z0-9_-]+|c\/[a-zA-Z0-9._-]+)/gi
+    ),
+    tiktok: pick(/https?:\/\/(?:www\.)?tiktok\.com\/@[a-zA-Z0-9._-]+/gi),
+    github: pick(
+      /https?:\/\/(?:www\.)?github\.com\/[a-zA-Z0-9_-]{2,40}/gi,
+      /\/(?:features|pricing|enterprise|login|signup|topics|about)(?:\/|$)/i
+    ),
+    discord: pick(/https?:\/\/(?:www\.)?(?:discord\.gg|discord\.com\/invite)\/[a-zA-Z0-9_-]+/gi)
+  };
+}
+function detectTechStack(html, headers = {}) {
+  const detected = /* @__PURE__ */ new Set();
+  const headerBlob = Object.entries(headers).map(([k, v]) => `${k}: ${String(v)}`).join("\n");
+  for (const sig of TECH_SIGNATURES) {
+    if (sig.pattern.test(html) || sig.pattern.test(headerBlob)) {
+      detected.add(sig.name);
+    }
+  }
+  return Array.from(detected);
+}
+function discoverPrioritySubpages(html, baseUrl) {
+  const origin = new URL(baseUrl).origin;
+  const candidates = /* @__PURE__ */ new Set();
+  for (const m of html.matchAll(/href=["']([^"'#]+)["']/gi)) {
+    const href = (m[1] ?? "").trim();
+    if (!href || href.startsWith("mailto:") || href.startsWith("tel:") || href.startsWith("javascript:")) {
+      continue;
+    }
+    try {
+      const resolved = new URL(href, baseUrl);
+      if (resolved.origin !== origin) continue;
+      if (PRIORITY_SUBPAGE_RE.test(resolved.pathname)) {
+        candidates.add(`${resolved.origin}${resolved.pathname}`);
+      }
+    } catch {
+    }
+  }
+  return Array.from(candidates);
+}
+async function extractContactsForDomain(http2, params) {
+  const target = normalizeTargetUrl(params.urlOrDomain);
+  if (!target) return null;
+  const maxPages = Math.min(8, Math.max(1, params.maxPagesPerDomain));
+  const crawledUrls = [];
+  const allEmails = /* @__PURE__ */ new Set();
+  const allPhones = /* @__PURE__ */ new Set();
+  const allTech = /* @__PURE__ */ new Set();
+  const socials = {
+    linkedin: null,
+    twitterX: null,
+    instagram: null,
+    facebook: null,
+    youtube: null,
+    tiktok: null,
+    github: null,
+    discord: null
+  };
+  let title = "";
+  let companyName = null;
+  let metaDescription = null;
+  let contactFormUrl = null;
+  let hasContactForm = false;
+  const homeRes = await http2.request({
+    publicTarget: true,
+    url: target.url,
+    http2: false,
+    maxRetries: 1,
+    timeoutMs: 12e3
+  });
+  if (homeRes.statusCode < 200 || homeRes.statusCode >= 300 || homeRes.text.trim().length < 50 || isUnusableHtmlPage(homeRes.text, homeRes.headers)) {
+    return null;
+  }
+  const processPage = (pageUrl, html, headers) => {
+    crawledUrls.push(pageUrl);
+    if (!title) {
+      const t = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+      if (t?.[1]) title = decodeBasicEntities(t[1]).slice(0, 180);
+    }
+    if (!companyName) {
+      companyName = extractCompanyNameFromHtml(html);
+    }
+    if (!metaDescription) {
+      const d = html.match(/<meta[^>]+name=["']description["'][^>]+content=["']([^"']+)["']/i) ?? html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+name=["']description["']/i);
+      if (d?.[1]) metaDescription = decodeBasicEntities(d[1]).slice(0, 320);
+    }
+    const pageLooksLikeContact = /\/(?:contact|support|demo|sales|reach-us|get-in-touch)/i.test(pageUrl);
+    const containsEmailForm = /<form\b[\s\S]{0,6000}(?:type=["']email["']|name=["'][^"']*email[^"']*["']|<textarea)/i.test(html);
+    if (containsEmailForm) {
+      hasContactForm = true;
+      if (!contactFormUrl || pageLooksLikeContact) {
+        contactFormUrl = pageUrl;
+      }
+    }
+    for (const e of extractEmailsFromHtml(html)) allEmails.add(e);
+    for (const p of extractPhonesFromHtml(html)) allPhones.add(p);
+    for (const tech of detectTechStack(html, headers)) allTech.add(tech);
+    const s = extractSocialLinksFromHtml(html);
+    for (const k of Object.keys(socials)) {
+      if (!socials[k] && s[k]) socials[k] = s[k];
+    }
+  };
+  const homeUrl = homeRes.url || target.url;
+  const homeOrigin = new URL(homeUrl).origin;
+  processPage(homeUrl, homeRes.text, homeRes.headers);
+  if (maxPages > 1) {
+    const discovered = discoverPrioritySubpages(homeRes.text, homeUrl);
+    const fallbackPaths = [`${homeOrigin}/contact`, `${homeOrigin}/about`];
+    const queue = Array.from(/* @__PURE__ */ new Set([...discovered, ...fallbackPaths])).filter(
+      (u) => u !== target.url && u !== homeRes.url
+    );
+    for (const subUrl of queue.slice(0, maxPages - 1)) {
+      try {
+        const subRes = await http2.request({
+          publicTarget: true,
+          url: subUrl,
+          http2: false,
+          maxRetries: 0,
+          timeoutMs: 9e3
+        });
+        if (subRes.statusCode === 200 && subRes.text.length > 100 && !isUnusableHtmlPage(subRes.text, subRes.headers)) {
+          processPage(subRes.url || subUrl, subRes.text, subRes.headers);
+        }
+      } catch {
+      }
+    }
+  }
+  const emails = Array.from(allEmails).sort((a, b) => rankEmail(b) - rankEmail(a));
+  if (!title && !companyName && !metaDescription && !emails.length && !allPhones.size && !allTech.size && !hasContactForm && !Object.values(socials).some(Boolean)) return null;
+  return {
+    domain: target.domain,
+    startUrl: target.url,
+    companyName,
+    title: title || target.domain,
+    metaDescription,
+    primaryEmail: emails[0] ?? null,
+    emails,
+    phones: Array.from(allPhones),
+    contactFormUrl,
+    hasContactForm,
+    ...socials,
+    techStack: Array.from(allTech),
+    pagesCrawled: crawledUrls.length,
+    crawledUrls,
+    scrapedAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+}
+
+// src/actor-definition.ts
+var inputFields = z.object({
+  urls: z.array(z.string().min(1)).default([]).describe("Company domains or URLs to enrich with emails, phones, social links, and tech stack"),
+  bulkDomainsText: z.string().optional().describe("Optional CSV / newline / comma-separated bulk list of company domains or URLs (merged & auto-deduplicated with urls)"),
+  maxPagesPerDomain: z.number().int().min(1).max(8).default(3),
+  maxTotalChargeUsd: z.number().positive().optional(),
+  proxyConfiguration: z.object({
+    useApifyProxy: z.boolean().optional(),
+    apifyProxyGroups: z.array(z.string()).optional(),
+    proxyUrls: z.array(z.string()).optional()
+  }).optional()
+});
+var WebsiteContactsInputSchema = z.preprocess(
+  (input) => withTargetDefaults(input, ["urls", "bulkDomainsText"], {
+    urls: ["https://apify.com", "https://www.shopify.com"]
+  }),
+  inputFields
+);
+var websiteContactsActorDefinition = {
+  name: "website-contact-email-scraper",
+  version: "1.1.0",
+  description: "Extract verified business emails, phones, company names, contact forms, social links, and 33+ tech stack signals from any list or CSV paste of domains via pure HTTP + Standby MCP.",
+  inputSchema: WebsiteContactsInputSchema,
+  events: {
+    "domain-enriched": {
+      priceUsd: 25e-4,
+      // $2.50 / 1,000 enriched domains
+      title: "Domain Contact Enriched",
+      description: "Charged once per reachable company domain enriched with contacts/metadata.",
+      requiredFields: ["domain", "title"],
+      validator: (item) => Boolean(item.domain && item.pagesCrawled > 0) ? { valid: true } : { valid: false, reason: "Domain unreachable or zero pages crawled" }
+    }
+  },
+  httpOptions: {
+    maxConcurrency: 8,
+    maxRetries: 1,
+    timeoutMs: 12e3,
+    maxResponseBytes: 4 * 1024 * 1024
+  },
+  extractProxyConfig: (input) => input.proxyConfiguration,
+  extractMaxChargeUsd: (input) => input.maxTotalChargeUsd,
+  runBatch: async ({ input, http: http2, billing, log, isAborting }) => {
+    let enriched = 0;
+    const bulkParsed = parseBulkDomainsText(input.bulkDomainsText);
+    const rawTargets = bulkParsed.length > 0 ? [...bulkParsed, ...input.urls] : input.urls;
+    const seenDomains = /* @__PURE__ */ new Set();
+    const dedupedTargets = [];
+    for (const t of rawTargets) {
+      const norm = normalizeTargetUrl(t);
+      if (!norm) continue;
+      if (seenDomains.has(norm.domain)) continue;
+      seenDomains.add(norm.domain);
+      dedupedTargets.push(t);
+    }
+    for (const target of dedupedTargets) {
+      if (isAborting()) break;
+      let rec;
+      try {
+        rec = await extractContactsForDomain(http2, {
+          urlOrDomain: target,
+          maxPagesPerDomain: input.maxPagesPerDomain
+        });
+      } catch (err) {
+        log.warning(
+          `[WebsiteContacts] Error on "${target}" (${err instanceof Error ? err.message : String(err)}).`
+        );
+        continue;
+      }
+      if (!rec) {
+        log.warning(`[WebsiteContacts] Skipped unreachable target "${target}" \u2014 $0.00 charged.`);
+        continue;
+      }
+      const { pushed } = await billing.chargeAndPush(rec, { eventName: "domain-enriched" });
+      if (pushed) {
+        enriched += 1;
+        log.info(
+          `[WebsiteContacts] ${rec.domain}: ${rec.emails.length} emails, ${rec.phones.length} phones, ${rec.techStack.length} tech signals (${rec.pagesCrawled} pages).`
+        );
+      }
+    }
+    return { targetsRequested: dedupedTargets.length, domainsEnriched: enriched };
+  },
+  mcpTools: [
+    defineMcpTool({
+      requiresBudget: true,
+      name: "extract_website_contacts",
+      description: "Enrich any company domain with business emails, phone numbers, social media links (LinkedIn, X, Instagram, Facebook, YouTube, TikTok, GitHub), and detected website tech stack.",
+      inputShape: {
+        urlOrDomain: z.string().min(1).describe('Company domain or URL (e.g., "apify.com")'),
+        maxPages: z.number().int().min(1).max(6).default(3)
+      },
+      handler: async ({ args, http: http2 }) => {
+        const rec = await extractContactsForDomain(http2, {
+          urlOrDomain: args.urlOrDomain,
+          maxPagesPerDomain: args.maxPages
+        });
+        return {
+          items: rec ? [rec] : [],
+          chargeEventName: "domain-enriched",
+          summaryText: rec ? `Enriched ${rec.domain}: primaryEmail=${rec.primaryEmail ?? "none"}, ${rec.emails.length} emails, tech=[${rec.techStack.join(", ")}].` : `Could not reach "${args.urlOrDomain}" ($0.00 charged).`
+        };
+      }
+    })
+  ]
+};
+
+// src/main.ts
+await runDualModeActor(websiteContactsActorDefinition);
+//# sourceMappingURL=main.js.map

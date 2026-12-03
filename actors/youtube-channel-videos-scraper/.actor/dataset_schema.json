@@ -1,0 +1,53 @@
+{
+  "actorSpecification": 1,
+  "fields": {
+    "type": "object",
+    "properties": {
+      "recordType": { "type": "string", "title": "Type" },
+      "channelId": { "type": "string", "title": "Channel ID" },
+      "channelTitle": { "type": ["string", "null"], "title": "Channel" },
+      "handle": { "type": ["string", "null"], "title": "Handle" },
+      "videoId": { "type": ["string", "null"], "title": "Video ID" },
+      "title": { "type": "string", "title": "Title" },
+      "isShort": { "type": ["boolean", "null"], "title": "Short?" },
+      "viewsText": { "type": ["string", "null"], "title": "Views" },
+      "durationText": { "type": ["string", "null"], "title": "Duration" },
+      "publishedTimeText": { "type": ["string", "null"], "title": "Published" },
+      "subscriberCountText": { "type": ["string", "null"], "title": "Subscribers" },
+      "businessEmails": { "type": "array", "items": { "type": "string" }, "title": "Emails" },
+      "url": { "type": "string", "title": "URL" }
+    }
+  },
+  "views": {
+    "overview": {
+      "title": "YouTube Channel & Videos",
+      "transformation": {
+        "fields": [
+          "recordType",
+          "channelTitle",
+          "title",
+          "isShort",
+          "viewsText",
+          "durationText",
+          "publishedTimeText",
+          "subscriberCountText",
+          "url"
+        ]
+      },
+      "display": {
+        "component": "table",
+        "properties": {
+          "recordType": { "label": "Type", "format": "text" },
+          "channelTitle": { "label": "Channel", "format": "text" },
+          "title": { "label": "Title", "format": "text" },
+          "isShort": { "label": "Short?", "format": "boolean" },
+          "viewsText": { "label": "Views", "format": "text" },
+          "durationText": { "label": "Duration", "format": "text" },
+          "publishedTimeText": { "label": "Published", "format": "text" },
+          "subscriberCountText": { "label": "Subscribers", "format": "text" },
+          "url": { "label": "Link", "format": "link" }
+        }
+      }
+    }
+  }
+}

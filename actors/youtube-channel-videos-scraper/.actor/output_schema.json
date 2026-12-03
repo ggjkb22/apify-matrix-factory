@@ -1,0 +1,18 @@
+{
+  "$schema": "https://apify.com/schemas/v1/output.ide.json",
+  "actorOutputSchemaVersion": 1,
+  "title": "YouTube Channel & Videos Output",
+  "description": "Structured YouTube channel profile records, long-form videos, and Shorts extracted via pure HTTP InnerTube API.",
+  "properties": {
+    "results": {
+      "type": "string",
+      "title": "Channel & Videos Data (Full JSON)",
+      "template": "{{links.apiDefaultDatasetUrl}}/items"
+    },
+    "overview": {
+      "type": "string",
+      "title": "Channel & Videos Overview Table",
+      "template": "{{links.apiDefaultDatasetUrl}}/items?view=overview"
+    }
+  }
+}

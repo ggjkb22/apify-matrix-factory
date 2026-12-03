@@ -1,0 +1,42 @@
+{
+  "title": "Website Contact & Email Extractor Input",
+  "type": "object",
+  "schemaVersion": 1,
+  "properties": {
+    "urls": {
+      "title": "Company Domains or Website URLs",
+      "type": "array",
+      "description": "List of company domains or URLs to enrich with emails, phones, social links, and tech stack. Pre-filled so clicking Start works immediately.",
+      "editor": "stringList",
+      "prefill": ["https://apify.com", "https://www.shopify.com"]
+    },
+    "bulkDomainsText": {
+      "title": "Bulk CSV / Paste Domains (Optional)",
+      "type": "string",
+      "description": "Paste raw CSV rows, spreadsheet columns, or newline/comma-separated domains (automatically cleaned and deduplicated by domain so you are never double-charged).",
+      "editor": "textarea"
+    },
+    "maxPagesPerDomain": {
+      "title": "Max Contact Subpages Per Domain",
+      "type": "integer",
+      "description": "Number of pages to inspect per domain (homepage plus discovered /contact, /about, /team, /imprint pages).",
+      "default": 3,
+      "prefill": 3,
+      "minimum": 1,
+      "maximum": 8
+    },
+    "maxTotalChargeUsd": {
+      "title": "Max Total Charge (USD Cap)",
+      "type": "number",
+      "description": "Optional hard spend ceiling in USD. Stops cleanly when budget is reached.",
+      "minimum": 0.01,
+      "sectionCaption": "Cost Control & Proxy Settings"
+    },
+    "proxyConfiguration": {
+      "title": "Proxy Configuration (Optional)",
+      "type": "object",
+      "description": "Works out-of-the-box with $0 direct HTTP requests. Optional proxy override.",
+      "editor": "proxy"
+    }
+  }
+}

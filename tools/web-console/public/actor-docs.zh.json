@@ -1,0 +1,142 @@
+{
+  "apple-app-store-scraper": {
+    "zhName": "苹果 App Store 应用详情与用户差评采集器",
+    "category": "应用市场 · ASO 增长",
+    "summary": "批量采集全球 175+ 国家/地区苹果 App Store 的 iOS 应用详情、ASO 关键词搜索结果及 1~5 星真实用户评论，原生支持 /mcp 供 AI 实时调研。",
+    "inputs": "App Store 链接或数字 App ID（如 389801252）、ASO 搜索关键词、国家代码（us/jp/cn 等）、可选星级上限（如 maxRating=3 专抓 1~3 星差评）",
+    "outputs": "应用基础资料（开发者、分类、价格、评分/评分数、版本、更新日志、包体大小）以及每条评论的星级、标题、正文、对应版本与时间",
+    "useCases": "出海 App/独立开发者挖掘竞品 1~3 星差评痛点、ASO 团队追踪关键词排名与版本口碑、产品调研 AI Agent",
+    "highlights": "覆盖 175+ 国家商店 · 支持只抓 1~3 星差评 · 纯 HTTP 免登录 · 空结果免结果费",
+    "mcpTool": "search_app_store_and_reviews"
+  },
+  "google-ads-transparency-scraper": {
+    "zhName": "Google 广告透明度中心竞品广告情报采集器",
+    "category": "广告情报 · 竞品监控",
+    "summary": "直连 Google 官方广告透明度中心，按域名、品牌名或 AR 广告主编号抓取竞品在 Google 搜索、展示广告和 YouTube 正在投放的广告创意，可选深度解析文案与隐藏广告视频。",
+    "inputs": "竞品域名（如 shopify.com）、品牌/主体名或 AR 编号、投放地区（US/GB/ALL 等）、广告格式（文字/图片/视频）、是否开启深层解析（enrichDetails）",
+    "outputs": "认证广告主与注册国、创意 ID、广告格式、首投/近投日期与累计投放天数、预览图；开启深层解析后额外返回标题、广告文案、落地页、未公开 YouTube 视频链接及分地区曝光下限",
+    "useCases": "跨境电商与 DTC 投放团队拆解竞品长跑爆量素材、SaaS/B2B 营销代理商持续跟踪竞品投放文案与落地页、营销情报 AI Agent",
+    "highlights": "免登录 Cookie · 无需无头浏览器与昂贵住宅代理 · 单条流量约 1~2 KB · 无在投广告 $0 扣费",
+    "mcpTool": "search_google_ads_by_domain"
+  },
+  "google-news-rss-scraper": {
+    "zhName": "Google 新闻实时舆情与 AI 情报监控器",
+    "category": "实时舆情 · AI 日报",
+    "summary": "毫秒级抓取 Google News 全球多国家/多语言版本的最新新闻动态，支持 1h/1d/7d/30d 时间窗过滤与跨关键词自动去重，专为自动化监控与 AI 每日简报设计。",
+    "inputs": "关键词、品牌名、股票代码或布尔检索式（如 \"OpenAI OR Anthropic\"）、国家版本（US/JP/HK 等）、时间窗口（1h/1d/7d/30d）",
+    "outputs": "清洗后的新闻标题、发布媒体与媒体官网、Google News 链接、ISO 发布时间、摘要文本及命中关键词（多词自动按 GUID 去重）",
+    "useCases": "n8n/Make 自动化每日行业新闻简报、企业品牌舆情与竞品发布动态监控、投研/美股突发催化消息追踪、AI Agent 联网查最新资讯",
+    "highlights": "纯 HTTP 极速零封禁 · 1 小时级突发监控 · 跨关键词自动去重 · 原生 /mcp 联网工具",
+    "mcpTool": "search_google_news"
+  },
+  "shopify-store-products-scraper": {
+    "zhName": "Shopify 独立站商品、价格与库存采集器",
+    "category": "跨境电商 · 选品比价",
+    "summary": "输入任意公开 Shopify 独立站域名，整站高速提取商品目录、全部 SKU 变体、最低/最高价、折扣力度及实时库存状态，助力电商选品与竞品价格监控。",
+    "inputs": "一个或多个 Shopify 独立站域名/链接（如 allbirds.com）、可选商品集合（collectionHandle 如 best-sellers）、条数上限、是否仅看有货（onlyInStock）",
+    "outputs": "商品标题、品牌/类目/标签、价格区间、原价与自动计算的折扣百分比、总体库存及全部 SKU 变体（尺码/颜色/SKU/单价/有货状态）、主图与纯文本描述",
+    "useCases": "跨境独立站与 Dropshipping 选品、竞品上新/调价/断货自动化监控、电商比价数据库与 AI 购物导购 Agent",
+    "highlights": "纯 HTTP 无需浏览器 · 非 Shopify 站或空店铺 $0 扣费 · $2.50/1k 比同类竞品低一半",
+    "mcpTool": "scrape_shopify_store_products"
+  },
+  "youtube-transcript-extractor": {
+    "zhName": "YouTube 与 Shorts 多语言口播字幕提取器",
+    "category": "视频转文 · AI / RAG",
+    "summary": "批量提取 YouTube 长视频与 Shorts 短视频的干净口播全文、毫秒级时间轴字幕及视频元数据，支持多语种优先人工字幕与自动翻译，直接喂给大模型总结或写入 RAG 知识库。",
+    "inputs": "YouTube 链接、/shorts/ 链接、youtu.be 短链或 11 位视频 ID（支持批量）、首选语言代码（en/zh-Hans/ja 等）、可选自动翻译目标语言",
+    "outputs": "可直接喂给 LLM 的合并纯文本（fullText）、逐句毫秒级时间轴分段（segments）、视频标题/频道/时长/播放量、字幕语种及是否自动生成、可用语言列表",
+    "useCases": "AI 视频总结与学习笔记工具、RAG 知识库批量入库、自媒体拆解海外爆款口播脚本、Claude/Cursor/n8n 自动化工作流高频调用",
+    "highlights": "FieldMask 裁剪单视频流量 <15 KB（不下载视频流）· 私有/无字幕视频免结果费 · 性价比大幅领先老牌竞品",
+    "mcpTool": "extract_youtube_transcript"
+  },
+  "website-contact-email-scraper": {
+    "zhName": "企业网站邮箱、电话、社媒与技术栈提取器",
+    "category": "B2B 拓客 · 线索清洗",
+    "summary": "输入任意企业域名清单，自动巡航首页及 /contact、/about、/imprint 子页，提取去噪后的商业邮箱、电话、LinkedIn/X/Instagram 等全社媒链接并识别建站技术栈。",
+    "inputs": "企业域名或网址列表（如 apify.com、shopify.com）、单域名最大巡航子页数（默认 3 页）",
+    "outputs": "主联系邮箱（自动优先排序 hello/sales/contact）、全部去噪邮箱、电话、8 大主流社媒主页链接及 Shopify/WordPress/HubSpot/Stripe 等技术栈标签",
+    "useCases": "Google Maps 商家线索二次补全邮箱、海外 B2B 外贸冷邮件获客、SaaS 竞品客户技术栈筛选、AI SDR 拓客代理",
+    "highlights": "纯 HTTP 零浏览器 · 无单一平台封禁风险 · 自动过滤图片/假邮箱 · 死链免结果费",
+    "mcpTool": "extract_website_contacts"
+  },
+  "google-play-store-scraper": {
+    "zhName": "Google Play 安卓应用与用户差评采集器",
+    "category": "应用市场 · 安卓 ASO",
+    "summary": "纯 HTTP 直连 Google Play 底层接口，提取安卓应用详情、安装量、评分、ASO 关键词搜索结果以及带深度游标翻页的 1~5 星用户评论与开发者回复。",
+    "inputs": "Google Play 应用链接或包名（如 com.instagram.android）、可选 ASO 搜索词、国家/语言代码、星级上限过滤（如 maxRating=3 专抓 1~3 星差评）",
+    "outputs": "安卓应用资料（开发者、下载量、评分、更新日期、分类）与每条用户评论正文、星级、点赞数、应用版本及开发者官方回复",
+    "useCases": "出海 App 团队与苹果 App Store 组成双端差评洞察矩阵、竞品版本 Bug 实时监控、ASO 关键词排位追踪",
+    "highlights": "纯 HTTP batchexecute 接口仅 3.8 KB/页 · 深度游标翻页最高 2,000 条 · 原生 /mcp 工具",
+    "mcpTool": "scrape_google_play_and_reviews"
+  },
+  "youtube-search-comments-scraper": {
+    "zhName": "YouTube 关键词视频搜索与评论采集器",
+    "category": "社媒洞察 · 爆款选题",
+    "summary": "免 API 配额、纯 HTTP 直连 YouTube Innertube 接口，批量按关键词搜索视频列表并深度翻页抓取任意视频评论区（作者、评论正文、点赞数、回复数）。",
+    "inputs": "搜索关键词列表（如 AI agents tutorial）、待抓评论的 YouTube 视频链接/ID、每词视频上限与每视频评论上限",
+    "outputs": "搜索视频卡片（ID、标题、频道名/主页链接、播放量、时长、发布时间）及评论明细（评论 ID、作者、正文、点赞与回复数）",
+    "useCases": "自媒体找海外爆款选题与评论区观众痛点、品牌监控 YouTube 评测口碑、与字幕提取器串联做全自动视频分析流水线",
+    "highlights": "免 YouTube Data API 配额限制 · 纯 HTTP 支持翻页 · 与字幕提取器完美互补",
+    "mcpTool": "search_youtube_and_comments"
+  },
+  "google-autocomplete-scraper": {
+    "zhName": "Google/YouTube 下拉联想长尾词挖掘机",
+    "category": "SEO 关键词 · 流量选品",
+    "summary": "毫秒级提取 Google 网页、YouTube、新闻及购物四大引擎的实时下拉联想词，内置 A–Z 字母裂变与 how/what/best/vs 疑问购买意图裂变并自动去重。",
+    "inputs": "核心种子词列表（如 ai agent、shopify）、裂变模式（NONE/QUESTIONS/ALPHABET_AZ/BOTH）、引擎来源（web/youtube/news/shopping）、国家与语言",
+    "outputs": "按裂变修饰词分类的去重长尾搜索建议词及实时下拉排位",
+    "useCases": "SEO 独立站批量找低竞争长尾词、跨境电商找买家真实搜索意图词、YouTube 标题优化与 AI 内容规划 Agent",
+    "highlights": "单次请求 <1 KB 极速零代理 · 支持 4 大 Google 引擎 · $0.80/1k 极具价格优势",
+    "mcpTool": "expand_google_autocomplete_keywords"
+  },
+  "ats-tech-jobs-scraper": {
+    "zhName": "Greenhouse/Lever/Ashby 科技大厂招聘岗位采集器",
+    "category": "招聘数据 · B2B 增长信号",
+    "summary": "直连 Greenhouse、Lever、Ashby 三大主流招聘系统官方公开 JSON 接口，一键拉取 OpenAI、Anthropic、Stripe、Spotify 等数万家科技企业的实时在招岗位与薪资信息。",
+    "inputs": "公司招聘板标识（如 greenhouse:anthropic、lever:spotify、ashby:openai）或官网招聘链接、可选岗位关键词/地点/仅看远程过滤",
+    "outputs": "ATS 平台、公司标识、岗位名称、部门/团队、工作地点、是否支持远程、薪资范围摘要、更新时间与直投申请链接",
+    "useCases": "垂直招聘聚合站同步大厂岗位、B2B 销售追踪目标企业扩招信号（招 AI/销售说明刚融资有预算）、求职 AI Agent 实时检索岗位",
+    "highlights": "100% 官方公开 JSON 接口永不封禁 · 三大 ATS 一站打通 · 零维护成本",
+    "mcpTool": "search_ats_tech_jobs"
+  },
+  "email-verifier-validator": {
+    "zhName": "批量邮箱真伪验证与 MX/SPF/DMARC 送达率检测器",
+    "category": "B2B 拓客 · 邮箱清洗",
+    "summary": "通过实时 DNS-over-HTTPS 查询 MX、SPF 与 DMARC 记录，结合一次性临时邮箱黑名单、角色邮箱/免费邮箱识别、常见域名拼写纠错与 0~100 送达率评分，批量清洗冷邮件线索列表。",
+    "inputs": "待验证邮箱列表或直接粘贴 CSV/多行文本（自动抽取并去重）、是否核验 SPF/DMARC、是否仅保留可送达邮箱",
+    "outputs": "验证状态（valid/risky/disposable/invalid）、0~100 送达率评分、MX 主机与邮件服务商指纹（Google Workspace/Microsoft 365 等）、一次性/角色/免费标记及拼写纠错建议",
+    "useCases": "冷邮件发送前清洗退信黑洞、与网站邮箱提取器串联做 B2B 线索质检、AI SDR 代理实时核验客户邮箱",
+    "highlights": "实时 DoH DNS 查询零封禁 · 域名级缓存提速 · $0.80/1k 极具性价比 · 原生 /mcp",
+    "mcpTool": "verify_emails"
+  },
+  "youtube-channel-videos-scraper": {
+    "zhName": "YouTube 频道资料、长视频与 Shorts 批量采集器",
+    "category": "社媒洞察 · 达人建库",
+    "summary": "免 YouTube API 配额、纯 HTTP 直连 InnerTube 接口，一键提取任意 YouTube 频道的粉丝量、简介商业邮箱/外链以及全量翻页的长视频和 Shorts 短视频清单。",
+    "inputs": "频道 @Handle（如 @Apify）、频道链接或 UC 频道 ID、是否抓取频道详情/长视频/Shorts 及各自上限",
+    "outputs": "频道档案（ID、粉丝数、视频总数、RSS、简介提取的商业邮箱与外链）及视频/Shorts 明细（标题、播放量、时长、发布时间、封面与链接）",
+    "useCases": "海外网红/KOL 批量建库与商业邮箱挖掘、竞品频道爆款选题追踪、与字幕提取器串联做频道级知识库同步",
+    "highlights": "免 API Key 与配额限制 · 同时覆盖长视频与 Shorts 深度翻页 · 纯 HTTP 极速低流量",
+    "mcpTool": "scrape_youtube_channel_videos"
+  },
+  "linkedin-ad-library-scraper": {
+    "zhName": "LinkedIn 广告库 B2B 竞品投放情报采集器",
+    "category": "广告情报 · B2B 营销",
+    "summary": "免登录 Cookie、纯 HTTP 直连 LinkedIn 官方 Ad Library，按广告主品牌名或关键词抓取 B2B 竞品在领英投放的广告文案、素材格式、预览图与付费主体披露信息。",
+    "inputs": "广告主/公司名（如 Shopify、Stripe）或关键词、国家代码（ALL/US/DE 等）、时间窗口（近 30 天/今年等）、是否开启详情页全量文案解析",
+    "outputs": "广告 ID、广告主与推广主体、付费披露方、素材格式（视频/单图/轮播/文档）、完整广告文案、CTA 按钮、预览图及官方详情页链接",
+    "useCases": "SaaS 与 B2B 市场团队拆解竞品领英获客素材、与 Google 广告透明度采集器组成跨平台竞品广告监控矩阵",
+    "highlights": "免领英 Cookie 与无头浏览器 · 支持广告主与关键词双检索 · 无结果免结果费",
+    "mcpTool": "search_linkedin_ad_library"
+  },
+  "website-markdown-rag-scraper": {
+    "zhName": "网页与 Sitemap 极速转 LLM Markdown/RAG 提取器",
+    "category": "AI / RAG · 知识库采集",
+    "summary": "纯 HTTP 毫秒级将任意网页或 XML Sitemap 清洗为无导航/页脚噪音的纯净 Markdown，自动提取标题、OpenGraph 元数据、大纲标题与 Token 估算，专为 RAG 向量入库与 AI Agent 打造。",
+    "inputs": "目标网页链接或 sitemap.xml 链接列表、是否自动展开站点 Sitemap、单站页数上限、单页字符截断上限",
+    "outputs": "纯净正文 Markdown（保留代码块/表格/标题/列表）、标题/作者/发布时间/语言、大纲标题数组、词数与估算 Token 数及页面链接清单",
+    "useCases": "企业文档站 Sitemap 一键转入向量知识库、Claude/Cursor/n8n AI Agent 实时联网阅读高质量纯净网页正文",
+    "highlights": "纯 HTTP 零浏览器算力浪费 · 支持 XML Sitemap 批量展开 · $1.50/1k 极速高毛利",
+    "mcpTool": "fetch_webpage_markdown"
+  }
+}

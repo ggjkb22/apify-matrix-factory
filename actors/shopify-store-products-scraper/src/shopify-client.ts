@@ -1,0 +1,219 @@
+import type { HttpEngine } from '@factory/actor-core';
+
+export interface ShopifyVariantInfo {
+  variantId: string;
+  title: string;
+  sku: string | null;
+  price: number | null;
+  compareAtPrice: number | null;
+  available: boolean | null;
+}
+
+export interface ShopifyProductRecord {
+  [key: string]: unknown;
+  storeDomain: string;
+  productId: string;
+  handle: string;
+  title: string;
+  vendor: string;
+  productType: string;
+  tags: string[];
+  priceMin: number | null;
+  priceMax: number | null;
+  compareAtPriceMax: number | null;
+  discountPct: number | null;
+  inStock: boolean | null;
+  availableVariantCount: number;
+  totalVariantCount: number;
+  variants: ShopifyVariantInfo[];
+  primaryImageUrl: string | null;
+  imageCount: number;
+  productUrl: string;
+  descriptionText: string;
+  publishedAt: string | null;
+  updatedAt: string | null;
+  scrapedAt: string;
+}
+
+export function normalizeStoreOrigin(raw: string): { origin: string; domain: string } | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    const u = new URL(withProto);
+    return {
+      origin: `${u.protocol}//${u.host}`,
+      domain: u.hostname.replace(/^www\./i, '').toLowerCase(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function stripHtml(html: string): string {
+  return html
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&nbsp;/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function normalizeShopifyProduct(
+  raw: Record<string, any>,
+  storeOrigin: string,
+  storeDomain: string,
+): ShopifyProductRecord | null {
+  const productId = raw?.id != null ? String(raw.id) : '';
+  const handle = typeof raw?.handle === 'string' ? raw.handle.trim() : '';
+  const title = typeof raw?.title === 'string' ? raw.title.trim() : '';
+  if (!productId || !handle || !title) return null;
+
+  const rawVariants = Array.isArray(raw.variants) ? (raw.variants as Array<Record<string, any>>) : [];
+  const variants: ShopifyVariantInfo[] = rawVariants.filter((v) => v != null).map((v) => {
+    const price = v.price == null || String(v.price).trim() === '' ? NaN : Number(v.price);
+    const cmpRaw =
+      v.compare_at_price !== null && v.compare_at_price !== undefined && v.compare_at_price !== ''
+        ? Number(v.compare_at_price)
+        : null;
+    return {
+      variantId: String(v.id ?? ''),
+      title: String(v.title ?? 'Default'),
+      sku: typeof v.sku === 'string' && v.sku.trim() ? v.sku.trim() : null,
+      price: Number.isFinite(price) && price >= 0 ? price : null,
+      compareAtPrice: cmpRaw !== null && Number.isFinite(cmpRaw) && cmpRaw > 0 ? cmpRaw : null,
+      available: typeof v.available === 'boolean' ? v.available : null,
+    };
+  });
+
+  const prices = variants.map((v) => v.price).filter((n): n is number => n !== null);
+  const priceMin = prices.length > 0 ? Math.min(...prices) : null;
+  const priceMax = prices.length > 0 ? Math.max(...prices) : null;
+
+  const cmpPrices = variants
+    .map((v) => v.compareAtPrice)
+    .filter((n): n is number => n !== null);
+  const compareAtPriceMax = cmpPrices.length > 0 ? Math.max(...cmpPrices) : null;
+  const discounts = variants.flatMap(({ price, compareAtPrice }) =>
+    price !== null && compareAtPrice !== null && compareAtPrice > price
+      ? [Math.round(((compareAtPrice - price) / compareAtPrice) * 1000) / 10] : [],
+  );
+  const discountPct = discounts.length ? Math.max(...discounts) : null;
+
+  const availableVariantCount = variants.filter((v) => v.available).length;
+  const allUnavailable = variants.length > 0 && variants.every((v) => v.available === false);
+  const images = Array.isArray(raw.images) ? raw.images : [];
+  const primaryImageUrl = typeof images[0]?.src === 'string' ? images[0].src : null;
+
+  const rawTags = Array.isArray(raw.tags)
+    ? raw.tags.map((t: unknown) => String(t).trim()).filter(Boolean)
+    : typeof raw.tags === 'string'
+      ? raw.tags
+          .split(',')
+          .map((t: string) => t.trim())
+          .filter(Boolean)
+      : [];
+
+  return {
+    storeDomain,
+    productId,
+    handle,
+    title,
+    vendor: typeof raw.vendor === 'string' ? raw.vendor.trim() : '',
+    productType: typeof raw.product_type === 'string' ? raw.product_type.trim() : '',
+    tags: rawTags,
+    priceMin,
+    priceMax,
+    compareAtPriceMax,
+    discountPct,
+    inStock: availableVariantCount > 0 ? true : allUnavailable ? false : null,
+    availableVariantCount,
+    totalVariantCount: variants.length,
+    variants,
+    primaryImageUrl,
+    imageCount: images.length,
+    productUrl: `${storeOrigin}/products/${handle}`,
+    descriptionText:
+      typeof raw.body_html === 'string' ? stripHtml(raw.body_html).slice(0, 1200) : '',
+    publishedAt: typeof raw.published_at === 'string' ? raw.published_at : null,
+    updatedAt: typeof raw.updated_at === 'string' ? raw.updated_at : null,
+    scrapedAt: new Date().toISOString(),
+  };
+}
+
+export class ShopifyCatalogError extends Error {}
+
+interface ShopifyCatalogOptions {
+  storeUrl: string;
+  collectionHandle?: string;
+  maxProducts?: number;
+  onlyInStock?: boolean;
+  shouldStop?: () => boolean;
+}
+
+export async function* streamShopifyStoreProducts(
+  http: HttpEngine,
+  params: ShopifyCatalogOptions,
+): AsyncGenerator<ShopifyProductRecord> {
+  const normalized = normalizeStoreOrigin(params.storeUrl);
+  if (!normalized) {
+    throw new ShopifyCatalogError('Invalid Shopify store URL');
+  }
+
+  const maxProducts = Math.min(2000, Math.max(1, params.maxProducts ?? 30));
+  const collectionPath = params.collectionHandle?.trim()
+    ? `/collections/${encodeURIComponent(params.collectionHandle.trim())}/products.json`
+    : '/products.json';
+
+  let yielded = 0;
+  const seenIds = new Set<string>();
+  const limit = Math.min(250, Math.max(20, maxProducts));
+
+  for (let page = 1; page <= 20; page++) {
+    if (params.shouldStop?.()) return;
+    let res;
+    try {
+      res = await http.getJson<{ products?: Array<Record<string, any>> }>(`${normalized.origin}${collectionPath}`, {
+        publicTarget: true,
+        searchParams: { limit, page },
+        http2: false,
+        maxRetries: 3,
+      });
+    } catch (error) {
+      throw new ShopifyCatalogError(`${normalized.domain} page ${page}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (res.statusCode !== 200) {
+      throw new ShopifyCatalogError(`${normalized.domain} page ${page} returned HTTP ${res.statusCode}`);
+    }
+    if (!Array.isArray(res.data?.products)) {
+      throw new ShopifyCatalogError(`${normalized.domain} page ${page} did not return a products array`);
+    }
+
+    if (res.data.products.length === 0) break;
+
+    let validOnPage = 0;
+    for (const rawProd of res.data.products) {
+      const rec = normalizeShopifyProduct(rawProd, normalized.origin, normalized.domain);
+      if (!rec) continue;
+      validOnPage++;
+      if (seenIds.has(rec.productId)) continue;
+      if (params.onlyInStock && !rec.inStock) continue;
+      if (params.shouldStop?.()) return;
+      seenIds.add(rec.productId);
+      yield rec;
+      if (++yielded >= maxProducts) return;
+    }
+    if (!validOnPage) throw new ShopifyCatalogError(`${normalized.domain} page ${page} contained no readable product records`);
+    if (res.data.products.length < limit) break;
+  }
+}
+
+export async function scrapeShopifyStoreProducts(http: HttpEngine, params: ShopifyCatalogOptions): Promise<ShopifyProductRecord[]> {
+  const collected: ShopifyProductRecord[] = [];
+  for await (const record of streamShopifyStoreProducts(http, params)) collected.push(record);
+  return collected;
+}

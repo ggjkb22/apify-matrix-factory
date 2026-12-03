@@ -1,0 +1,10 @@
+{
+  "name": "@factory/create-actor",
+  "version": "1.0.0",
+  "private": true,
+  "description": "1-second commercial Apify PPE + Standby MCP Actor scaffolding generator",
+  "type": "module",
+  "scripts": {
+    "start": "tsx src/cli.ts"
+  }
+}

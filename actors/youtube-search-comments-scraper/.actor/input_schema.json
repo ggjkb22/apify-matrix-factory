@@ -1,0 +1,68 @@
+{
+  "title": "YouTube Search & Comments Scraper Input",
+  "type": "object",
+  "schemaVersion": 1,
+  "properties": {
+    "searchQueries": {
+      "title": "YouTube Search Keywords",
+      "type": "array",
+      "description": "Keywords to search YouTube videos by (returns video URLs, views, durations, and channel info). Pre-filled so clicking Start works immediately.",
+      "editor": "stringList",
+      "prefill": ["AI agents tutorial"]
+    },
+    "videoUrls": {
+      "title": "YouTube Video URLs or IDs (For Comments)",
+      "type": "array",
+      "description": "YouTube video URLs or 11-character video IDs to extract paginated viewer comments from.",
+      "editor": "stringList",
+      "prefill": ["https://www.youtube.com/watch?v=dQw4w9WgXcQ"]
+    },
+    "maxVideosPerQuery": {
+      "title": "Max Videos Per Search Query",
+      "type": "integer",
+      "description": "Maximum number of search result videos to collect per keyword.",
+      "default": 10,
+      "prefill": 10,
+      "minimum": 1,
+      "maximum": 200
+    },
+    "maxCommentsPerVideo": {
+      "title": "Max Comments Per Video",
+      "type": "integer",
+      "description": "Maximum number of top-level viewer comments to collect per targeted video URL.",
+      "default": 15,
+      "prefill": 15,
+      "minimum": 1,
+      "maximum": 500
+    },
+    "country": {
+      "title": "Country Code",
+      "type": "string",
+      "description": "2-letter ISO country code for localized YouTube search results (US, GB, DE, JP, BR, IN...).",
+      "editor": "textfield",
+      "default": "US",
+      "prefill": "US"
+    },
+    "language": {
+      "title": "Language Code",
+      "type": "string",
+      "description": "Interface language code (en, es, de, fr, ja, zh-CN...).",
+      "editor": "textfield",
+      "default": "en",
+      "prefill": "en"
+    },
+    "maxTotalChargeUsd": {
+      "title": "Max Total Charge (USD Cap)",
+      "type": "number",
+      "description": "Optional hard spend ceiling in USD. Stops cleanly once limit is reached.",
+      "minimum": 0.01,
+      "sectionCaption": "Cost Control & Proxy Settings"
+    },
+    "proxyConfiguration": {
+      "title": "Proxy Configuration (Optional)",
+      "type": "object",
+      "description": "Works out-of-the-box with $0 direct Innertube HTTP requests. Optional proxy override.",
+      "editor": "proxy"
+    }
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "actorSpecification": 1,
+  "name": "youtube-channel-videos-scraper",
+  "title": "Fast YouTube Channel Profile, Videos & Shorts Scraper (+ MCP)",
+  "description": "Extract YouTube channel stats, subscriber counts, descriptions, business emails/links, and paginated Videos & Shorts via pure HTTP InnerTube JSON API (no API quota) + Standby MCP.",
+  "version": "1.0",
+  "buildTag": "latest",
+  "usesStandbyMode": true,
+  "webServerMcpPath": "/mcp",
+  "inputSchema": "./input_schema.json",
+  "outputSchema": "./output_schema.json",
+  "dockerfile": "../Dockerfile",
+  "storages": {
+    "dataset": "./dataset_schema.json"
+  }
+}
