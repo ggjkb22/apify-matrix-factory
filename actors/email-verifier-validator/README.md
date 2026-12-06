@@ -1,15 +1,101 @@
 # Bulk Email Verifier & MX/SPF/DMARC Validator (+ Standby MCP)
 
-Validate and clean B2B cold-email lists at **$0.80 / 1,000 emails** with zero browser overhead and built-in **Streamable HTTP MCP (`/mcp`)** for AI SDRs & automation pipelines.
+Validate, score, and clean B2B cold-email lists at **$0.80 / 1,000 unique emails** via live DNS-over-HTTPS (Google & Cloudflare DoH redundancy) — **zero browser overhead, automatic duplicate removal, and native Streamable HTTP MCP (`/mcp`)** for AI SDRs, CRM enrichment, and lead-gen pipelines.
 
-## Key Features
-- **Live DNS-over-HTTPS Verification**: Queries real MX, SPF (`v=spf1`), and DMARC (`v=DMARC1`) records with automatic domain caching and Google/Cloudflare DoH redundancy.
-- **Mail Provider Fingerprinting**: Identifies Google Workspace, Microsoft 365, Proton Mail, Zoho, Amazon SES, Mimecast, Proofpoint, Cloudflare Email Routing, and more.
-- **Bounce & Trap Protection**: Flags disposable/burner domains, role accounts (`info@`, `noreply@`), free webmail providers, and common domain typos (`gmial.com` -> `gmail.com`).
-- **Bulk CSV / Paste Support**: Paste raw CSV rows or spreadsheet columns directly into `bulkEmailsText` — automatically extracted and deduplicated so duplicates are never double-charged.
-- **Native Standby MCP Server (`/mcp`)**: Call `verify_emails` directly from Claude, Cursor, Windsurf, or n8n.
+Every email is checked for **RFC syntax validity, live MX mail-server records, mail provider fingerprinting** (Google Workspace, Microsoft 365, Proton Mail, Zoho, Amazon SES, Mimecast, Proofpoint, Cloudflare Email Routing...), **SPF & DMARC policies, disposable/burner domains, role accounts (`info@`, `noreply@`), free webmail providers, and common typos (`gmial.com` → `gmail.com`)**.
 
-## Pay-Per-Event Pricing
+---
+
+## 1. Input Configuration
+
+Click **Start** right away using the pre-filled sample emails, or paste raw CSV/spreadsheet columns directly into `bulkEmailsText`:
+
+| Input Field | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `emails` | `string[]` | `["jan@apify.com", "hello@apify.com", "demo@mailinator.com", "contact@gmial.com"]` | Array of email addresses to validate |
+| `bulkEmailsText` | `string` | *(optional)* | Paste raw CSV rows, newline lists, or mixed text — emails are automatically extracted and deduplicated |
+| `checkSpfDmarc` | `boolean` | `true` | Perform live TXT DNS checks for `v=spf1` and `v=DMARC1` domain policies |
+| `onlyDeliverable` | `boolean` | `false` | Return and charge **only** deliverable/valid addresses (skips invalid & disposable traps) |
+| `maxTotalChargeUsd` | `number` | *(optional)* | Optional hard USD spend cap; stops cleanly once reached |
+
+### Example Input JSON
+
+```json
+{
+  "emails": [
+    "jan@apify.com",
+    "demo@mailinator.com",
+    "contact@gmial.com"
+  ],
+  "bulkEmailsText": "sales@stripe.com, info@notion.so",
+  "checkSpfDmarc": true,
+  "onlyDeliverable": false
+}
+```
+
+---
+
+## 2. Sample JSON Output
+
+```json
+{
+  "email": "jan@apify.com",
+  "domain": "apify.com",
+  "status": "deliverable",
+  "deliverabilityScore": 95,
+  "isValidSyntax": true,
+  "hasMxRecords": true,
+  "mailProvider": "Google Workspace",
+  "isDisposable": false,
+  "isRoleAccount": false,
+  "isFreeProvider": false,
+  "hasSpf": true,
+  "hasDmarc": true,
+  "suggestedFix": null
+}
+```
+
+---
+
+## 3. Transparent Pay-Per-Event Pricing
 
 Apify charges a separate `apify-actor-start` event at $0.00005 per GB of allocated memory (minimum one event per start). Result-event prices are listed separately.
-- `email-verified`: **$0.0008 / email** ($0.80 per 1,000 unique verified emails; automatic Bronze/Silver/Gold tier discounts).
+
+Duplicates across `emails` and `bulkEmailsText` are **deduplicated before billing**, so identical addresses are never double-charged.
+
+| Event Name | FREE Tier | BRONZE | SILVER | GOLD | Trigger Condition |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `email-verified` *(Primary)* | **$0.80 / 1,000** | **$0.72 / 1,000** | **$0.64 / 1,000** | **$0.56 / 1,000** | Per unique verified email record returned |
+
+---
+
+## 4. Connect to Claude, Cursor & n8n (Standby MCP Server)
+
+Connect this Actor directly to **Claude Desktop**, **Cursor**, **Windsurf**, or **n8n** via Apify Standby Streamable HTTP MCP:
+
+```json
+{
+  "mcpServers": {
+    "email-verifier": {
+      "type": "streamable-http",
+      "url": "https://furry-mead--email-verifier-validator.apify.actor/mcp",
+      "headers": {
+        "Authorization": "Bearer <YOUR_APIFY_API_TOKEN>"
+      }
+    }
+  }
+}
+```
+
+**Exposed MCP Tool:** `verify_emails`
+
+---
+
+## 5. FAQ
+
+- **How are DNS checks performed reliably in the cloud?**
+  All MX, SPF, and DMARC lookups use encrypted DNS-over-HTTPS with domain-level caching and automatic failover between Google and Cloudflare resolvers. Transient DNS errors are never misclassified as invalid domains.
+- **Will duplicate emails in a pasted CSV be charged twice?**
+  No. Inputs are normalized to lowercase and deduplicated before any DNS query or charge occurs.
+- **How does `onlyDeliverable: true` work?**
+  Invalid syntax, missing MX, and disposable/burner emails are filtered out prior to billing so you only pay for clean, send-ready leads.

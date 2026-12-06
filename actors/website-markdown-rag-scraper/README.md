@@ -1,14 +1,101 @@
 # Fast Website & Sitemap to LLM Markdown Extractor (+ Standby MCP)
 
-Turn any webpage or XML sitemap into clean, boilerplate-free **Markdown for RAG pipelines & AI Agents** in milliseconds — zero headless browser compute waste, automatic token count estimation, and native **Streamable HTTP MCP (`/mcp`)**.
+Turn any public webpage or **XML Sitemap** into clean, boilerplate-free **LLM-ready Markdown** in milliseconds — **zero headless browser compute waste, automatic token count estimation, and native Streamable HTTP MCP (`/mcp`)** for RAG pipelines, documentation ingestion, and AI agents.
 
-## Key Features
-- **Semantic Main-Content Extraction**: Strips `<nav>`, `<footer>`, `<aside>`, scripts, and ads while preserving headings (`#`–`######`), fenced code blocks, tables, lists, blockquotes, and absolute links.
-- **XML Sitemap Discovery**: Feed any `sitemap.xml` URL or enable `crawlSitemap` to automatically ingest entire documentation sites for vector databases.
-- **LLM Metadata & Token Budgeting**: Returns `title`, `metaDescription`, `canonicalUrl`, `author`, `publishedAt`, `headings`, `wordCount`, and `estimatedTokens` with configurable `maxCharsPerPage`.
-- **Native Standby MCP Server (`/mcp`)**: Exposes `fetch_webpage_markdown` so Claude, Cursor, or LangChain agents can read live webpages cleanly.
+Strips `<nav>`, `<footer>`, `<aside>`, scripts, cookie banners, and ads while preserving semantic headings (`#`–`######`), fenced code blocks, Markdown tables, lists, blockquotes, and resolved absolute links (including CJK/Chinese content and unquoted HTML5 attributes).
 
-## Pay-Per-Event Pricing
+---
+
+## 1. Input Configuration
+
+Click **Start** right away using the pre-filled documentation URLs, or feed your own pages or `sitemap.xml` URLs:
+
+| Input Field | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `urls` | `string[]` | `["https://docs.apify.com/platform/actors", "https://modelcontextprotocol.io/introduction"]` | Webpage URLs or XML sitemap URLs (`sitemap.xml`) to extract |
+| `crawlSitemap` | `boolean` | `false` | Automatically discover and crawl linked URLs from XML sitemaps (supports nested sitemap indexes) |
+| `maxPagesPerSite` | `integer` | `10` | Maximum number of pages extracted per input URL / sitemap |
+| `maxCharsPerPage` | `integer` | `50000` | Character limit per extracted Markdown document to protect LLM context budgets |
+| `includeLinks` | `boolean` | `true` | Preserve resolved absolute Markdown hyperlinks (`[text](https://...)`) in output |
+| `maxTotalChargeUsd` | `number` | *(optional)* | Optional hard USD spend cap; stops cleanly once reached |
+
+### Example Input JSON
+
+```json
+{
+  "urls": [
+    "https://docs.apify.com/platform/actors",
+    "https://modelcontextprotocol.io/introduction"
+  ],
+  "crawlSitemap": false,
+  "maxPagesPerSite": 10,
+  "maxCharsPerPage": 50000,
+  "includeLinks": true
+}
+```
+
+---
+
+## 2. Sample JSON Output
+
+```json
+{
+  "url": "https://modelcontextprotocol.io/introduction",
+  "canonicalUrl": "https://modelcontextprotocol.io/introduction",
+  "domain": "modelcontextprotocol.io",
+  "title": "Introduction - Model Context Protocol",
+  "metaDescription": "Get started with the Model Context Protocol (MCP).",
+  "author": null,
+  "publishedAt": null,
+  "language": "en",
+  "wordCount": 642,
+  "estimatedTokens": 856,
+  "headings": ["Introduction", "Why MCP?", "General architecture"],
+  "markdown": "# Introduction\n\nMCP is an open protocol that standardizes how applications provide context to LLMs..."
+}
+```
+
+---
+
+## 3. Transparent Pay-Per-Event Pricing
 
 Apify charges a separate `apify-actor-start` event at $0.00005 per GB of allocated memory (minimum one event per start). Result-event prices are listed separately.
-- `page-extracted`: **$0.0015 / page** ($1.50 / 1,000 clean Markdown pages; no page event for HTTP 4xx/5xx or empty pages).
+
+Protected by `BillingGuard`: HTTP 4xx/5xx failures, empty pages, or unreadable binaries incur **zero page events**.
+
+| Event Name | FREE Tier | BRONZE | SILVER | GOLD | Trigger Condition |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `page-extracted` *(Primary)* | **$1.50 / 1,000** | **$1.35 / 1,000** | **$1.20 / 1,000** | **$1.05 / 1,000** | Per verified clean Markdown page returned |
+
+---
+
+## 4. Connect to Claude, Cursor & n8n (Standby MCP Server)
+
+Add this Actor directly to **Claude Desktop**, **Cursor**, **Windsurf**, or **n8n** via Apify Standby Streamable HTTP MCP:
+
+```json
+{
+  "mcpServers": {
+    "website-markdown-rag": {
+      "type": "streamable-http",
+      "url": "https://furry-mead--website-markdown-rag-scraper.apify.actor/mcp",
+      "headers": {
+        "Authorization": "Bearer <YOUR_APIFY_API_TOKEN>"
+      }
+    }
+  }
+}
+```
+
+**Exposed MCP Tool:** `fetch_webpage_markdown`
+
+---
+
+## 5. FAQ
+
+- **How is this faster and cheaper than headless-browser crawlers?**
+  It uses pure-HTTP fetching with streaming response size guards and semantic HTML-to-Markdown parsing, completing most pages in under 1 second without spinning up Chromium.
+- **Does it handle nested XML sitemaps?**
+  Yes. Passing a `<sitemapindex>` URL with `crawlSitemap: true` automatically expands child sitemaps up to `maxPagesPerSite`.
+- **Does it work with non-English / Chinese documentation sites?**
+  Yes. Both word/character counting and token estimation (`estimatedTokens`) accurately account for CJK and Latin scripts.
