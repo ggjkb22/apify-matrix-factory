@@ -104,9 +104,13 @@ function buildMcpServerInstance<TSchema extends ZodTypeAny>(
         try {
           const httpEngine = new HttpEngine({ ...definition.httpOptions, signal });
           const headerBudgetRaw = reqHeaders['x-apify-max-total-charge-usd'];
-          const headerBudget =
-            typeof headerBudgetRaw === 'string' && Number.isFinite(Number(headerBudgetRaw))
+          const parsedHeaderBudget =
+            typeof headerBudgetRaw === 'string' && headerBudgetRaw.trim() !== ''
               ? Number(headerBudgetRaw)
+              : NaN;
+          const headerBudget =
+            Number.isFinite(parsedHeaderBudget) && parsedHeaderBudget >= 0
+              ? parsedHeaderBudget
               : undefined;
 
           const requestIdRaw = reqHeaders['x-actor-request-id'];
@@ -402,7 +406,10 @@ export async function runDualModeActor<TSchema extends ZodTypeAny>(
 
   if (isStandbyExecution()) {
     const handle = await startStandbyServer(definition);
+    let shuttingDown = false;
     const shutdown = async () => {
+      if (shuttingDown) return;
+      shuttingDown = true;
       log.info(`[DualModeRunner] Shutting down Standby MCP server for ${definition.name}...`);
       await handle.close().catch(() => undefined);
       await Actor.exit();
@@ -415,10 +422,15 @@ export async function runDualModeActor<TSchema extends ZodTypeAny>(
 
   // Standard Batch Execution Flow
   let aborting = false;
+  const abortController = new AbortController();
   Actor.on('aborting', () => {
     aborting = true;
-    log.warning(`[DualModeRunner] Received aborting signal — finishing in-flight items cleanly.`);
+    abortController.abort();
+    log.warning(`[DualModeRunner] Received aborting signal — stopping in-flight requests cleanly.`);
   });
+
+  let httpEngine: HttpEngine | undefined;
+  let billing: BillingGuard | undefined;
 
   try {
     const rawInput = (await Actor.getInput()) ?? {};
@@ -427,17 +439,18 @@ export async function runDualModeActor<TSchema extends ZodTypeAny>(
     const proxyConfiguration = definition.extractProxyConfig?.(parsedInput);
     const maxTotalChargeUsd = definition.extractMaxChargeUsd?.(parsedInput);
 
-    const httpEngine = new HttpEngine({
+    httpEngine = new HttpEngine({
       ...definition.httpOptions,
       proxyConfiguration,
+      signal: abortController.signal,
     });
 
-    const billing = new BillingGuard({
+    billing = new BillingGuard({
       actorName: definition.name,
       events: definition.events,
       maxTotalChargeUsd,
-      getEstimatedProxyCostUsd: () => httpEngine.getEstimatedProxyCostUsd(),
-      getBytesDownloaded: () => httpEngine.getBytesDownloaded(),
+      getEstimatedProxyCostUsd: () => httpEngine!.getEstimatedProxyCostUsd(),
+      getBytesDownloaded: () => httpEngine!.getBytesDownloaded(),
     });
 
     log.info(`[DualModeRunner] Starting Batch run for "${definition.name}" v${definition.version}`);
@@ -446,7 +459,7 @@ export async function runDualModeActor<TSchema extends ZodTypeAny>(
       http: httpEngine,
       billing,
       log,
-      isAborting: () => aborting || billing.isBudgetExhausted(),
+      isAborting: () => aborting || billing!.isBudgetExhausted(),
     });
 
     const telemetry = billing.printMarginReport();
@@ -458,6 +471,17 @@ export async function runDualModeActor<TSchema extends ZodTypeAny>(
 
     await Actor.exit();
   } catch (err) {
+    if (aborting && billing && httpEngine) {
+      log.warning(`[DualModeRunner] Run aborted cleanly during execution.`);
+      const telemetry = billing.printMarginReport();
+      await Actor.setValue('RUN_SUMMARY', {
+        ...telemetry,
+        aborted: true,
+        httpStats: httpEngine.getStats(),
+      }).catch(() => undefined);
+      await Actor.exit();
+      return;
+    }
     const message = err instanceof Error ? err.message : String(err);
     log.error(`[DualModeRunner] Batch run failed: ${message}`);
     await Actor.fail(message);

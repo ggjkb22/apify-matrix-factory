@@ -37,20 +37,26 @@ const COUNTRY_TO_DEFAULT_LANG: Record<string, string> = {
   CN: 'zh-CN',
 };
 
+const COUNTRY_TO_CEID_LANG: Record<string, string> = {
+  TW: 'zh-Hant',
+  HK: 'zh-Hant',
+  CN: 'zh-Hans',
+};
+
 function decodeEntities(raw: string): string {
   return raw
     .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
-    .replace(/&amp;/g, '&')
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
-    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&#39;|&apos;|&#x27;/gi, "'")
     .replace(/&#(?:x([0-9a-f]+)|(\d+));/gi, (_, hex: string, decimal: string) => {
       const code = hex ? parseInt(hex, 16) : Number(decimal);
       return code > 0 && code <= 0x10ffff && (code < 0xd800 || code > 0xdfff)
         ? String.fromCodePoint(code) : '\uFFFD';
     })
     .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&')
     .trim();
 }
 
@@ -66,7 +72,8 @@ export function parseGoogleNewsRssXml(
 ): GoogleNewsArticleRecord[] {
   if (!xml || typeof xml !== 'string') return [];
   const items: GoogleNewsArticleRecord[] = [];
-  const itemRegex = /<item>([\s\S]*?)<\/item>/gi;
+  const seenGuids = new Set<string>();
+  const itemRegex = /<item\b[^>]*>([\s\S]*?)<\/item>/gi;
   const nowIso = new Date().toISOString();
   let m: RegExpExecArray | null;
 
@@ -76,14 +83,16 @@ export function parseGoogleNewsRssXml(
     const googleNewsUrl = extractXmlTag(block, 'link');
     const guid = extractXmlTag(block, 'guid') || googleNewsUrl;
     const pubDateRaw = extractXmlTag(block, 'pubDate');
-    const rawDescription = extractXmlTag(block, 'description');
+    const rawDescriptionMatch = block.match(/<description\b[^>]*>([\s\S]*?)<\/description>/i);
+    const unescapedDescriptionHtml = rawDescriptionMatch?.[1] ? decodeEntities(rawDescriptionMatch[1]) : '';
 
     const sourceMatch = block.match(/<source\b([^>]*)>([\s\S]*?)<\/source>/i);
     const publisher = sourceMatch?.[2] ? decodeEntities(sourceMatch[2]) : '';
     const sourceUrlMatch = sourceMatch?.[1]?.match(/url="([^"]+)"/i);
     const publisherUrl = sourceUrlMatch?.[1] ? decodeEntities(sourceUrlMatch[1]) : null;
 
-    if (!rawTitle || !googleNewsUrl) continue;
+    if (!rawTitle || !googleNewsUrl || seenGuids.has(guid)) continue;
+    seenGuids.add(guid);
 
     // Split Google News "Headline - Publisher" suffix cleanly
     let headline = rawTitle;
@@ -99,8 +108,7 @@ export function parseGoogleNewsRssXml(
       }
     }
 
-    const summary = rawDescription
-      .replace(/<[^>]+>/g, ' ')
+    const summary = decodeEntities(unescapedDescriptionHtml.replace(/<[^>]+>/g, ' '))
       .replace(/\s+/g, ' ')
       .trim();
 
@@ -132,11 +140,18 @@ export async function searchGoogleNewsArticles(
     language?: string;
     timeWindow?: 'ANY' | '1h' | '1d' | '7d' | '30d';
     maxArticles?: number;
+    excludeGuids?: Set<string>;
   },
 ): Promise<GoogleNewsArticleRecord[]> {
   const country = (params.country || 'US').trim().toUpperCase();
   const language = (params.language || COUNTRY_TO_DEFAULT_LANG[country] || 'en-US').trim();
-  const langBase = language.split('-')[0]!;
+  const langBase =
+    COUNTRY_TO_CEID_LANG[country] ??
+    (/^zh[-_](?:tw|hk|hant)/i.test(language)
+      ? 'zh-Hant'
+      : /^zh/i.test(language)
+        ? 'zh-Hans'
+        : language.split('-')[0]!);
   const timeWindow = params.timeWindow ?? '7d';
   const maxArticles = Math.min(100, Math.max(1, params.maxArticles ?? 20));
 
@@ -173,5 +188,8 @@ export async function searchGoogleNewsArticles(
     timeWindow,
   });
 
-  return parsed.slice(0, maxArticles);
+  const filtered = params.excludeGuids
+    ? parsed.filter((item) => !params.excludeGuids!.has(item.guid))
+    : parsed;
+  return filtered.slice(0, maxArticles);
 }

@@ -59,6 +59,8 @@ const tsupDir = path.dirname(cliRequire.resolve('tsup/package.json'));
 const tsupEntry = path.join(tsupDir, cliRequire('tsup/package.json').bin.tsup);
 const buildActor = (cwd: string) => execFileAsync(process.execPath, [tsupEntry], { cwd });
 const busyActors = new Set<string>();
+const MAX_CONCURRENT_CLOUD_PUSHES = 2;
+let activeCloudPushes = 0;
 
 class RequestError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
@@ -71,6 +73,15 @@ async function withActorFiles<T>(slug: string, work: () => Promise<T>): Promise<
   busyActors.add(slug);
   try { return await work(); }
   finally { busyActors.delete(slug); }
+}
+
+async function withCloudPushSlot<T>(work: () => Promise<T>): Promise<T> {
+  if (activeCloudPushes >= MAX_CONCURRENT_CLOUD_PUSHES) {
+    throw new RequestError(429, 'Apify FREE 套餐并发构建上限为 2，请等待当前上传任务触发完成后再试');
+  }
+  activeCloudPushes += 1;
+  try { return await work(); }
+  finally { activeCloudPushes -= 1; }
 }
 const APIFY_STORE_API = 'https://api.apify.com/v2/store';
 const actorDefinitions = [
@@ -559,18 +570,28 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
       return;
     }
 
-    const deployment = await withActorFiles(slug, async () => {
-      await buildActor(actorDir);
-      if (activeApifyToken !== token) throw new RequestError(409, '账号已变更，请重新上传');
-      return deployActorToApifyCloud({
-        token, username, slug, actorDir,
-        title: targetMeta.title,
-        description: targetMeta.description,
-        seoTitle: targetMeta.seoTitle,
-        seoDescription: targetMeta.seoDescription,
-        proxyUrl: activeProxyUrl || undefined,
-      });
-    });
+    const deployment = await withCloudPushSlot(() =>
+      withActorFiles(slug, async () => {
+        await buildActor(actorDir);
+        const builtMain = await fs.stat(path.join(actorDir, 'dist', 'main.js')).catch(() => null);
+        if (!builtMain || builtMain.size === 0) {
+          throw new RequestError(500, `编译产物 dist/main.js 缺失，已中止上传`);
+        }
+        if (activeApifyToken !== token) throw new RequestError(409, '账号已变更，请重新上传');
+        return deployActorToApifyCloud({
+          token,
+          username,
+          slug,
+          actorDir,
+          title: targetMeta.title,
+          description: targetMeta.description,
+          seoTitle: targetMeta.seoTitle,
+          seoDescription: targetMeta.seoDescription,
+          syncMetadata: Boolean(body.syncMetadata),
+          proxyUrl: activeProxyUrl || undefined,
+        });
+      }),
+    );
 
     if (activeApifyToken === token) cachedCloudActorIds.set(slug, deployment.actorId);
     const updatedActors = await scanLocalActors();
@@ -588,7 +609,10 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
       sendJson(res, 401, { ok: false, error: '未登录 Apify 账号' });
       return;
     }
-    const buildId = decodeURIComponent(route.slice('/api/apify/builds/'.length));
+    const buildId = decodeURIComponent(route.slice('/api/apify/builds/'.length)).trim();
+    if (!/^[A-Za-z0-9]{10,32}$/.test(buildId)) {
+      throw new RequestError(400, '无效的云端构建 ID');
+    }
     const statusData = await getCloudBuildStatusAndLog({
       token: activeApifyToken,
       buildId,
@@ -626,7 +650,13 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
   if (route === '/api/settings/proxy' && req.method === 'POST') {
     const body = await readJsonBody(req);
     const candidate = String(body.proxyUrl ?? '').trim();
-    if (candidate && !URL.canParse(candidate)) throw new RequestError(400, '代理地址无效');
+    if (candidate) {
+      if (!URL.canParse(candidate)) throw new RequestError(400, '代理地址无效');
+      const proto = new URL(candidate).protocol;
+      if (!['http:', 'https:', 'socks5:', 'socks5h:'].includes(proto)) {
+        throw new RequestError(400, '代理协议仅支持 http / https / socks5 / socks5h');
+      }
+    }
     const t0 = Date.now();
     try {
       await fetchStorePage({ limit: 1, offset: 0 }, candidate);
@@ -779,7 +809,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
     const maxAds = Math.min(50, Math.max(1, Number(body.maxAds ?? 6)));
     const enrichDetails = Boolean(body.enrichDetails);
 
-    const searchType: 'domain' | 'advertiserId' | 'advertiserName' = /^AR\d+$/.test(rawQuery)
+    const searchType: 'domain' | 'advertiserId' | 'advertiserName' = /^AR\d+$/i.test(rawQuery)
       ? 'advertiserId'
       : rawQuery.includes('.') && !rawQuery.includes(' ')
         ? 'domain'
@@ -802,7 +832,12 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
     try {
       const creatives = await scrapeGoogleAdsForTarget(
         {
-          query: searchType === 'domain' ? normalizeDomain(rawQuery) : rawQuery,
+          query:
+            searchType === 'domain'
+              ? normalizeDomain(rawQuery)
+              : searchType === 'advertiserId'
+                ? rawQuery.toUpperCase()
+                : rawQuery,
           type: searchType,
         },
         { http: httpEngine, billing, region, adFormat, maxAds, enrichDetails },
@@ -1036,6 +1071,16 @@ export function createWebConsoleServer() {
       const url = new URL(req.url ?? '/', `http://${host}`);
 
       if (url.pathname.startsWith('/api/')) {
+        if (req.method !== 'GET' && req.method !== 'HEAD') {
+          const ct = (req.headers['content-type'] ?? '').toLowerCase();
+          if (
+            ct.startsWith('application/x-www-form-urlencoded') ||
+            ct.startsWith('multipart/form-data') ||
+            req.headers['sec-fetch-mode'] === 'navigate'
+          ) {
+            throw new RequestError(415, '工作台接口不接受表单提交');
+          }
+        }
         const authChange = req.method === 'POST' && ['/api/apify/login', '/api/apify/logout'].includes(url.pathname);
         if (authChange && changingAccount) throw new RequestError(409, '正在更新登录状态，请稍后重试');
         if (authChange) changingAccount = true;
@@ -1044,9 +1089,20 @@ export function createWebConsoleServer() {
         return;
       }
 
-      const relPath = url.pathname === '/' ? 'index.html' : url.pathname.replace(/^\/+/, '');
-      const safePath = path.normalize(relPath).replace(/^(\.\.(\/|\\|$))+/, '');
-      const fullPath = path.join(publicDir, safePath);
+      let decodedPathname: string;
+      try {
+        decodedPathname = decodeURIComponent(url.pathname);
+      } catch {
+        throw new RequestError(400, '非法请求路径');
+      }
+      const relPath = decodedPathname === '/' ? 'index.html' : decodedPathname.replace(/^\/+/, '');
+      const fullPath = path.resolve(publicDir, relPath);
+      const publicPrefix = publicDir.endsWith(path.sep) ? publicDir : `${publicDir}${path.sep}`;
+      if (!fullPath.startsWith(publicPrefix)) {
+        res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
+        res.end('Forbidden');
+        return;
+      }
 
       const content = await fs.readFile(fullPath).catch(() => null);
       if (!content) {

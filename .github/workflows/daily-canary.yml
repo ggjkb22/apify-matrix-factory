@@ -18,6 +18,13 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   unit-and-bundle-check:
     name: Build, Bundle Isolation & Unit Tests
@@ -73,10 +80,11 @@ jobs:
         env:
           APIFY_API_TOKEN: ${{ secrets.APIFY_API_TOKEN }}
           APIFY_USERNAME: ${{ secrets.APIFY_USERNAME }}
+          TRIGGER_CLOUD_CANARY: ${{ inputs.trigger_apify_cloud_canary }}
         run: |
           set -euo pipefail
           if [[ -z "$APIFY_API_TOKEN" || -z "$APIFY_USERNAME" ]]; then
-            if [[ "${{ inputs.trigger_apify_cloud_canary }}" == 'true' ]]; then
+            if [[ "${TRIGGER_CLOUD_CANARY:-false}" == 'true' ]]; then
               echo "::error::Configure APIFY_API_TOKEN and APIFY_USERNAME to run the cloud canary"
               exit 1
             fi
@@ -99,34 +107,70 @@ jobs:
             linkedin-ad-library-scraper
             website-markdown-rag-scraper
           )
+          canary_input_for() {
+            case "$1" in
+              google-ads-transparency-scraper) echo '{"domains":["shopify.com"],"maxAdsPerTarget":3}' ;;
+              youtube-transcript-extractor) echo '{"videoUrls":["https://www.youtube.com/watch?v=jNQXAC9IVRw"]}' ;;
+              apple-app-store-scraper) echo '{"appIdsOrUrls":["389801252"],"maxReviewsPerApp":3}' ;;
+              google-news-rss-scraper) echo '{"queries":["OpenAI"],"maxArticlesPerQuery":3}' ;;
+              shopify-store-products-scraper) echo '{"storeUrls":["https://www.allbirds.com"],"maxProductsPerStore":3}' ;;
+              website-contact-email-scraper) echo '{"urls":["https://apify.com"],"maxPagesPerDomain":1}' ;;
+              google-play-store-scraper) echo '{"appIdsOrUrls":["com.instagram.android"],"maxReviewsPerApp":3}' ;;
+              youtube-search-comments-scraper) echo '{"searchQueries":["AI agents tutorial"],"maxVideosPerQuery":3}' ;;
+              google-autocomplete-scraper) echo '{"seedKeywords":["ai agent"],"maxSuggestionsPerSeed":5}' ;;
+              ats-tech-jobs-scraper) echo '{"boards":["greenhouse:anthropic"],"maxJobsPerBoard":3}' ;;
+              email-verifier-validator) echo '{"emails":["jan@apify.com","demo@mailinator.com"]}' ;;
+              youtube-channel-videos-scraper) echo '{"channels":["@Apify"],"maxVideosPerChannel":3,"maxShortsPerChannel":2}' ;;
+              linkedin-ad-library-scraper) echo '{"advertisers":["Shopify"],"maxAdsPerQuery":3}' ;;
+              website-markdown-rag-scraper) echo '{"urls":["https://docs.apify.com/platform/actors"],"maxPagesPerSite":1}' ;;
+              *) echo '{}' ;;
+            esac
+          }
           api=https://api.apify.com/v2
           auth=(-H "Authorization: Bearer ${APIFY_API_TOKEN}")
           failed=0
           for slug in "${ACTORS[@]}"; do
             echo "Checking ${slug} with a 0.01 USD per-run cap"
+            payload=$(canary_input_for "$slug")
             if ! run=$(curl -fsS --max-time 80 -X POST "${auth[@]}" -H "Content-Type: application/json" \
-              -d '{}' "${api}/acts/${APIFY_USERNAME}~${slug}/runs?waitForFinish=60&timeout=120&maxTotalChargeUsd=0.01"); then
+              -d "$payload" "${api}/acts/${APIFY_USERNAME}~${slug}/runs?waitForFinish=60&timeout=120&maxTotalChargeUsd=0.01"); then
               echo "::error::Could not confirm run creation for ${slug}"
               failed=1
               continue
             fi
-            id=$(jq -er '.data.id' <<< "$run")
+            id=$(jq -r '.data.id // empty' <<< "$run" || true)
+            if [[ -z "$id" ]]; then
+              echo "::error::Malformed run response for ${slug}"
+              failed=1
+              continue
+            fi
+            poll_failed=0
             for poll in 1 2; do
-              status=$(jq -r '.data.status' <<< "$run")
+              status=$(jq -r '.data.status // empty' <<< "$run" || true)
               case "$status" in READY|RUNNING|TIMING-OUT|ABORTING) ;; *) break ;; esac
               if ! run=$(curl -fsS --max-time 75 "${auth[@]}" "${api}/actor-runs/${id}?waitForFinish=60"); then
                 echo "::error::Could not confirm status for ${slug} run ${id}"
                 failed=1
+                poll_failed=1
                 break
               fi
             done
-            if [[ $(jq -r '.data.status' <<< "$run") != SUCCEEDED ]]; then
-              echo "::error::Unsuccessful or incomplete run for ${slug} (${id})"
+            if (( poll_failed )); then
+              continue
+            fi
+            final_status=$(jq -r '.data.status // empty' <<< "$run" || true)
+            if [[ "$final_status" != SUCCEEDED ]]; then
+              case "$final_status" in
+                READY|RUNNING)
+                  curl -fsS --max-time 15 -X POST "${auth[@]}" "${api}/actor-runs/${id}/abort" >/dev/null 2>&1 || true
+                  ;;
+              esac
+              echo "::error::Unsuccessful or incomplete run (${final_status:-UNKNOWN}) for ${slug} (${id})"
               failed=1
               continue
             fi
-            dataset=$(jq -er '.data.defaultDatasetId' <<< "$run")
-            if ! curl -fsS --max-time 30 "${auth[@]}" "${api}/datasets/${dataset}/items?limit=1" | jq -e 'type == "array" and length == 1' >/dev/null; then
+            dataset=$(jq -r '.data.defaultDatasetId // empty' <<< "$run" || true)
+            if [[ -z "$dataset" ]] || ! curl -fsS --max-time 30 "${auth[@]}" "${api}/datasets/${dataset}/items?limit=1" | jq -e 'type == "array" and length >= 1' >/dev/null; then
               echo "::error::No verified dataset output for ${slug} (${id})"
               failed=1
             fi
@@ -135,7 +179,12 @@ jobs:
 
   alert:
     needs: [unit-and-bundle-check, live-canary-smoke]
-    if: always() && (needs.unit-and-bundle-check.result == 'failure' || needs.live-canary-smoke.result == 'failure')
+    if: >-
+      always() && (
+        needs.unit-and-bundle-check.result == 'failure' ||
+        needs.live-canary-smoke.result == 'failure' ||
+        (github.event_name == 'schedule' && needs.live-canary-smoke.result == 'cancelled')
+      )
     runs-on: ubuntu-latest
     steps:
       - name: Send failure alert

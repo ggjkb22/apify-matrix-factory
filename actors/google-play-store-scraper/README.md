@@ -17,8 +17,10 @@ Click **Start** right away using the pre-filled sample (`com.instagram.android`)
 | `country` | `string` | `"US"` | 2-letter ISO storefront country code (`US`, `GB`, `DE`, `JP`, `BR`, `IN`...) |
 | `language` | `string` | `"en"` | Storefront language code (`en`, `es`, `de`, `ja`, `pt`...) |
 | `includeReviews` | `boolean` | `true` | Fetch paginated customer reviews for targeted package IDs |
+| `maxAppsPerSearch` | `integer` | `10` | Maximum apps returned per ASO search keyword (`1`–`100`) |
 | `maxReviewsPerApp` | `integer` | `25` | Maximum reviews to fetch per app (up to `2,000` with cursor pagination) |
 | `reviewSortBy` | `enum` | `"newest"` | Sort reviews by `"newest"` or `"relevant"` |
+| `minRating` | `integer` | *(optional)* | Minimum star rating filter (`1`–`5`) |
 | `maxRating` | `integer` | *(optional)* | Set to `3` to isolate 1–3 star user complaints |
 | `onlyWithPainPoints` | `boolean` | `false` | Return and charge **only** reviews containing detected product pain-point tags |
 | `maxTotalChargeUsd` | `number` | *(optional)* | Hard USD spend cap; stops cleanly once reached |
@@ -48,16 +50,21 @@ Click **Start** right away using the pre-filled sample (`com.instagram.android`)
 {
   "recordType": "review",
   "appId": "com.instagram.android",
-  "title": "Instagram",
+  "reviewId": "eb81d4c2-91f0-4a33-b812-0c7742a9e011",
+  "author": "Alex M.",
   "rating": 2,
+  "content": "App keeps crashing after the latest update and every second post is an ad.",
+  "thumbsUpCount": 14,
+  "appVersion": "358.1.0.42.90",
   "sentiment": "negative",
   "sentimentScore": -0.72,
   "painPointTags": ["crash_bug", "ads_spam"],
-  "content": "App keeps crashing after the latest update and every second post is an ad.",
-  "author": "Alex M.",
-  "thumbsUpCount": 14,
-  "developer": "Instagram",
-  "updatedAt": "2026-12-01T14:22:10.000Z"
+  "developerReplyText": null,
+  "developerReplyAt": null,
+  "updatedAt": "2026-12-01T14:22:10.000Z",
+  "country": "US",
+  "language": "en",
+  "scrapedAt": "2026-12-01T15:00:00.000Z"
 }
 ```
 

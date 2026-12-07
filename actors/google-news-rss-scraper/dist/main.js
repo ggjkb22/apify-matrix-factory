@@ -42,8 +42,10 @@ function runBaselineSanityCheck(item, requiredFields) {
   for (const field of ["pageTitle", "html", "rawHtml", "errorMessage", "blockReason"]) {
     const val = record[field];
     if (typeof val === "string" && val.length > 0) {
+      const trimmedVal = val.trim();
       for (const pattern of ANTI_BOT_OR_ERROR_PATTERNS) {
-        if (pattern.test(val)) {
+        const matched = field === "pageTitle" ? trimmedVal.search(pattern) === 0 : pattern.test(trimmedVal);
+        if (matched) {
           return {
             valid: false,
             reason: `Detected anti-bot/error page signature in "${field}" (${pattern.source})`
@@ -171,6 +173,32 @@ var BillingGuard = class {
   }
   isBudgetExhausted() {
     return this.budgetExhausted;
+  }
+  estimateMaxAffordableItems(eventName, countsAsDatasetItem = true) {
+    if (!Object.hasOwn(this.events, eventName) || this.exhaustedEvents.has(eventName)) {
+      return 0;
+    }
+    let cap = Infinity;
+    if (countsAsDatasetItem && this.maxPaidDatasetItems !== void 0) {
+      cap = Math.min(cap, Math.max(0, Math.floor(this.maxPaidDatasetItems - this.totalDatasetItemsCharged)));
+    }
+    const spec = this.events[eventName];
+    if (this.maxTotalChargeUsd !== void 0) {
+      const remaining = this.maxTotalChargeUsd - this.getGrossRevenueUsd();
+      if (remaining < 0) return 0;
+      if (spec.priceUsd > 0) {
+        cap = Math.min(cap, Math.max(0, Math.floor((remaining + Number.EPSILON) / spec.priceUsd)));
+      } else if (this.maxTotalChargeUsd === 0) {
+        return 0;
+      }
+    }
+    if (!this.simulationMode && !this.chargeAdapter) {
+      const manager = Actor.getChargingManager();
+      if (!manager.isMultiTenant) {
+        cap = Math.min(cap, Math.max(0, manager.calculateMaxEventChargeCountWithinLimit(eventName)));
+      }
+    }
+    return cap;
   }
   getGrossRevenueUsd() {
     let total = 0;
@@ -689,6 +717,7 @@ var HttpEngine = class {
     });
   }
   async executeWithRetry(options) {
+    const initialUrl = new URL(options.url);
     const maxRetries = options.maxRetries ?? this.maxRetries;
     const timeoutMs = options.timeoutMs ?? this.timeoutMs;
     let currentTier = options.proxyTier ?? this.defaultProxyTier;
@@ -758,14 +787,16 @@ var HttpEngine = class {
         }
       }
       const isGoogleFrontEnd = /(?:^|\.)(?:google\.com|youtube\.com|googleusercontent\.com|googlesyndication\.com)$/i.test(
-        new URL(options.url).hostname
+        initialUrl.hostname
       );
       const enableHttp2 = !options.publicTarget && (options.http2 ?? (!isGoogleFrontEnd && attempt === 1));
       try {
-        let origin = new URL(options.url);
+        let origin = new URL(initialUrl.href);
         for (const [key, value] of Object.entries(cleanSearchParams)) origin.searchParams.set(key, String(value));
         const localProxyUrl = getEnvProxyUrl();
-        const target = options.publicTarget ? await pinPublicTarget(origin, localProxyUrl, this.publicDnsCache) : origin;
+        const useExternalProxy = currentTier !== "direct" && Boolean(proxyUrl);
+        const pinned = options.publicTarget ? await pinPublicTarget(origin, localProxyUrl, this.publicDnsCache) : origin;
+        const target = options.publicTarget && useExternalProxy ? origin : pinned;
         if (options.publicTarget) {
           for (const k of Object.keys(headers)) {
             if (k.toLowerCase() === "host") delete headers[k];
@@ -781,7 +812,10 @@ var HttpEngine = class {
           ...bodyPayload !== void 0 ? { body: bodyPayload } : {},
           ...proxyUrl ? { proxyUrl } : {},
           http2: enableHttp2,
-          https: { rejectUnauthorized: true, ...options.publicTarget ? { serverName: tlsName(origin) } : {} },
+          https: {
+            rejectUnauthorized: true,
+            ...options.publicTarget && !useExternalProxy ? { serverName: tlsName(origin) } : {}
+          },
           ...options.publicTarget ? { hooks: {
             beforeRedirect: [(async (redirect, response) => {
               const next = new URL(response.headers.location, origin);
@@ -789,9 +823,12 @@ var HttpEngine = class {
                 delete redirect.headers.authorization;
                 delete redirect.headers.cookie;
               }
-              redirect.url = await pinPublicTarget(next, localProxyUrl, this.publicDnsCache);
+              const nextPinned = await pinPublicTarget(next, localProxyUrl, this.publicDnsCache);
+              redirect.url = useExternalProxy ? next : nextPinned;
               redirect.headers.host = next.host;
-              redirect.https.serverName = tlsName(next);
+              if (!useExternalProxy) {
+                redirect.https.serverName = tlsName(next);
+              }
               origin = next;
             })]
           } } : {},
@@ -827,7 +864,9 @@ var HttpEngine = class {
           this.totalBytesDownloaded += chunk.length;
           this.estimatedProxyCostUsd += chunk.length / 1024 ** 3 * proxyRate;
           if (rawBytes > this.maxResponseBytes) {
-            throw new Error(`[CostGuard] Response exceeds ${this.maxResponseBytes} bytes`);
+            const limitErr = new Error(`[CostGuard] Response exceeds ${this.maxResponseBytes} bytes`);
+            stream.destroy(limitErr);
+            throw limitErr;
           }
           chunks.push(chunk);
         }
@@ -966,7 +1005,8 @@ function buildMcpServerInstance(definition, reqHeaders, toolCapacity, signal, op
         try {
           const httpEngine = new HttpEngine({ ...definition.httpOptions, signal });
           const headerBudgetRaw = reqHeaders["x-apify-max-total-charge-usd"];
-          const headerBudget = typeof headerBudgetRaw === "string" && Number.isFinite(Number(headerBudgetRaw)) ? Number(headerBudgetRaw) : void 0;
+          const parsedHeaderBudget = typeof headerBudgetRaw === "string" && headerBudgetRaw.trim() !== "" ? Number(headerBudgetRaw) : NaN;
+          const headerBudget = Number.isFinite(parsedHeaderBudget) && parsedHeaderBudget >= 0 ? parsedHeaderBudget : void 0;
           const requestIdRaw = reqHeaders["x-actor-request-id"];
           const requestId = typeof requestIdRaw === "string" && requestIdRaw.trim().length > 0 ? requestIdRaw.trim() : void 0;
           const billing = new BillingGuard({
@@ -1213,7 +1253,10 @@ async function runDualModeActor(definition) {
   const log = createDefaultLogger();
   if (isStandbyExecution()) {
     const handle = await startStandbyServer(definition);
+    let shuttingDown = false;
     const shutdown = async () => {
+      if (shuttingDown) return;
+      shuttingDown = true;
       log.info(`[DualModeRunner] Shutting down Standby MCP server for ${definition.name}...`);
       await handle.close().catch(() => void 0);
       await Actor3.exit();
@@ -1224,20 +1267,25 @@ async function runDualModeActor(definition) {
     return;
   }
   let aborting = false;
+  const abortController = new AbortController();
   Actor3.on("aborting", () => {
     aborting = true;
-    log.warning(`[DualModeRunner] Received aborting signal \u2014 finishing in-flight items cleanly.`);
+    abortController.abort();
+    log.warning(`[DualModeRunner] Received aborting signal \u2014 stopping in-flight requests cleanly.`);
   });
+  let httpEngine;
+  let billing;
   try {
     const rawInput = await Actor3.getInput() ?? {};
     const parsedInput = definition.inputSchema.parse(rawInput);
     const proxyConfiguration = definition.extractProxyConfig?.(parsedInput);
     const maxTotalChargeUsd = definition.extractMaxChargeUsd?.(parsedInput);
-    const httpEngine = new HttpEngine({
+    httpEngine = new HttpEngine({
       ...definition.httpOptions,
-      proxyConfiguration
+      proxyConfiguration,
+      signal: abortController.signal
     });
-    const billing = new BillingGuard({
+    billing = new BillingGuard({
       actorName: definition.name,
       events: definition.events,
       maxTotalChargeUsd,
@@ -1260,6 +1308,17 @@ async function runDualModeActor(definition) {
     });
     await Actor3.exit();
   } catch (err) {
+    if (aborting && billing && httpEngine) {
+      log.warning(`[DualModeRunner] Run aborted cleanly during execution.`);
+      const telemetry = billing.printMarginReport();
+      await Actor3.setValue("RUN_SUMMARY", {
+        ...telemetry,
+        aborted: true,
+        httpStats: httpEngine.getStats()
+      }).catch(() => void 0);
+      await Actor3.exit();
+      return;
+    }
     const message = err instanceof Error ? err.message : String(err);
     log.error(`[DualModeRunner] Batch run failed: ${message}`);
     await Actor3.fail(message);
@@ -1294,11 +1353,16 @@ var COUNTRY_TO_DEFAULT_LANG = {
   HK: "zh-HK",
   CN: "zh-CN"
 };
+var COUNTRY_TO_CEID_LANG = {
+  TW: "zh-Hant",
+  HK: "zh-Hant",
+  CN: "zh-Hans"
+};
 function decodeEntities(raw) {
-  return raw.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'").replace(/&#(?:x([0-9a-f]+)|(\d+));/gi, (_, hex, decimal) => {
+  return raw.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;|&apos;|&#x27;/gi, "'").replace(/&#(?:x([0-9a-f]+)|(\d+));/gi, (_, hex, decimal) => {
     const code = hex ? parseInt(hex, 16) : Number(decimal);
     return code > 0 && code <= 1114111 && (code < 55296 || code > 57343) ? String.fromCodePoint(code) : "\uFFFD";
-  }).replace(/&nbsp;/g, " ").trim();
+  }).replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").trim();
 }
 function extractXmlTag(block, tagName) {
   const re = new RegExp(`<${tagName}\\b[^>]*>([\\s\\S]*?)<\\/${tagName}>`, "i");
@@ -1308,7 +1372,8 @@ function extractXmlTag(block, tagName) {
 function parseGoogleNewsRssXml(xml, meta) {
   if (!xml || typeof xml !== "string") return [];
   const items = [];
-  const itemRegex = /<item>([\s\S]*?)<\/item>/gi;
+  const seenGuids = /* @__PURE__ */ new Set();
+  const itemRegex = /<item\b[^>]*>([\s\S]*?)<\/item>/gi;
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
   let m;
   while ((m = itemRegex.exec(xml)) !== null) {
@@ -1317,12 +1382,14 @@ function parseGoogleNewsRssXml(xml, meta) {
     const googleNewsUrl = extractXmlTag(block, "link");
     const guid = extractXmlTag(block, "guid") || googleNewsUrl;
     const pubDateRaw = extractXmlTag(block, "pubDate");
-    const rawDescription = extractXmlTag(block, "description");
+    const rawDescriptionMatch = block.match(/<description\b[^>]*>([\s\S]*?)<\/description>/i);
+    const unescapedDescriptionHtml = rawDescriptionMatch?.[1] ? decodeEntities(rawDescriptionMatch[1]) : "";
     const sourceMatch = block.match(/<source\b([^>]*)>([\s\S]*?)<\/source>/i);
     const publisher = sourceMatch?.[2] ? decodeEntities(sourceMatch[2]) : "";
     const sourceUrlMatch = sourceMatch?.[1]?.match(/url="([^"]+)"/i);
     const publisherUrl = sourceUrlMatch?.[1] ? decodeEntities(sourceUrlMatch[1]) : null;
-    if (!rawTitle || !googleNewsUrl) continue;
+    if (!rawTitle || !googleNewsUrl || seenGuids.has(guid)) continue;
+    seenGuids.add(guid);
     let headline = rawTitle;
     if (publisher && rawTitle.endsWith(` - ${publisher}`)) {
       headline = rawTitle.slice(0, -` - ${publisher}`.length).trim();
@@ -1334,7 +1401,7 @@ function parseGoogleNewsRssXml(xml, meta) {
         publishedAt = new Date(parsedMs).toISOString();
       }
     }
-    const summary = rawDescription.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+    const summary = decodeEntities(unescapedDescriptionHtml.replace(/<[^>]+>/g, " ")).replace(/\s+/g, " ").trim();
     items.push({
       query: meta.query,
       guid,
@@ -1356,7 +1423,7 @@ function parseGoogleNewsRssXml(xml, meta) {
 async function searchGoogleNewsArticles(http2, params) {
   const country = (params.country || "US").trim().toUpperCase();
   const language = (params.language || COUNTRY_TO_DEFAULT_LANG[country] || "en-US").trim();
-  const langBase = language.split("-")[0];
+  const langBase = COUNTRY_TO_CEID_LANG[country] ?? (/^zh[-_](?:tw|hk|hant)/i.test(language) ? "zh-Hant" : /^zh/i.test(language) ? "zh-Hans" : language.split("-")[0]);
   const timeWindow = params.timeWindow ?? "7d";
   const maxArticles = Math.min(100, Math.max(1, params.maxArticles ?? 20));
   const queryWithWhen = timeWindow !== "ANY" && !/\bwhen:\d+[hdmy]\b/i.test(params.query) ? `${params.query.trim()} when:${timeWindow}` : params.query.trim();
@@ -1385,14 +1452,15 @@ async function searchGoogleNewsArticles(http2, params) {
     language,
     timeWindow
   });
-  return parsed.slice(0, maxArticles);
+  const filtered = params.excludeGuids ? parsed.filter((item) => !params.excludeGuids.has(item.guid)) : parsed;
+  return filtered.slice(0, maxArticles);
 }
 
 // src/actor-definition.ts
 var GoogleNewsInputSchema = z.object({
   queries: z.array(z.string().min(1)).min(1).default(["artificial intelligence", "Shopify"]).describe('Keywords, brand names, stock tickers, or boolean queries (e.g. "OpenAI OR Anthropic")'),
-  country: z.string().length(2).default("US").describe("2-letter ISO country edition (US, GB, CA, AU, DE, FR, JP, SG, HK, TW, IN...)"),
-  language: z.string().optional().describe("Optional BCP-47 language override (e.g. en-US, zh-CN, ja, de). Defaults automatically from country."),
+  country: z.string().trim().regex(/^[a-zA-Z]{2}$/, "Must be a 2-letter ISO country code").default("US").describe("2-letter ISO country edition (US, GB, CA, AU, DE, FR, JP, SG, HK, TW, IN...)"),
+  language: z.string().trim().optional().describe("Optional BCP-47 language override (e.g. en-US, zh-CN, ja, de). Defaults automatically from country."),
   timeWindow: z.enum(["ANY", "1h", "1d", "7d", "30d"]).default("7d").describe("Recency window for breaking news monitoring"),
   maxArticlesPerQuery: z.number().int().min(1).max(100).default(15),
   maxTotalChargeUsd: z.number().positive().optional(),
@@ -1427,15 +1495,28 @@ var googleNewsActorDefinition = {
   runBatch: async ({ input, http: http2, billing, log, isAborting }) => {
     const seenGuids = /* @__PURE__ */ new Set();
     let totalEmitted = 0;
+    let queriesProcessed = 0;
+    let queriesFailed = 0;
     for (const q of input.queries) {
       if (isAborting()) break;
-      const articles = await searchGoogleNewsArticles(http2, {
-        query: q,
-        country: input.country,
-        language: input.language,
-        timeWindow: input.timeWindow,
-        maxArticles: input.maxArticlesPerQuery
-      });
+      let articles;
+      try {
+        articles = await searchGoogleNewsArticles(http2, {
+          query: q,
+          country: input.country,
+          language: input.language,
+          timeWindow: input.timeWindow,
+          maxArticles: input.maxArticlesPerQuery,
+          excludeGuids: seenGuids
+        });
+      } catch (err) {
+        queriesFailed += 1;
+        log.warning(
+          `[GoogleNews] Failed query "${q}": ${err instanceof Error ? err.message : String(err)}`
+        );
+        continue;
+      }
+      queriesProcessed += 1;
       let queryPushed = 0;
       for (const art of articles) {
         if (isAborting()) break;
@@ -1447,9 +1528,12 @@ var googleNewsActorDefinition = {
           totalEmitted += 1;
         }
       }
-      log.info(`[GoogleNews] Query "${q}" (${input.country}/${input.timeWindow}) -> pushed ${queryPushed} articles.`);
+      log.info(`[GoogleNews] Query "${q}" (${input.country.toUpperCase()}/${input.timeWindow}) -> pushed ${queryPushed} articles.`);
     }
-    return { queriesProcessed: input.queries.length, totalArticlesEmitted: totalEmitted };
+    if (queriesFailed > 0 && queriesProcessed === 0 && !isAborting()) {
+      throw new Error(`All ${queriesFailed} Google News queries failed.`);
+    }
+    return { queriesProcessed, queriesFailed, totalArticlesEmitted: totalEmitted };
   },
   mcpTools: [
     defineMcpTool({
@@ -1458,7 +1542,8 @@ var googleNewsActorDefinition = {
       description: "Fetch real-time Google News headlines, publishers, timestamps, and links for any brand, topic, stock ticker, or competitor within a chosen time window (1h/1d/7d/30d).",
       inputShape: {
         query: z.string().min(1).describe("Topic, brand, or boolean news search query"),
-        country: z.string().length(2).default("US").describe("2-letter ISO country edition"),
+        country: z.string().trim().regex(/^[a-zA-Z]{2}$/, "Must be a 2-letter ISO country code").default("US").describe("2-letter ISO country edition"),
+        language: z.string().trim().optional().describe("Optional BCP-47 language override (e.g. en-US, zh-CN, ja)"),
         timeWindow: z.enum(["ANY", "1h", "1d", "7d", "30d"]).default("7d"),
         maxArticles: z.number().int().min(1).max(50).default(10)
       },
@@ -1466,13 +1551,14 @@ var googleNewsActorDefinition = {
         const articles = await searchGoogleNewsArticles(http2, {
           query: args.query,
           country: args.country,
+          language: args.language,
           timeWindow: args.timeWindow,
           maxArticles: args.maxArticles
         });
         return {
           items: articles,
           chargeEventName: "article-scraped",
-          summaryText: `Found ${articles.length} recent Google News articles for "${args.query}" (${args.country}, window: ${args.timeWindow}).`
+          summaryText: `Found ${articles.length} recent Google News articles for "${args.query}" (${args.country.toUpperCase()}, window: ${args.timeWindow}).`
         };
       }
     })

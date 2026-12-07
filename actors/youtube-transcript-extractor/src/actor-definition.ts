@@ -171,20 +171,25 @@ export const youtubeTranscriptActorDefinition: DualModeActorDefinition<
           .string()
           .default('en')
           .describe('Preferred subtitle language code (e.g., "en", "zh-Hans", "es", "ja")'),
+        fallbackToAnyLanguage: z.boolean().default(true),
+        translateToLanguage: z.string().optional(),
         includeSegments: z
           .boolean()
           .default(true)
           .describe('Set false to omit segment-by-segment timestamps and save LLM context tokens'),
       },
-      handler: async ({ args, http }) => {
+      handler: async ({ args, http, billing }) => {
         const items: YoutubeTranscriptRecord[] = [];
         const errors: string[] = [];
+        const targets = uniqueVideos(args.videoUrls);
 
-        for (const rawUrl of uniqueVideos(args.videoUrls)) {
+        for (const rawUrl of targets) {
+          if (billing.isBudgetExhausted()) break;
           const outcome = await extractYoutubeTranscriptForInput(rawUrl, {
             http,
             preferredLanguage: args.preferredLanguage,
-            fallbackToAnyLanguage: true,
+            fallbackToAnyLanguage: args.fallbackToAnyLanguage,
+            translateToLanguage: args.translateToLanguage,
             includeSegments: args.includeSegments,
           });
           if (outcome.ok) {
@@ -195,7 +200,7 @@ export const youtubeTranscriptActorDefinition: DualModeActorDefinition<
         }
 
         const summaryLines = [
-          `Transcribed ${items.length}/${args.videoUrls.length} YouTube video(s).`,
+          `Transcribed ${items.length}/${targets.length} YouTube video(s).`,
         ];
         if (errors.length > 0) {
           summaryLines.push(`Unbilled skips: ${errors.join('; ')}`);

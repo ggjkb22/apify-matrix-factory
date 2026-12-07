@@ -40,36 +40,39 @@ Click **Start** right away using the pre-filled channel (`"@Apify"`), or pass an
 ```json
 {
   "recordType": "channel",
-  "channelId": "UC...",
+  "channelId": "UCd6MoB9NC6uYN2grvUNT-Zg",
   "channelTitle": "Apify",
-  "handle": "@Apify",
-  "videoId": null,
   "title": "Apify",
-  "isShort": null,
-  "viewsText": null,
-  "durationText": null,
-  "publishedTimeText": null,
+  "handle": "@Apify",
+  "description": "Tutorials on web scraping, browser automation, and AI agent MCP servers.",
   "subscriberCountText": "18.5K subscribers",
+  "videoCountText": "340 videos",
+  "avatarUrl": "https://yt3.googleusercontent.com/...",
+  "rssUrl": "https://www.youtube.com/feeds/videos.xml?channel_id=UCd6MoB9NC6uYN2grvUNT-Zg",
+  "url": "https://www.youtube.com/@Apify",
   "businessEmails": ["hello@apify.com"],
-  "url": "https://www.youtube.com/@Apify"
+  "externalLinks": ["https://apify.com", "https://docs.apify.com"],
+  "keywords": "web scraping ai agents mcp",
+  "scrapedAt": "2026-12-01T11:00:00.000Z"
 }
 ```
 
 ```json
 {
   "recordType": "video",
-  "channelId": "UC...",
+  "channelId": "UCd6MoB9NC6uYN2grvUNT-Zg",
   "channelTitle": "Apify",
   "handle": "@Apify",
   "videoId": "abc123XYZ89",
   "title": "Build AI Agents with Remote MCP Servers",
   "isShort": false,
   "viewsText": "12K views",
+  "viewsCountApprox": 12000,
   "durationText": "11:42",
   "publishedTimeText": "5 days ago",
-  "subscriberCountText": null,
-  "businessEmails": [],
-  "url": "https://www.youtube.com/watch?v=abc123XYZ89"
+  "thumbnailUrl": "https://i.ytimg.com/vi/abc123XYZ89/hqdefault.jpg",
+  "url": "https://www.youtube.com/watch?v=abc123XYZ89",
+  "scrapedAt": "2026-12-01T11:00:01.000Z"
 }
 ```
 

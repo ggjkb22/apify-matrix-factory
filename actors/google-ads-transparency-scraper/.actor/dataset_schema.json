@@ -3,17 +3,112 @@
   "fields": {
     "type": "object",
     "properties": {
-      "advertiserName": { "type": "string", "title": "Advertiser" },
-      "advertiserId": { "type": "string", "title": "Advertiser ID" },
-      "domain": { "type": ["string", "null"], "title": "Domain" },
-      "creativeId": { "type": "string", "title": "Creative ID" },
-      "format": { "type": "string", "title": "Format" },
-      "targetRegion": { "type": "string", "title": "Region" },
-      "firstShownAt": { "type": ["string", "null"], "title": "First Shown" },
-      "lastShownAt": { "type": ["string", "null"], "title": "Last Shown" },
-      "totalDaysShown": { "type": ["integer", "null"], "title": "Days Active" },
-      "landingPageUrl": { "type": ["string", "null"], "title": "Landing URL" },
-      "transparencyUrl": { "type": "string", "title": "Transparency Link" }
+      "advertiserName": {
+        "type": "string",
+        "title": "Advertiser"
+      },
+      "advertiserId": {
+        "type": "string",
+        "title": "Advertiser ID"
+      },
+      "domain": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "Domain"
+      },
+      "creativeId": {
+        "type": "string",
+        "title": "Creative ID"
+      },
+      "format": {
+        "type": "string",
+        "title": "Format"
+      },
+      "targetRegion": {
+        "type": "string",
+        "title": "Region"
+      },
+      "firstShownAt": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "First Shown"
+      },
+      "lastShownAt": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "Last Shown"
+      },
+      "totalDaysShown": {
+        "type": [
+          "integer",
+          "null"
+        ],
+        "title": "Days Active"
+      },
+      "landingPageUrl": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "Landing URL"
+      },
+      "transparencyUrl": {
+        "type": "string",
+        "title": "Transparency Link"
+      },
+      "searchQuery": {
+        "type": "string",
+        "title": "Search Query"
+      },
+      "searchType": {
+        "type": "string",
+        "title": "Search Type"
+      },
+      "advertiserVerified": {
+        "type": [
+          "boolean",
+          "null"
+        ],
+        "title": "Verified Advertiser"
+      },
+      "advertiserLegalCountry": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "Legal Country"
+      },
+      "previewImageUrl": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "Preview Image URL"
+      },
+      "previewScriptUrl": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "Preview Script URL"
+      },
+      "enrichedDetails": {
+        "type": [
+          "object",
+          "null"
+        ],
+        "title": "Enriched Details"
+      },
+      "scrapedAt": {
+        "type": "string",
+        "title": "Scraped At"
+      }
     }
   },
   "views": {
@@ -36,16 +131,46 @@
       "display": {
         "component": "table",
         "properties": {
-          "advertiserName": { "label": "Advertiser", "format": "text" },
-          "domain": { "label": "Domain", "format": "text" },
-          "format": { "label": "Ad Format", "format": "text" },
-          "targetRegion": { "label": "Region", "format": "text" },
-          "creativeId": { "label": "Creative ID", "format": "text" },
-          "firstShownAt": { "label": "First Shown", "format": "date" },
-          "lastShownAt": { "label": "Last Shown", "format": "date" },
-          "totalDaysShown": { "label": "Days Active", "format": "number" },
-          "landingPageUrl": { "label": "Landing Domain", "format": "link" },
-          "transparencyUrl": { "label": "Google Ads Link", "format": "link" }
+          "advertiserName": {
+            "label": "Advertiser",
+            "format": "text"
+          },
+          "domain": {
+            "label": "Domain",
+            "format": "text"
+          },
+          "format": {
+            "label": "Ad Format",
+            "format": "text"
+          },
+          "targetRegion": {
+            "label": "Region",
+            "format": "text"
+          },
+          "creativeId": {
+            "label": "Creative ID",
+            "format": "text"
+          },
+          "firstShownAt": {
+            "label": "First Shown",
+            "format": "date"
+          },
+          "lastShownAt": {
+            "label": "Last Shown",
+            "format": "date"
+          },
+          "totalDaysShown": {
+            "label": "Days Active",
+            "format": "number"
+          },
+          "landingPageUrl": {
+            "label": "Landing Domain",
+            "format": "link"
+          },
+          "transparencyUrl": {
+            "label": "Google Ads Link",
+            "format": "link"
+          }
         }
       }
     }

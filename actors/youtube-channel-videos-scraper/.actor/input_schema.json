@@ -8,6 +8,7 @@
       "type": "array",
       "description": "Paste YouTube channel handles (e.g., @Apify), full channel URLs, or UC... channel IDs. Pre-filled so clicking Start works immediately.",
       "editor": "stringList",
+      "minItems": 1,
       "default": ["@Apify"],
       "prefill": ["@Apify"]
     },

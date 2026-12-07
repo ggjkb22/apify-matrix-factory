@@ -42,8 +42,10 @@ function runBaselineSanityCheck(item, requiredFields) {
   for (const field of ["pageTitle", "html", "rawHtml", "errorMessage", "blockReason"]) {
     const val = record[field];
     if (typeof val === "string" && val.length > 0) {
+      const trimmedVal = val.trim();
       for (const pattern of ANTI_BOT_OR_ERROR_PATTERNS) {
-        if (pattern.test(val)) {
+        const matched = field === "pageTitle" ? trimmedVal.search(pattern) === 0 : pattern.test(trimmedVal);
+        if (matched) {
           return {
             valid: false,
             reason: `Detected anti-bot/error page signature in "${field}" (${pattern.source})`
@@ -171,6 +173,32 @@ var BillingGuard = class {
   }
   isBudgetExhausted() {
     return this.budgetExhausted;
+  }
+  estimateMaxAffordableItems(eventName, countsAsDatasetItem = true) {
+    if (!Object.hasOwn(this.events, eventName) || this.exhaustedEvents.has(eventName)) {
+      return 0;
+    }
+    let cap = Infinity;
+    if (countsAsDatasetItem && this.maxPaidDatasetItems !== void 0) {
+      cap = Math.min(cap, Math.max(0, Math.floor(this.maxPaidDatasetItems - this.totalDatasetItemsCharged)));
+    }
+    const spec = this.events[eventName];
+    if (this.maxTotalChargeUsd !== void 0) {
+      const remaining = this.maxTotalChargeUsd - this.getGrossRevenueUsd();
+      if (remaining < 0) return 0;
+      if (spec.priceUsd > 0) {
+        cap = Math.min(cap, Math.max(0, Math.floor((remaining + Number.EPSILON) / spec.priceUsd)));
+      } else if (this.maxTotalChargeUsd === 0) {
+        return 0;
+      }
+    }
+    if (!this.simulationMode && !this.chargeAdapter) {
+      const manager = Actor.getChargingManager();
+      if (!manager.isMultiTenant) {
+        cap = Math.min(cap, Math.max(0, manager.calculateMaxEventChargeCountWithinLimit(eventName)));
+      }
+    }
+    return cap;
   }
   getGrossRevenueUsd() {
     let total = 0;
@@ -689,6 +717,7 @@ var HttpEngine = class {
     });
   }
   async executeWithRetry(options) {
+    const initialUrl = new URL(options.url);
     const maxRetries = options.maxRetries ?? this.maxRetries;
     const timeoutMs = options.timeoutMs ?? this.timeoutMs;
     let currentTier = options.proxyTier ?? this.defaultProxyTier;
@@ -758,14 +787,16 @@ var HttpEngine = class {
         }
       }
       const isGoogleFrontEnd = /(?:^|\.)(?:google\.com|youtube\.com|googleusercontent\.com|googlesyndication\.com)$/i.test(
-        new URL(options.url).hostname
+        initialUrl.hostname
       );
       const enableHttp2 = !options.publicTarget && (options.http2 ?? (!isGoogleFrontEnd && attempt === 1));
       try {
-        let origin = new URL(options.url);
+        let origin = new URL(initialUrl.href);
         for (const [key, value] of Object.entries(cleanSearchParams)) origin.searchParams.set(key, String(value));
         const localProxyUrl = getEnvProxyUrl();
-        const target = options.publicTarget ? await pinPublicTarget(origin, localProxyUrl, this.publicDnsCache) : origin;
+        const useExternalProxy = currentTier !== "direct" && Boolean(proxyUrl);
+        const pinned = options.publicTarget ? await pinPublicTarget(origin, localProxyUrl, this.publicDnsCache) : origin;
+        const target = options.publicTarget && useExternalProxy ? origin : pinned;
         if (options.publicTarget) {
           for (const k of Object.keys(headers)) {
             if (k.toLowerCase() === "host") delete headers[k];
@@ -781,7 +812,10 @@ var HttpEngine = class {
           ...bodyPayload !== void 0 ? { body: bodyPayload } : {},
           ...proxyUrl ? { proxyUrl } : {},
           http2: enableHttp2,
-          https: { rejectUnauthorized: true, ...options.publicTarget ? { serverName: tlsName(origin) } : {} },
+          https: {
+            rejectUnauthorized: true,
+            ...options.publicTarget && !useExternalProxy ? { serverName: tlsName(origin) } : {}
+          },
           ...options.publicTarget ? { hooks: {
             beforeRedirect: [(async (redirect, response) => {
               const next = new URL(response.headers.location, origin);
@@ -789,9 +823,12 @@ var HttpEngine = class {
                 delete redirect.headers.authorization;
                 delete redirect.headers.cookie;
               }
-              redirect.url = await pinPublicTarget(next, localProxyUrl, this.publicDnsCache);
+              const nextPinned = await pinPublicTarget(next, localProxyUrl, this.publicDnsCache);
+              redirect.url = useExternalProxy ? next : nextPinned;
               redirect.headers.host = next.host;
-              redirect.https.serverName = tlsName(next);
+              if (!useExternalProxy) {
+                redirect.https.serverName = tlsName(next);
+              }
               origin = next;
             })]
           } } : {},
@@ -827,7 +864,9 @@ var HttpEngine = class {
           this.totalBytesDownloaded += chunk.length;
           this.estimatedProxyCostUsd += chunk.length / 1024 ** 3 * proxyRate;
           if (rawBytes > this.maxResponseBytes) {
-            throw new Error(`[CostGuard] Response exceeds ${this.maxResponseBytes} bytes`);
+            const limitErr = new Error(`[CostGuard] Response exceeds ${this.maxResponseBytes} bytes`);
+            stream.destroy(limitErr);
+            throw limitErr;
           }
           chunks.push(chunk);
         }
@@ -966,7 +1005,8 @@ function buildMcpServerInstance(definition, reqHeaders, toolCapacity, signal, op
         try {
           const httpEngine = new HttpEngine({ ...definition.httpOptions, signal });
           const headerBudgetRaw = reqHeaders["x-apify-max-total-charge-usd"];
-          const headerBudget = typeof headerBudgetRaw === "string" && Number.isFinite(Number(headerBudgetRaw)) ? Number(headerBudgetRaw) : void 0;
+          const parsedHeaderBudget = typeof headerBudgetRaw === "string" && headerBudgetRaw.trim() !== "" ? Number(headerBudgetRaw) : NaN;
+          const headerBudget = Number.isFinite(parsedHeaderBudget) && parsedHeaderBudget >= 0 ? parsedHeaderBudget : void 0;
           const requestIdRaw = reqHeaders["x-actor-request-id"];
           const requestId = typeof requestIdRaw === "string" && requestIdRaw.trim().length > 0 ? requestIdRaw.trim() : void 0;
           const billing = new BillingGuard({
@@ -1213,7 +1253,10 @@ async function runDualModeActor(definition) {
   const log = createDefaultLogger();
   if (isStandbyExecution()) {
     const handle = await startStandbyServer(definition);
+    let shuttingDown = false;
     const shutdown = async () => {
+      if (shuttingDown) return;
+      shuttingDown = true;
       log.info(`[DualModeRunner] Shutting down Standby MCP server for ${definition.name}...`);
       await handle.close().catch(() => void 0);
       await Actor3.exit();
@@ -1224,20 +1267,25 @@ async function runDualModeActor(definition) {
     return;
   }
   let aborting = false;
+  const abortController = new AbortController();
   Actor3.on("aborting", () => {
     aborting = true;
-    log.warning(`[DualModeRunner] Received aborting signal \u2014 finishing in-flight items cleanly.`);
+    abortController.abort();
+    log.warning(`[DualModeRunner] Received aborting signal \u2014 stopping in-flight requests cleanly.`);
   });
+  let httpEngine;
+  let billing;
   try {
     const rawInput = await Actor3.getInput() ?? {};
     const parsedInput = definition.inputSchema.parse(rawInput);
     const proxyConfiguration = definition.extractProxyConfig?.(parsedInput);
     const maxTotalChargeUsd = definition.extractMaxChargeUsd?.(parsedInput);
-    const httpEngine = new HttpEngine({
+    httpEngine = new HttpEngine({
       ...definition.httpOptions,
-      proxyConfiguration
+      proxyConfiguration,
+      signal: abortController.signal
     });
-    const billing = new BillingGuard({
+    billing = new BillingGuard({
       actorName: definition.name,
       events: definition.events,
       maxTotalChargeUsd,
@@ -1260,6 +1308,17 @@ async function runDualModeActor(definition) {
     });
     await Actor3.exit();
   } catch (err) {
+    if (aborting && billing && httpEngine) {
+      log.warning(`[DualModeRunner] Run aborted cleanly during execution.`);
+      const telemetry = billing.printMarginReport();
+      await Actor3.setValue("RUN_SUMMARY", {
+        ...telemetry,
+        aborted: true,
+        httpStats: httpEngine.getStats()
+      }).catch(() => void 0);
+      await Actor3.exit();
+      return;
+    }
     const message = err instanceof Error ? err.message : String(err);
     log.error(`[DualModeRunner] Batch run failed: ${message}`);
     await Actor3.fail(message);
@@ -1364,8 +1423,24 @@ function extractGooglePlayAppId(raw) {
   if (/^[a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z0-9_]+)+$/.test(trimmed)) {
     return trimmed;
   }
-  const m = trimmed.match(/[?&]id=([a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z0-9_]+)+)/);
-  return m?.[1] ?? null;
+  try {
+    const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    const u = new URL(withProto);
+    if (/(?:^|\.)play\.google\.com$/i.test(u.hostname)) {
+      const id = u.searchParams.get("id")?.trim();
+      if (id && /^[a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z0-9_]+)+$/.test(id)) {
+        return id;
+      }
+    }
+  } catch {
+  }
+  return null;
+}
+function decodePlayHtml(raw) {
+  return raw.replace(/<br\s*\/?>/gi, " ").replace(/<[^>]+>/g, " ").replace(/&quot;/g, '"').replace(/&#39;|&apos;|&#x27;/gi, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&nbsp;/g, " ").replace(/&#(?:x([0-9a-f]+)|(\d+));/gi, (_, hex, dec) => {
+    const code = hex ? parseInt(hex, 16) : Number(dec);
+    return code > 0 && code <= 1114111 && (code < 55296 || code > 57343) ? String.fromCodePoint(code) : "";
+  }).replace(/&amp;/g, "&").replace(/\s+/g, " ").trim();
 }
 function unixSecondsToIso(sec) {
   const n = Number(sec);
@@ -1374,7 +1449,7 @@ function unixSecondsToIso(sec) {
   return Number.isFinite(date.getTime()) ? date.toISOString() : null;
 }
 function parseGooglePlayDetailHtml(html, appId, country, language) {
-  const m = html.match(/AF_initDataCallback\(\{key:\s*'ds:5'[\s\S]*?data:([\s\S]*?),\s*sideChannel:/);
+  const m = html.match(/AF_initDataCallback\(\{key:\s*'ds:5'[\s\S]*?data:([\s\S]*?),\s*sideChannel:/) ?? html.match(/AF_initDataCallback\(\{key:\s*'ds:5'[\s\S]*?sideChannel:\s*\{[^}]*\},\s*data:([\s\S]*?)\}\);/);
   if (!m?.[1]) return null;
   let arr;
   try {
@@ -1396,7 +1471,7 @@ function parseGooglePlayDetailHtml(html, appId, country, language) {
   const updatedAt = typeof a?.[145]?.[0]?.[0] === "string" ? a[145][0][0].trim() : null;
   const iconUrl = typeof a?.[95]?.[0]?.[3]?.[2] === "string" ? a[95][0][3][2] : null;
   const descRaw = typeof a?.[72]?.[0]?.[1] === "string" ? a[72][0][1] : "";
-  const description = descRaw.replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 1500);
+  const description = decodePlayHtml(descRaw).slice(0, 1500);
   const priceText = typeof a?.[57]?.[0]?.[0]?.[0]?.[0]?.[1]?.[0]?.[2] === "string" ? a[57][0][0][0][0][1][0][2] : null;
   return {
     recordType: "app",
@@ -1423,7 +1498,9 @@ function parseGooglePlayReviewsBatchResponse(rawText, appId, country, language) 
   for (const line of lines) {
     try {
       const outer = JSON.parse(line);
-      const rpcEntry = Array.isArray(outer) ? outer.find((x) => Array.isArray(x) && x[0] === "wrb.fr" && typeof x[2] === "string") : null;
+      const rpcEntry = Array.isArray(outer) ? outer.find(
+        (x) => Array.isArray(x) && x[0] === "wrb.fr" && (x[1] === "oCPfdb" || typeof x[1] !== "string") && typeof x[2] === "string"
+      ) : null;
       if (!rpcEntry) continue;
       const inner = JSON.parse(rpcEntry[2]);
       const rawReviews = Array.isArray(inner?.[0]) ? inner[0] : [];
@@ -1507,12 +1584,16 @@ async function searchGooglePlayAppIds(http2, params) {
 async function fetchGooglePlayReviews(http2, params) {
   const collected = [];
   const seenIds = /* @__PURE__ */ new Set();
+  const seenTokens = /* @__PURE__ */ new Set();
   const sortCode = params.sortBy === "relevant" ? 1 : 2;
+  const hasFilters = Boolean(
+    params.minRating !== void 0 || params.maxRating !== void 0 || params.onlyWithPainPoints
+  );
   let nextToken = null;
   const maxPages = Math.min(40, Math.ceil(params.maxReviews * 3 / 100) + 2);
   for (let page = 0; page < maxPages; page++) {
-    if (collected.length >= params.maxReviews) break;
-    const pageSize = Math.min(150, Math.max(40, params.maxReviews - collected.length));
+    if (collected.length >= params.maxReviews || params.shouldStop?.()) break;
+    const pageSize = hasFilters ? 150 : Math.min(150, Math.max(40, params.maxReviews - collected.length));
     const rpcPayload = JSON.stringify([
       null,
       [2, sortCode, [pageSize, null, nextToken], null, []],
@@ -1539,8 +1620,9 @@ async function fetchGooglePlayReviews(http2, params) {
       params.language
     );
     if (parsed.reviews.length === 0) break;
+    const seenBeforePage = seenIds.size;
     for (const rev of parsed.reviews) {
-      if (collected.length >= params.maxReviews) break;
+      if (collected.length >= params.maxReviews || params.shouldStop?.()) break;
       if (seenIds.has(rev.reviewId)) continue;
       seenIds.add(rev.reviewId);
       if (params.minRating !== void 0 && rev.rating < params.minRating) continue;
@@ -1548,7 +1630,10 @@ async function fetchGooglePlayReviews(http2, params) {
       if (params.onlyWithPainPoints && rev.painPointTags.length === 0) continue;
       collected.push(rev);
     }
-    if (!parsed.nextToken) break;
+    if (seenIds.size === seenBeforePage || !parsed.nextToken || seenTokens.has(parsed.nextToken)) {
+      break;
+    }
+    seenTokens.add(parsed.nextToken);
     nextToken = parsed.nextToken;
   }
   return collected;
@@ -1558,8 +1643,8 @@ async function fetchGooglePlayReviews(http2, params) {
 var inputFields = z.object({
   appIdsOrUrls: z.array(z.string().min(1)).default([]).describe("Google Play URLs or Android package IDs (e.g., com.instagram.android)"),
   searchTerms: z.array(z.string().min(1)).default([]).describe("Optional Play Store ASO search keywords"),
-  country: z.string().length(2).default("US"),
-  language: z.string().min(2).max(10).default("en"),
+  country: z.string().trim().regex(/^[a-zA-Z]{2}$/, "Must be a 2-letter ISO country code").default("US"),
+  language: z.string().trim().min(2).max(10).default("en"),
   includeReviews: z.boolean().default(true),
   maxAppsPerSearch: z.number().int().min(1).max(30).default(8),
   maxReviewsPerApp: z.number().int().min(1).max(2e3).default(25),
@@ -1648,14 +1733,19 @@ var googlePlayActorDefinition = {
           sortBy: input.reviewSortBy,
           minRating: input.minRating,
           maxRating: input.maxRating,
-          onlyWithPainPoints: input.onlyWithPainPoints
+          onlyWithPainPoints: input.onlyWithPainPoints,
+          shouldStop: isAborting
         });
+        let appReviewsPushed = 0;
         for (const rev of reviews) {
           if (isAborting()) break;
           const { pushed } = await billing.chargeAndPush(rev, { eventName: "review-scraped" });
-          if (pushed) reviewsEmitted += 1;
+          if (pushed) {
+            appReviewsPushed += 1;
+            reviewsEmitted += 1;
+          }
         }
-        log.info(`[GooglePlay] App ${appId} (${input.country}): pushed ${reviews.length} reviews.`);
+        log.info(`[GooglePlay] App ${appId} (${input.country.toUpperCase()}): pushed ${appReviewsPushed} reviews.`);
       }
     }
     for (const term of input.searchTerms) {
@@ -1692,32 +1782,50 @@ var googlePlayActorDefinition = {
       description: "Fetch Android app details and paginated customer reviews (optionally filtered to 1\u20133 star complaints) from Google Play Store by package ID, URL, or search keyword.",
       inputShape: {
         queryOrAppId: z.string().min(1).describe('Google Play URL, Android package ID (e.g. "com.instagram.android"), or search keyword'),
-        country: z.string().length(2).default("US"),
-        language: z.string().min(2).max(10).default("en"),
+        country: z.string().trim().regex(/^[a-zA-Z]{2}$/, "Must be a 2-letter ISO country code").default("US"),
+        language: z.string().trim().min(2).max(10).default("en"),
         maxResults: z.number().int().min(1).max(100).default(15),
-        maxRating: z.number().int().min(1).max(5).optional()
+        minRating: z.number().int().min(1).max(5).optional(),
+        maxRating: z.number().int().min(1).max(5).optional(),
+        onlyWithPainPoints: z.boolean().default(false),
+        reviewSortBy: z.enum(["newest", "relevant"]).default("newest"),
+        includeAppMetadata: z.boolean().default(false)
       },
       handler: async ({ args, http: http2 }) => {
         const appId = extractGooglePlayAppId(args.queryOrAppId);
         if (appId) {
-          const reviews = await fetchGooglePlayReviews(http2, {
-            appId,
-            country: args.country,
-            language: args.language,
-            maxReviews: args.maxResults,
-            maxRating: args.maxRating
-          });
+          const [appMeta, reviews] = await Promise.all([
+            args.includeAppMetadata ? fetchGooglePlayAppDetails(http2, {
+              appId,
+              country: args.country,
+              language: args.language
+            }) : Promise.resolve(null),
+            fetchGooglePlayReviews(http2, {
+              appId,
+              country: args.country,
+              language: args.language,
+              maxReviews: args.maxResults,
+              minRating: args.minRating,
+              maxRating: args.maxRating,
+              onlyWithPainPoints: args.onlyWithPainPoints,
+              sortBy: args.reviewSortBy
+            })
+          ]);
+          const items = [
+            ...appMeta ? [appMeta] : [],
+            ...reviews
+          ];
           return {
-            items: reviews,
-            chargeEventName: "review-scraped",
-            summaryText: `Extracted ${reviews.length} Google Play reviews for ${appId} (${args.country}).`
+            items,
+            getChargeEventName: (item) => item.recordType === "app" ? "app-scraped" : "review-scraped",
+            summaryText: `Extracted ${reviews.length} Google Play reviews${appMeta ? ` + app metadata for "${appMeta.title}"` : ""} (${appId}, ${args.country.toUpperCase()}).`
           };
         }
         const ids = await searchGooglePlayAppIds(http2, {
           term: args.queryOrAppId,
           country: args.country,
           language: args.language,
-          limit: Math.min(10, args.maxResults)
+          limit: Math.min(30, args.maxResults)
         });
         const apps = [];
         for (const id of ids) {

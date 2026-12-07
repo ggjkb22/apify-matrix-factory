@@ -38,7 +38,7 @@ export const websiteContactsActorDefinition: DualModeActorDefinition<
   typeof WebsiteContactsInputSchema
 > = {
   name: 'website-contact-email-scraper',
-  version: '1.1.0',
+  version: '1.0.0',
   description:
     'Extract verified business emails, phones, company names, contact forms, social links, and 33+ tech stack signals from any list or CSV paste of domains via pure HTTP + Standby MCP.',
   inputSchema: WebsiteContactsInputSchema,
@@ -84,6 +84,7 @@ export const websiteContactsActorDefinition: DualModeActorDefinition<
         rec = await extractContactsForDomain(http, {
           urlOrDomain: target,
           maxPagesPerDomain: input.maxPagesPerDomain,
+          shouldStop: isAborting,
         });
       } catch (err) {
         log.warning(

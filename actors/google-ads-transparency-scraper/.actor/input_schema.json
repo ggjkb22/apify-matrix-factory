@@ -8,7 +8,7 @@
       "type": "array",
       "description": "Competitor domains to extract live Google Ads creatives for (e.g., shopify.com, monday.com, hubspot.com). Pre-filled so clicking Start works immediately!",
       "editor": "stringList",
-      "prefill": ["shopify.com", "monday.com"]
+      "prefill": ["shopify.com"]
     },
     "advertiserNames": {
       "title": "Advertiser Names (Optional)",
@@ -26,7 +26,7 @@
       "title": "Target Country / Region",
       "type": "string",
       "description": "Select a supported market or ALL for worldwide ads.",
-      "enum": ["ALL", "US", "GB", "UK", "CA", "AU", "DE", "FR", "ES", "IT", "NL", "SE", "CH", "PL", "BR", "MX", "AR", "IN", "JP", "KR", "SG", "HK", "TW", "AE", "IL", "ZA", "NZ"],
+      "enum": ["ALL", "US", "GB", "UK", "CA", "AU", "DE", "FR", "ES", "IT", "NL", "SE", "CH", "PL", "IE", "AT", "BE", "DK", "FI", "NO", "PT", "GR", "CZ", "RO", "HU", "TR", "BR", "MX", "AR", "CL", "CO", "IN", "JP", "KR", "SG", "HK", "TW", "TH", "VN", "ID", "MY", "PH", "AE", "SA", "IL", "ZA", "NZ"],
       "default": "US",
       "prefill": "US"
     },

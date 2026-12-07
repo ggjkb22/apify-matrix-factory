@@ -8,6 +8,7 @@
       "type": "array",
       "description": "Webpage URLs (or sitemap.xml URLs when crawlSitemap is enabled) to convert into clean LLM-ready Markdown. Pre-filled so clicking Start works immediately.",
       "editor": "stringList",
+      "minItems": 1,
       "default": [
         "https://docs.apify.com/platform/actors",
         "https://modelcontextprotocol.io/introduction"

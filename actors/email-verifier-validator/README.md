@@ -40,18 +40,22 @@ Click **Start** right away using the pre-filled sample emails, or paste raw CSV/
 ```json
 {
   "email": "jan@apify.com",
+  "localPart": "jan",
   "domain": "apify.com",
-  "status": "deliverable",
-  "deliverabilityScore": 95,
+  "status": "valid",
+  "deliverabilityScore": 100,
   "isValidSyntax": true,
   "hasMxRecords": true,
+  "mxHosts": ["aspmx.l.google.com", "alt1.aspmx.l.google.com"],
   "mailProvider": "Google Workspace",
   "isDisposable": false,
   "isRoleAccount": false,
   "isFreeProvider": false,
   "hasSpf": true,
   "hasDmarc": true,
-  "suggestedFix": null
+  "suggestedFix": null,
+  "reason": "Valid syntax with verified MX mail servers",
+  "verifiedAt": "2026-12-01T10:00:00.000Z"
 }
 ```
 

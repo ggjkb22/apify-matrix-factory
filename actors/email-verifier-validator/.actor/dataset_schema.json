@@ -3,19 +3,95 @@
   "fields": {
     "type": "object",
     "properties": {
-      "email": { "type": "string", "title": "Email" },
-      "domain": { "type": ["string", "null"], "title": "Domain" },
-      "status": { "type": "string", "title": "Status" },
-      "deliverabilityScore": { "type": "integer", "title": "Score (0-100)" },
-      "isValidSyntax": { "type": "boolean", "title": "Syntax OK" },
-      "hasMxRecords": { "type": "boolean", "title": "Has MX" },
-      "mailProvider": { "type": ["string", "null"], "title": "Mail Provider" },
-      "isDisposable": { "type": "boolean", "title": "Disposable" },
-      "isRoleAccount": { "type": "boolean", "title": "Role Account" },
-      "isFreeProvider": { "type": "boolean", "title": "Free Webmail" },
-      "hasSpf": { "type": ["boolean", "null"], "title": "SPF" },
-      "hasDmarc": { "type": ["boolean", "null"], "title": "DMARC" },
-      "suggestedFix": { "type": ["string", "null"], "title": "Typo Suggestion" }
+      "email": {
+        "type": "string",
+        "title": "Email"
+      },
+      "domain": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "Domain"
+      },
+      "status": {
+        "type": "string",
+        "title": "Status"
+      },
+      "deliverabilityScore": {
+        "type": "integer",
+        "title": "Score (0-100)"
+      },
+      "isValidSyntax": {
+        "type": "boolean",
+        "title": "Syntax OK"
+      },
+      "hasMxRecords": {
+        "type": "boolean",
+        "title": "Has MX"
+      },
+      "mailProvider": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "Mail Provider"
+      },
+      "isDisposable": {
+        "type": "boolean",
+        "title": "Disposable"
+      },
+      "isRoleAccount": {
+        "type": "boolean",
+        "title": "Role Account"
+      },
+      "isFreeProvider": {
+        "type": "boolean",
+        "title": "Free Webmail"
+      },
+      "hasSpf": {
+        "type": [
+          "boolean",
+          "null"
+        ],
+        "title": "SPF"
+      },
+      "hasDmarc": {
+        "type": [
+          "boolean",
+          "null"
+        ],
+        "title": "DMARC"
+      },
+      "suggestedFix": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "Typo Suggestion"
+      },
+      "localPart": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "Local Part"
+      },
+      "mxHosts": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "title": "MX Hosts"
+      },
+      "reason": {
+        "type": "string",
+        "title": "Verification Reason"
+      },
+      "verifiedAt": {
+        "type": "string",
+        "title": "Verified At"
+      }
     }
   },
   "views": {
@@ -37,15 +113,42 @@
       "display": {
         "component": "table",
         "properties": {
-          "email": { "label": "Email", "format": "text" },
-          "status": { "label": "Status", "format": "text" },
-          "deliverabilityScore": { "label": "Score", "format": "number" },
-          "hasMxRecords": { "label": "MX Valid", "format": "boolean" },
-          "mailProvider": { "label": "Provider", "format": "text" },
-          "isDisposable": { "label": "Disposable", "format": "boolean" },
-          "isRoleAccount": { "label": "Role", "format": "boolean" },
-          "isFreeProvider": { "label": "Free Mail", "format": "boolean" },
-          "suggestedFix": { "label": "Suggested Fix", "format": "text" }
+          "email": {
+            "label": "Email",
+            "format": "text"
+          },
+          "status": {
+            "label": "Status",
+            "format": "text"
+          },
+          "deliverabilityScore": {
+            "label": "Score",
+            "format": "number"
+          },
+          "hasMxRecords": {
+            "label": "MX Valid",
+            "format": "boolean"
+          },
+          "mailProvider": {
+            "label": "Provider",
+            "format": "text"
+          },
+          "isDisposable": {
+            "label": "Disposable",
+            "format": "boolean"
+          },
+          "isRoleAccount": {
+            "label": "Role",
+            "format": "boolean"
+          },
+          "isFreeProvider": {
+            "label": "Free Mail",
+            "format": "boolean"
+          },
+          "suggestedFix": {
+            "label": "Suggested Fix",
+            "format": "text"
+          }
         }
       }
     }

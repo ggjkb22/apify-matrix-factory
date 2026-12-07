@@ -237,4 +237,38 @@ describe('DualModeRunner Standby Server — Readiness Probe & Streamable HTTP /m
     expect((await call()).status).toBe(200);
   });
 
+  it('ignores blank or negative x-apify-max-total-charge-usd headers instead of zeroing the budget', async () => {
+    const inputSchema = z.object({});
+    const definition: DualModeActorDefinition<typeof inputSchema> = {
+      name: 'header-budget',
+      description: '',
+      version: '1.0',
+      inputSchema,
+      events: { item: { priceUsd: 0.002, title: 'Item' } },
+      runBatch: async () => undefined,
+      mcpTools: [{
+        name: 'ping_paid',
+        requiresBudget: true,
+        description: 'Paid tool',
+        inputShape: {},
+        handler: async () => ({ items: [{ ok: true }], chargeEventName: 'item' }),
+      }],
+    };
+    activeHandle = await startStandbyServer(definition, { host: '127.0.0.1', port: 0, simulationMode: true });
+    const base = `http://127.0.0.1:${activeHandle.port}`;
+    for (const rawHeader of ['', '   ', '-0.5']) {
+      const res = await fetch(`${base}/mcp`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+          'x-apify-max-total-charge-usd': rawHeader,
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'ping_paid', arguments: {} } }),
+      });
+      const parsed = JSON.parse(((await res.json()) as any).result.content[0].text);
+      expect(parsed.count).toBe(1);
+    }
+  });
+
 });

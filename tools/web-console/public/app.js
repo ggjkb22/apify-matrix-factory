@@ -28,7 +28,8 @@ function esc(str) {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 function linkUrl(value) {
@@ -207,7 +208,7 @@ function openAuthModal(pendingSlug = null) {
         : ''
     }
     <div style="font-size:12.5px;color:var(--ink-secondary);line-height:1.6">
-      1. 打开 <a href="https://console.apify.com/settings/integrations" target="_blank" style="color:var(--blue);font-weight:600">Apify Console -> Settings -> Integrations ↗</a><br/>
+      1. 打开 <a href="https://console.apify.com/settings/integrations" target="_blank" rel="noopener noreferrer" style="color:var(--blue);font-weight:600">Apify Console -> Settings -> Integrations ↗</a><br/>
       2. 复制您的 <strong>Personal API token</strong>（以 <code>apify_api_</code> 开头）粘贴至下方：
     </div>
     <div class="field">
@@ -314,11 +315,11 @@ async function pushActorToCloud(slug) {
 
     $('#drawerBody').innerHTML = `
       <div id="cloudBuildBanner" class="notice notice-warn" style="margin:0">
-        <span>源码已上传 (${dep.filesUploadedCount} 个文件，已自动写入 SEO 标题与描述) · 云端 Docker 镜像构建状态：<strong id="cloudBuildStatusText">${esc(dep.buildStatus)}</strong></span>
+        <span>源码已上传 (${dep.filesUploadedCount} 个文件，${dep.createdNew ? '已创建新项目并写入 SEO 元数据' : '已无损同步版本并保留云端定价/图标/公开状态'}) · 云端 Docker 镜像构建状态：<strong id="cloudBuildStatusText">${esc(dep.buildStatus)}</strong></span>
       </div>
 
       <div style="display:flex;flex-wrap:wrap;gap:8px">
-        <a href="${esc(dep.consoleUrl)}" target="_blank" class="btn btn-primary" style="text-decoration:none">打开 Apify 后台试跑与设置定价 ↗</a>
+        <a href="${linkUrl(dep.consoleUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-primary" style="text-decoration:none">打开 Apify 后台试跑与设置定价 ↗</a>
         <button class="btn btn-default" id="copyLiveMcpUrlBtn">复制专属 MCP 地址</button>
       </div>
 
@@ -339,11 +340,19 @@ async function pushActorToCloud(slug) {
       copyText(dep.mcpUrl, '专属 MCP 地址已复制'),
     );
 
+    let pollCount = 0;
     const pollOnce = async () => {
       const statusEl = $('#cloudBuildStatusText');
       const bannerEl = $('#cloudBuildBanner');
       const logEl = $('#cloudBuildLogViewer');
       if (revision !== drawerRevision || !statusEl || !bannerEl || !logEl) return;
+      pollCount += 1;
+      if (pollCount > 240) {
+        bannerEl.className = 'notice notice-warn';
+        statusEl.textContent = '轮询已达 10 分钟上限，请打开 Apify 后台查看最新状态';
+        stopBuildPolling();
+        return;
+      }
       try {
         const bRes = await fetch(`/api/apify/builds/${encodeURIComponent(dep.buildId)}`);
         const bData = await bRes.json();
@@ -407,7 +416,7 @@ function renderActorsTable(actors) {
             <span class="tag">MCP ${esc(a.mcpPath)}</span>
             ${
               a.cloudConsoleUrl
-                ? `<a href="${esc(a.cloudConsoleUrl)}" target="_blank" class="tag tag-blue" style="text-decoration:none"><span class="tag-dot"></span>云端已有项目 ↗</a>`
+                ? `<a href="${linkUrl(a.cloudConsoleUrl)}" target="_blank" rel="noopener noreferrer" class="tag tag-blue" style="text-decoration:none"><span class="tag-dot"></span>云端已有项目 ↗</a>`
                 : ''
             }
           </div>
@@ -416,8 +425,9 @@ function renderActorsTable(actors) {
             ${
               canDebug
                 ? `<button class="btn btn-default btn-xs goto-debug" data-slug="${esc(a.slug)}">实网调试</button>`
-                : `<button class="btn btn-default btn-xs rebuild-one" data-slug="${esc(a.slug)}">单独编译</button>`
+                : ''
             }
+            <button class="btn btn-default btn-xs rebuild-one" data-slug="${esc(a.slug)}">单独编译</button>
             <button class="btn btn-default btn-xs open-drawer" data-slug="${esc(a.slug)}">配置与SEO</button>
             ${
               !a.isCoreFlagship
@@ -486,6 +496,8 @@ function renderActorsTable(actors) {
         renderActorsTable(d.actors);
         notify(`已重新编译 ${b.dataset.slug}`);
       } catch (e) {
+        b.disabled = false;
+        b.textContent = '单独编译';
         notify(`编译失败: ${e.message}`);
       }
     });
@@ -494,6 +506,7 @@ function renderActorsTable(actors) {
   tbody.querySelectorAll('.delete-actor').forEach((b) => {
     b.addEventListener('click', async () => {
       const slug = b.dataset.slug;
+      if (!window.confirm(`确定要删除本地测试项目 actors/${slug} 吗？该操作不可恢复。`)) return;
       b.disabled = true;
       try {
         const res = await fetch(`/api/factory/actors/${encodeURIComponent(slug)}`, {
@@ -731,14 +744,14 @@ $('#runAdsBtn').addEventListener('click', async () => {
           }
           ${
             ad.enrichedDetails?.youtubeUrl
-              ? `<a href="${linkUrl(ad.enrichedDetails.youtubeUrl)}" target="_blank" style="color:var(--blue)">查看广告视频 ↗</a>`
+              ? `<a href="${linkUrl(ad.enrichedDetails.youtubeUrl)}" target="_blank" rel="noopener noreferrer" style="color:var(--blue)">查看广告视频 ↗</a>`
               : !ad.enrichedDetails
                 ? '<span style="color:var(--ink-muted)">未开启深层解析</span>'
                 : '-'
           }
         </td>
         <td style="text-align:right">
-          <a href="${linkUrl(ad.transparencyUrl)}" target="_blank" style="color:var(--blue);text-decoration:none">官方页 ↗</a>
+          <a href="${linkUrl(ad.transparencyUrl)}" target="_blank" rel="noopener noreferrer" style="color:var(--blue);text-decoration:none">官方页 ↗</a>
         </td>
       </tr>
     `,
@@ -960,7 +973,7 @@ async function executeBreakouts(forceRefresh = false) {
         <td>
           <div style="font-weight:600;color:var(--ink)">${esc(b.zhSummary || b.title)}</div>
           <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:4px">
-            <a href="${esc(b.url)}" target="_blank" class="mono" style="color:var(--blue);text-decoration:none;font-size:11.5px">${esc(b.fullName)} ↗</a>
+            <a href="${linkUrl(b.url)}" target="_blank" rel="noopener noreferrer" class="mono" style="color:var(--blue);text-decoration:none;font-size:11.5px">${esc(b.fullName)} ↗</a>
             ${b.opportunityTag ? `<span class="tag ${oppClass}">${esc(b.opportunityTag)}</span>` : ''}
             ${b.difficultyTag ? `<span class="tag ${diffClass}">${esc(b.difficultyTag)}</span>` : ''}
           </div>

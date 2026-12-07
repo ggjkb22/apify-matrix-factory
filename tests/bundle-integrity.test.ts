@@ -93,7 +93,25 @@ describe('Cloud Independent Packaging Iron Rule & create-actor Scaffolder', () =
         expect(prop.description.length).toBeGreaterThan(0);
       }
 
-      // 6. Web One-Click Cloud Upload collector packs all required files & excludes node_modules / sourcemaps
+      // 6. Store README, icon & Chinese docs catalog parity
+      const readme = await fs.readFile(path.join(actorDir, 'README.md'), 'utf8');
+      expect(readme.split(/\r?\n/).length).toBeGreaterThanOrEqual(80);
+      expect(readme).not.toContain('<YOUR-APIFY-USERNAME>');
+      expect(readme).toContain(`https://furry-mead--${slug}.apify.actor/mcp`);
+      expect(readme).toContain('apify-actor-start');
+      for (const sec of ['## 1.', '## 2.', '## 3.', '## 4.', '## 5.']) {
+        expect(readme).toContain(sec);
+      }
+
+      const iconStat = await fs.stat(path.join(repoRoot, 'assets', 'icons', `${slug}.png`));
+      expect(iconStat.size).toBeGreaterThan(1_000);
+
+      const zhDocs = JSON.parse(
+        await fs.readFile(path.join(repoRoot, 'tools', 'web-console', 'public', 'actor-docs.zh.json'), 'utf8'),
+      );
+      expect(zhDocs).toHaveProperty(slug);
+
+      // 7. Web One-Click Cloud Upload collector packs all required files & excludes node_modules / sourcemaps
       const cloudSourceFiles = await collectActorSourceFiles(actorDir);
       const fileNames = cloudSourceFiles.map((f) => f.name);
       expect(fileNames).toContain('.actor/actor.json');

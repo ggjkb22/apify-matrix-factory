@@ -26,7 +26,8 @@ export interface WebsiteContactRecord {
   scrapedAt: string;
 }
 
-const IGNORED_EMAIL_EXTENSIONS = /\.(?:png|jpe?g|gif|svg|webp|ico|css|js|mjs|woff2?|ttf|eot|mp4|pdf|zip)$/i;
+const IGNORED_EMAIL_EXTENSIONS =
+  /\.(?:png|jpe?g|gif|svg|webp|avif|heic|bmp|tiff?|ico|css|js|mjs|cjs|ts|tsx|jsx|json|xml|map|wasm|woff2?|ttf|eot|mp4|webm|mp3|wav|pdf|zip|min|esm|umd)$/i;
 const IGNORED_EMAIL_DOMAINS = new Set([
   'example.com',
   'example.org',
@@ -44,40 +45,40 @@ const IGNORED_EMAIL_DOMAINS = new Set([
 const PRIORITY_SUBPAGE_RE =
   /\/(?:contact|contact-us|contactus|about|about-us|aboutus|team|company|imprint|impressum|legal|support|help|press|media|reach-us)(?:\/|$|\?)/i;
 
-const TECH_SIGNATURES: Array<{ name: string; pattern: RegExp }> = [
-  { name: 'Shopify', pattern: /cdn\.shopify\.com|Shopify\.theme|myshopify\.com/i },
-  { name: 'WordPress', pattern: /\/wp-content\/|\/wp-includes\/|name="generator"[^>]*WordPress/i },
-  { name: 'WooCommerce', pattern: /woocommerce|wc-blocks/i },
-  { name: 'Webflow', pattern: /assets\.website-files\.com|data-wf-site|webflow\.com/i },
-  { name: 'Next.js', pattern: /__NEXT_DATA__|\/_next\/static\//i },
-  { name: 'Wix', pattern: /static\.wixstatic\.com|X-Wix-/i },
-  { name: 'Squarespace', pattern: /static1\.squarespace\.com|squarespace\.com/i },
-  { name: 'Framer', pattern: /framerusercontent\.com|data-framer-hydrate|framer\.com/i },
-  { name: 'Ghost', pattern: /name="generator"[^>]*Ghost|\/ghost\/api\//i },
-  { name: 'Magento', pattern: /\/static\/version\d+\/frontend\/|Magento_/i },
-  { name: 'BigCommerce', pattern: /cdn\d+\.bigcommerce\.com|bigcommerce\.com/i },
-  { name: 'PrestaShop', pattern: /prestashop|\/themes\/[^/]+\/assets\/js\/theme\.js/i },
-  { name: 'HubSpot', pattern: /js\.hs-scripts\.com|hs-analytics|hubspot\.com/i },
-  { name: 'Salesforce', pattern: /force\.com|pardot\.com|sfdcstatic\.com|salesforce\.com\/servlet/i },
-  { name: 'Marketo', pattern: /munchkin\.marketo\.net|mktoForms2/i },
-  { name: 'Mailchimp', pattern: /chimpstatic\.com|list-manage\.com|mailchimp\.com/i },
-  { name: 'ActiveCampaign', pattern: /trackcmp\.net|activehosted\.com/i },
-  { name: 'Stripe', pattern: /js\.stripe\.com|checkout\.stripe\.com/i },
-  { name: 'Intercom', pattern: /widget\.intercom\.io|intercomcdn\.com/i },
-  { name: 'Zendesk', pattern: /static\.zdassets\.com|zendesk\.com/i },
-  { name: 'Crisp', pattern: /client\.crisp\.chat|CRISP_WEBSITE_ID/i },
-  { name: 'Drift', pattern: /js\.driftt\.com|drift\.load/i },
-  { name: 'Google Analytics / GTM', pattern: /googletagmanager\.com|google-analytics\.com|gtag\(/i },
-  { name: 'Meta Pixel', pattern: /connect\.facebook\.net\/.*\/fbevents\.js|fbq\(/i },
-  { name: 'Klaviyo', pattern: /static\.klaviyo\.com|klaviyo/i },
-  { name: 'PostHog', pattern: /app\.posthog\.com|us\.i\.posthog\.com|posthog\.init/i },
-  { name: 'Mixpanel', pattern: /cdn\.mxpnl\.com|mixpanel\.init/i },
-  { name: 'Amplitude', pattern: /cdn\.amplitude\.com|amplitude\.getInstance/i },
-  { name: 'Sentry', pattern: /browser\.sentry-cdn\.com|sentry\.io\/api/i },
-  { name: 'Cloudflare', pattern: /challenges\.cloudflare\.com|cloudflareinsights\.com|server:\s*cloudflare/i },
-  { name: 'Vercel', pattern: /x-vercel-id:|x-vercel-cache:|vercel-insights\.com/i },
-  { name: 'Netlify', pattern: /x-nf-request-id:|server:\s*netlify/i },
-  { name: 'Segment', pattern: /cdn\.segment\.com\/analytics/i },
+const TECH_SIGNATURES: Array<{ name: string; htmlPattern?: RegExp; headerPattern?: RegExp }> = [
+  { name: 'Shopify', htmlPattern: /cdn\.shopify\.com|Shopify\.theme|myshopify\.com/i, headerPattern: /x-shopid:/i },
+  { name: 'WordPress', htmlPattern: /\/wp-content\/|\/wp-includes\/|name=["']generator["'][^>]*WordPress/i },
+  { name: 'WooCommerce', htmlPattern: /\/plugins\/woocommerce\/|woocommerce-layout|wc-blocks/i },
+  { name: 'Webflow', htmlPattern: /assets\.website-files\.com|cdn\.prod\.website-files\.com|data-wf-site/i },
+  { name: 'Next.js', htmlPattern: /__NEXT_DATA__|\/_next\/static\//i, headerPattern: /x-powered-by:\s*next\.js/i },
+  { name: 'Wix', htmlPattern: /static\.wixstatic\.com|wix-thunderbolt/i, headerPattern: /x-wix-/i },
+  { name: 'Squarespace', htmlPattern: /static1\.squarespace\.com|images\.squarespace-cdn\.com|Static\.SQUARESPACE_CONTEXT/i },
+  { name: 'Framer', htmlPattern: /framerusercontent\.com|data-framer-hydrate|data-framer-appear-id/i },
+  { name: 'Ghost', htmlPattern: /name=["']generator["'][^>]*Ghost|\/ghost\/api\//i },
+  { name: 'Magento', htmlPattern: /\/static\/version\d+\/frontend\/|Magento_/i },
+  { name: 'BigCommerce', htmlPattern: /cdn\d+\.bigcommerce\.com|stencil-utils/i },
+  { name: 'PrestaShop', htmlPattern: /var\s+prestashop\s*=|name=["']generator["'][^>]*PrestaShop/i },
+  { name: 'HubSpot', htmlPattern: /js\.hs-scripts\.com|js\.hs-analytics\.net|hsforms\.net|hbspt\.forms/i },
+  { name: 'Salesforce', htmlPattern: /pardot\.com|sfdcstatic\.com|salesforce\.com\/servlet/i },
+  { name: 'Marketo', htmlPattern: /munchkin\.marketo\.net|mktoForms2/i },
+  { name: 'Mailchimp', htmlPattern: /chimpstatic\.com|list-manage\.com\/subscribe/i },
+  { name: 'ActiveCampaign', htmlPattern: /trackcmp\.net|activehosted\.com/i },
+  { name: 'Stripe', htmlPattern: /js\.stripe\.com|checkout\.stripe\.com/i },
+  { name: 'Intercom', htmlPattern: /widget\.intercom\.io|intercomcdn\.com|window\.intercomSettings/i },
+  { name: 'Zendesk', htmlPattern: /static\.zdassets\.com|ekr\.zdassets\.com/i },
+  { name: 'Crisp', htmlPattern: /client\.crisp\.chat|CRISP_WEBSITE_ID/i },
+  { name: 'Drift', htmlPattern: /js\.driftt\.com|drift\.load/i },
+  { name: 'Google Analytics / GTM', htmlPattern: /googletagmanager\.com|google-analytics\.com|gtag\(/i },
+  { name: 'Meta Pixel', htmlPattern: /connect\.facebook\.net\/.*\/fbevents\.js|fbq\(/i },
+  { name: 'Klaviyo', htmlPattern: /static\.klaviyo\.com|_learnq\.push/i },
+  { name: 'PostHog', htmlPattern: /app\.posthog\.com|us\.i\.posthog\.com|posthog\.init/i },
+  { name: 'Mixpanel', htmlPattern: /cdn\.mxpnl\.com|mixpanel\.init/i },
+  { name: 'Amplitude', htmlPattern: /cdn\.amplitude\.com|amplitude\.getInstance/i },
+  { name: 'Sentry', htmlPattern: /browser\.sentry-cdn\.com|sentry\.io\/api/i },
+  { name: 'Cloudflare', htmlPattern: /challenges\.cloudflare\.com|cloudflareinsights\.com/i, headerPattern: /server:\s*cloudflare|cf-ray:/i },
+  { name: 'Vercel', htmlPattern: /vercel-insights\.com|\/_vercel\/insights/i, headerPattern: /x-vercel-id:|x-vercel-cache:/i },
+  { name: 'Netlify', headerPattern: /x-nf-request-id:|server:\s*netlify/i },
+  { name: 'Segment', htmlPattern: /cdn\.segment\.com\/analytics/i },
 ];
 
 /**
@@ -94,7 +95,7 @@ export function parseBulkDomainsText(rawText?: string): string[] {
     if (/^(?:domain|domains|url|urls|website|websites|company_url|site|host|hostname)$/i.test(cleaned)) {
       continue;
     }
-    if (/^(?:https?:\/\/)?(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:\/[^\s"']*)?$/i.test(cleaned)) {
+    if (/^(?:https?:\/\/)?(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:[/?#][^\s"']*)?$/i.test(cleaned)) {
       extracted.push(cleaned);
     }
   }
@@ -156,17 +157,27 @@ export function normalizeTargetUrl(raw: string): { url: string; origin: string; 
 
 function decodeBasicEntities(s: string): string {
   return s
-    .replace(/&amp;/g, '&')
     .replace(/&quot;/g, '"')
-    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&#39;|&apos;|&#x27;/gi, "'")
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&')
     .replace(/\s+/g, ' ')
     .trim();
 }
 
 function decodeContactLink(raw: string): string {
   try { return decodeURIComponent(raw); } catch { return ''; }
+}
+
+function decodeCloudflareEmail(hex: string): string {
+  if (!/^[0-9a-fA-F]{6,256}$/.test(hex) || hex.length % 2 !== 0) return '';
+  const key = parseInt(hex.slice(0, 2), 16);
+  let out = '';
+  for (let i = 2; i < hex.length; i += 2) {
+    out += String.fromCharCode(parseInt(hex.slice(i, i + 2), 16) ^ key);
+  }
+  return out.trim().toLowerCase();
 }
 
 export function extractEmailsFromHtml(html: string): string[] {
@@ -181,9 +192,19 @@ export function extractEmailsFromHtml(html: string): string[] {
     }
   }
 
-  // 2. Visible text & inline JSON (strip <script>/<style> noise except ld+json)
+  // 1b. Cloudflare Email Protection obfuscated hex attributes/links
+  for (const m of html.matchAll(/(?:data-cfemail=["']|\/cdn-cgi\/l\/email-protection#)([0-9a-fA-F]{6,256})/gi)) {
+    const decoded = decodeCloudflareEmail(m[1] ?? '');
+    if (isValidBusinessEmail(decoded)) found.add(decoded);
+  }
+
+  // 2. Visible text & inline ld+json (strip executable <script> & <style> noise first)
   const cleaned = html
-    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<script\b(?![^>]*application\/ld\+json)[^>]*>[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
+    .replace(/\\u0040|&#64;|&#x40;/gi, '@')
+    .replace(/&#46;|&#x2e;/gi, '.')
+    .replace(/\\u00[0-9a-f]{2}/gi, ' ')
     .replace(/\s*(?:\[at\]|\(at\))\s*/gi, '@')
     .replace(/\s*(?:\[dot\]|\(dot\))\s*/gi, '.');
 
@@ -201,9 +222,10 @@ function isValidBusinessEmail(email: string): boolean {
   const [local, domain] = email.split('@');
   if (!local || !domain || !domain.includes('.')) return false;
   if (IGNORED_EMAIL_DOMAINS.has(domain)) return false;
-  if (/^\d+x\d+$/i.test(local)) return false;
-  if (/^(?:u00|x00|webpack|bundle|chunk|icon|logo)/i.test(local)) return false;
-  return /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,12}$/i.test(email);
+  if (/^\d+x\d*$/i.test(local) || /^\d+x\./i.test(domain)) return false;
+  if (/^(?:u00|x00|webpack|bundle|chunk|icon|logo|sprite|retina)/i.test(local)) return false;
+  if (local.startsWith('.') || local.endsWith('.') || local.includes('..')) return false;
+  return /^[a-z0-9._%+-]+@[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\.[a-z]{2,12}$/i.test(email);
 }
 
 function rankEmail(email: string): number {
@@ -282,15 +304,29 @@ export function detectTechStack(html: string, headers: Record<string, unknown> =
     .join('\n');
 
   for (const sig of TECH_SIGNATURES) {
-    if (sig.pattern.test(html) || sig.pattern.test(headerBlob)) {
+    if (
+      (sig.htmlPattern && sig.htmlPattern.test(html)) ||
+      (sig.headerPattern && sig.headerPattern.test(headerBlob))
+    ) {
       detected.add(sig.name);
     }
   }
   return Array.from(detected);
 }
 
+function normalizeUrlDedupKey(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl);
+    const cleanHost = u.hostname.replace(/^www\./i, '').toLowerCase();
+    const cleanPath = u.pathname.replace(/\/+$/, '') || '/';
+    return `${cleanHost}${cleanPath}`;
+  } catch {
+    return rawUrl;
+  }
+}
+
 function discoverPrioritySubpages(html: string, baseUrl: string): string[] {
-  const origin = new URL(baseUrl).origin;
+  const baseDomain = new URL(baseUrl).hostname.replace(/^www\./i, '').toLowerCase();
   const candidates = new Set<string>();
   for (const m of html.matchAll(/href=["']([^"'#]+)["']/gi)) {
     const href = (m[1] ?? '').trim();
@@ -299,7 +335,8 @@ function discoverPrioritySubpages(html: string, baseUrl: string): string[] {
     }
     try {
       const resolved = new URL(href, baseUrl);
-      if (resolved.origin !== origin) continue;
+      if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') continue;
+      if (resolved.hostname.replace(/^www\./i, '').toLowerCase() !== baseDomain) continue;
       if (PRIORITY_SUBPAGE_RE.test(resolved.pathname)) {
         candidates.add(`${resolved.origin}${resolved.pathname}`);
       }
@@ -312,7 +349,7 @@ function discoverPrioritySubpages(html: string, baseUrl: string): string[] {
 
 export async function extractContactsForDomain(
   http: HttpEngine,
-  params: { urlOrDomain: string; maxPagesPerDomain: number },
+  params: { urlOrDomain: string; maxPagesPerDomain: number; shouldStop?: () => boolean },
 ): Promise<WebsiteContactRecord | null> {
   const target = normalizeTargetUrl(params.urlOrDomain);
   if (!target) return null;
@@ -377,8 +414,12 @@ export async function extractContactsForDomain(
       if (d?.[1]) metaDescription = decodeBasicEntities(d[1]).slice(0, 320);
     }
     const pageLooksLikeContact = /\/(?:contact|support|demo|sales|reach-us|get-in-touch)/i.test(pageUrl);
-    const containsEmailForm =
-      /<form\b[\s\S]{0,6000}(?:type=["']email["']|name=["'][^"']*email[^"']*["']|<textarea)/i.test(html);
+    const formBlocks = html.match(/<form\b[^>]*>[\s\S]*?<\/form>/gi) ?? [];
+    const containsEmailForm = formBlocks.some(
+      (f) =>
+        /<textarea\b/i.test(f) ||
+        (pageLooksLikeContact && /(?:type=["']email["']|name=["'][^"']*email[^"']*["'])/i.test(f)),
+    );
     if (containsEmailForm) {
       hasContactForm = true;
       if (!contactFormUrl || pageLooksLikeContact) {
@@ -402,11 +443,20 @@ export async function extractContactsForDomain(
   if (maxPages > 1) {
     const discovered = discoverPrioritySubpages(homeRes.text, homeUrl);
     const fallbackPaths = [`${homeOrigin}/contact`, `${homeOrigin}/about`];
-    const queue = Array.from(new Set([...discovered, ...fallbackPaths])).filter(
-      (u) => u !== target.url && u !== homeRes.url,
-    );
+    const visitedKeys = new Set([
+      normalizeUrlDedupKey(target.url),
+      normalizeUrlDedupKey(homeUrl),
+    ]);
+    const queue: string[] = [];
+    for (const candidate of [...discovered, ...fallbackPaths]) {
+      const key = normalizeUrlDedupKey(candidate);
+      if (visitedKeys.has(key)) continue;
+      visitedKeys.add(key);
+      queue.push(candidate);
+    }
 
     for (const subUrl of queue.slice(0, maxPages - 1)) {
+      if (params.shouldStop?.()) break;
       try {
         const subRes = await http.request({
           publicTarget: true,
@@ -415,7 +465,14 @@ export async function extractContactsForDomain(
           maxRetries: 0,
           timeoutMs: 9_000,
         });
-        if (subRes.statusCode === 200 && subRes.text.length > 100 && !isUnusableHtmlPage(subRes.text, subRes.headers)) {
+        const ct = String(subRes.headers['content-type'] ?? '').toLowerCase();
+        const isHtml = !ct || /^(?:text\/html|application\/xhtml\+xml)(?:\s*;|$)/.test(ct);
+        if (
+          subRes.statusCode === 200 &&
+          isHtml &&
+          subRes.text.length > 100 &&
+          !isUnusableHtmlPage(subRes.text, subRes.headers)
+        ) {
           processPage(subRes.url || subUrl, subRes.text, subRes.headers);
         }
       } catch {

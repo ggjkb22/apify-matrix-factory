@@ -20,7 +20,8 @@ const inputFields = z.object({
     .describe('Optional App Store search keywords (e.g., "ai note taker", "habit tracker")'),
   country: z
     .string()
-    .length(2)
+    .trim()
+    .regex(/^[a-zA-Z]{2}$/, 'Must be a 2-letter ISO country code')
     .default('us')
     .describe('2-letter ISO App Store storefront country code (us, gb, jp, de, ca, au, cn, fr...)'),
   includeReviews: z
@@ -132,13 +133,18 @@ export const appleAppStoreActorDefinition: DualModeActorDefinition<typeof AppSto
           maxRating: input.maxRating,
           onlyWithPainPoints: input.onlyWithPainPoints,
           sortBy: input.reviewSortBy,
+          shouldStop: isAborting,
         });
+        let appReviewsPushed = 0;
         for (const rev of reviews) {
           if (isAborting()) break;
           const { pushed } = await billing.chargeAndPush(rev, { eventName: 'review-scraped' });
-          if (pushed) reviewsEmitted += 1;
+          if (pushed) {
+            appReviewsPushed += 1;
+            reviewsEmitted += 1;
+          }
         }
-        log.info(`[AppStore] App ${appId} (${input.country.toUpperCase()}): pushed ${reviews.length} reviews.`);
+        log.info(`[AppStore] App ${appId} (${input.country.toUpperCase()}): pushed ${appReviewsPushed} reviews.`);
       }
     }
 
@@ -174,8 +180,14 @@ export const appleAppStoreActorDefinition: DualModeActorDefinition<typeof AppSto
           .string()
           .min(1)
           .describe('App Store URL, numeric App ID (e.g. "389801252"), or search keyword (e.g. "ai calendar")'),
-        country: z.string().length(2).default('us').describe('2-letter ISO country code'),
+        country: z
+          .string()
+          .trim()
+          .regex(/^[a-zA-Z]{2}$/, 'Must be a 2-letter ISO country code')
+          .default('us')
+          .describe('2-letter ISO country code'),
         maxResults: z.number().int().min(1).max(100).default(15),
+        minRating: z.number().int().min(1).max(5).optional(),
         maxRating: z
           .number()
           .int()
@@ -183,20 +195,33 @@ export const appleAppStoreActorDefinition: DualModeActorDefinition<typeof AppSto
           .max(5)
           .optional()
           .describe('Optional max star filter (e.g. 3 for negative reviews only)'),
+        onlyWithPainPoints: z.boolean().default(false),
+        reviewSortBy: z.enum(['mostrecent', 'mosthelpful']).default('mostrecent'),
+        includeAppMetadata: z.boolean().default(false),
       },
       handler: async ({ args, http }): Promise<McpToolResult<AppStoreAppRecord | AppStoreReviewRecord>> => {
         const appId = extractAppStoreId(args.queryOrAppId);
         if (appId) {
-          const reviews = await fetchAppStoreReviews(http, {
-            appId,
-            country: args.country,
-            maxReviews: args.maxResults,
-            maxRating: args.maxRating,
-          });
+          const [appMeta, reviews] = await Promise.all([
+            args.includeAppMetadata ? lookupAppStoreAppById(http, appId, args.country) : Promise.resolve(null),
+            fetchAppStoreReviews(http, {
+              appId,
+              country: args.country,
+              maxReviews: args.maxResults,
+              minRating: args.minRating,
+              maxRating: args.maxRating,
+              onlyWithPainPoints: args.onlyWithPainPoints,
+              sortBy: args.reviewSortBy,
+            }),
+          ]);
+          const items: Array<AppStoreAppRecord | AppStoreReviewRecord> = [
+            ...(appMeta ? [appMeta] : []),
+            ...reviews,
+          ];
           return {
-            items: reviews,
-            chargeEventName: 'review-scraped',
-            summaryText: `Extracted ${reviews.length} App Store reviews for app ID ${appId} (${args.country.toUpperCase()}).`,
+            items,
+            getChargeEventName: (item) => (item.recordType === 'app' ? 'app-scraped' : 'review-scraped'),
+            summaryText: `Extracted ${reviews.length} App Store reviews${appMeta ? ` + app metadata for "${appMeta.name}"` : ''} (app ID ${appId}, ${args.country.toUpperCase()}).`,
           };
         }
         const apps = await searchAppStoreApps(http, {

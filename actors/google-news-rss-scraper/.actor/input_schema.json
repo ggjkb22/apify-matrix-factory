@@ -8,6 +8,7 @@
       "type": "array",
       "description": "Keywords, brand names, stock tickers, or boolean expressions. Pre-filled so clicking Start works immediately.",
       "editor": "stringList",
+      "minItems": 1,
       "default": ["artificial intelligence", "Shopify"],
       "prefill": ["artificial intelligence", "Shopify"]
     },
@@ -16,8 +17,15 @@
       "type": "string",
       "description": "2-letter ISO code (US, GB, CA, AU, DE, FR, JP, SG, HK, TW, IN...).",
       "editor": "textfield",
+      "pattern": "^[a-zA-Z]{2}$",
       "default": "US",
       "prefill": "US"
+    },
+    "language": {
+      "title": "Language Override (Optional)",
+      "type": "string",
+      "description": "Optional BCP-47 language code (e.g., en-US, zh-CN, zh-TW, ja, de). Automatically inferred from country when omitted.",
+      "editor": "textfield"
     },
     "timeWindow": {
       "title": "Time Window",

@@ -3,19 +3,104 @@
   "fields": {
     "type": "object",
     "properties": {
-      "adId": { "type": "string", "title": "Ad ID" },
-      "query": { "type": "string", "title": "Query" },
-      "queryType": { "type": "string", "title": "Query Type" },
-      "advertiserName": { "type": "string", "title": "Advertiser" },
-      "promotedBy": { "type": ["string", "null"], "title": "Promoted By" },
-      "paidForBy": { "type": ["string", "null"], "title": "Paid For By" },
-      "adFormat": { "type": ["string", "null"], "title": "Format" },
-      "adCopy": { "type": ["string", "null"], "title": "Ad Copy" },
-      "headline": { "type": ["string", "null"], "title": "Headline" },
-      "ctaText": { "type": ["string", "null"], "title": "CTA" },
-      "landingUrl": { "type": ["string", "null"], "title": "Landing URL" },
-      "previewImageUrl": { "type": ["string", "null"], "title": "Preview Image" },
-      "detailUrl": { "type": "string", "title": "Detail URL" }
+      "adId": {
+        "type": "string",
+        "title": "Ad ID"
+      },
+      "query": {
+        "type": "string",
+        "title": "Query"
+      },
+      "queryType": {
+        "type": "string",
+        "title": "Query Type"
+      },
+      "advertiserName": {
+        "type": "string",
+        "title": "Advertiser"
+      },
+      "promotedBy": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "Promoted By"
+      },
+      "paidForBy": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "Paid For By"
+      },
+      "adFormat": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "Format"
+      },
+      "adCopy": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "Ad Copy"
+      },
+      "headline": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "Headline"
+      },
+      "ctaText": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "CTA"
+      },
+      "landingUrl": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "Landing URL"
+      },
+      "previewImageUrl": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "Preview Image"
+      },
+      "detailUrl": {
+        "type": "string",
+        "title": "Detail URL"
+      },
+      "advertiserUrl": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "Advertiser LinkedIn URL"
+      },
+      "impressionsRange": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "Impressions Range"
+      },
+      "enriched": {
+        "type": "boolean",
+        "title": "Detail Enriched"
+      },
+      "scrapedAt": {
+        "type": "string",
+        "title": "Scraped At"
+      }
     }
   },
   "views": {
@@ -35,13 +120,34 @@
       "display": {
         "component": "table",
         "properties": {
-          "adId": { "label": "Ad ID", "format": "text" },
-          "advertiserName": { "label": "Advertiser", "format": "text" },
-          "promotedBy": { "label": "Promoted By", "format": "text" },
-          "adFormat": { "label": "Format", "format": "text" },
-          "adCopy": { "label": "Ad Copy", "format": "text" },
-          "ctaText": { "label": "CTA", "format": "text" },
-          "detailUrl": { "label": "Ad Detail", "format": "link" }
+          "adId": {
+            "label": "Ad ID",
+            "format": "text"
+          },
+          "advertiserName": {
+            "label": "Advertiser",
+            "format": "text"
+          },
+          "promotedBy": {
+            "label": "Promoted By",
+            "format": "text"
+          },
+          "adFormat": {
+            "label": "Format",
+            "format": "text"
+          },
+          "adCopy": {
+            "label": "Ad Copy",
+            "format": "text"
+          },
+          "ctaText": {
+            "label": "CTA",
+            "format": "text"
+          },
+          "detailUrl": {
+            "label": "Ad Detail",
+            "format": "link"
+          }
         }
       }
     }

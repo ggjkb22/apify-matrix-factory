@@ -53,8 +53,10 @@ function runBaselineSanityCheck(item, requiredFields) {
   for (const field of ["pageTitle", "html", "rawHtml", "errorMessage", "blockReason"]) {
     const val = record[field];
     if (typeof val === "string" && val.length > 0) {
+      const trimmedVal = val.trim();
       for (const pattern of ANTI_BOT_OR_ERROR_PATTERNS) {
-        if (pattern.test(val)) {
+        const matched = field === "pageTitle" ? trimmedVal.search(pattern) === 0 : pattern.test(trimmedVal);
+        if (matched) {
           return {
             valid: false,
             reason: `Detected anti-bot/error page signature in "${field}" (${pattern.source})`
@@ -182,6 +184,32 @@ var BillingGuard = class {
   }
   isBudgetExhausted() {
     return this.budgetExhausted;
+  }
+  estimateMaxAffordableItems(eventName, countsAsDatasetItem = true) {
+    if (!Object.hasOwn(this.events, eventName) || this.exhaustedEvents.has(eventName)) {
+      return 0;
+    }
+    let cap = Infinity;
+    if (countsAsDatasetItem && this.maxPaidDatasetItems !== void 0) {
+      cap = Math.min(cap, Math.max(0, Math.floor(this.maxPaidDatasetItems - this.totalDatasetItemsCharged)));
+    }
+    const spec = this.events[eventName];
+    if (this.maxTotalChargeUsd !== void 0) {
+      const remaining = this.maxTotalChargeUsd - this.getGrossRevenueUsd();
+      if (remaining < 0) return 0;
+      if (spec.priceUsd > 0) {
+        cap = Math.min(cap, Math.max(0, Math.floor((remaining + Number.EPSILON) / spec.priceUsd)));
+      } else if (this.maxTotalChargeUsd === 0) {
+        return 0;
+      }
+    }
+    if (!this.simulationMode && !this.chargeAdapter) {
+      const manager = Actor.getChargingManager();
+      if (!manager.isMultiTenant) {
+        cap = Math.min(cap, Math.max(0, manager.calculateMaxEventChargeCountWithinLimit(eventName)));
+      }
+    }
+    return cap;
   }
   getGrossRevenueUsd() {
     let total = 0;
@@ -681,6 +709,7 @@ var HttpEngine = class {
     });
   }
   async executeWithRetry(options) {
+    const initialUrl = new URL(options.url);
     const maxRetries = options.maxRetries ?? this.maxRetries;
     const timeoutMs = options.timeoutMs ?? this.timeoutMs;
     let currentTier = options.proxyTier ?? this.defaultProxyTier;
@@ -750,14 +779,16 @@ var HttpEngine = class {
         }
       }
       const isGoogleFrontEnd = /(?:^|\.)(?:google\.com|youtube\.com|googleusercontent\.com|googlesyndication\.com)$/i.test(
-        new URL(options.url).hostname
+        initialUrl.hostname
       );
       const enableHttp2 = !options.publicTarget && (options.http2 ?? (!isGoogleFrontEnd && attempt === 1));
       try {
-        let origin = new URL(options.url);
+        let origin = new URL(initialUrl.href);
         for (const [key, value] of Object.entries(cleanSearchParams)) origin.searchParams.set(key, String(value));
         const localProxyUrl = getEnvProxyUrl();
-        const target = options.publicTarget ? await pinPublicTarget(origin, localProxyUrl, this.publicDnsCache) : origin;
+        const useExternalProxy = currentTier !== "direct" && Boolean(proxyUrl);
+        const pinned = options.publicTarget ? await pinPublicTarget(origin, localProxyUrl, this.publicDnsCache) : origin;
+        const target = options.publicTarget && useExternalProxy ? origin : pinned;
         if (options.publicTarget) {
           for (const k of Object.keys(headers)) {
             if (k.toLowerCase() === "host") delete headers[k];
@@ -773,7 +804,10 @@ var HttpEngine = class {
           ...bodyPayload !== void 0 ? { body: bodyPayload } : {},
           ...proxyUrl ? { proxyUrl } : {},
           http2: enableHttp2,
-          https: { rejectUnauthorized: true, ...options.publicTarget ? { serverName: tlsName(origin) } : {} },
+          https: {
+            rejectUnauthorized: true,
+            ...options.publicTarget && !useExternalProxy ? { serverName: tlsName(origin) } : {}
+          },
           ...options.publicTarget ? { hooks: {
             beforeRedirect: [(async (redirect, response) => {
               const next = new URL(response.headers.location, origin);
@@ -781,9 +815,12 @@ var HttpEngine = class {
                 delete redirect.headers.authorization;
                 delete redirect.headers.cookie;
               }
-              redirect.url = await pinPublicTarget(next, localProxyUrl, this.publicDnsCache);
+              const nextPinned = await pinPublicTarget(next, localProxyUrl, this.publicDnsCache);
+              redirect.url = useExternalProxy ? next : nextPinned;
               redirect.headers.host = next.host;
-              redirect.https.serverName = tlsName(next);
+              if (!useExternalProxy) {
+                redirect.https.serverName = tlsName(next);
+              }
               origin = next;
             })]
           } } : {},
@@ -819,7 +856,9 @@ var HttpEngine = class {
           this.totalBytesDownloaded += chunk.length;
           this.estimatedProxyCostUsd += chunk.length / 1024 ** 3 * proxyRate;
           if (rawBytes > this.maxResponseBytes) {
-            throw new Error(`[CostGuard] Response exceeds ${this.maxResponseBytes} bytes`);
+            const limitErr = new Error(`[CostGuard] Response exceeds ${this.maxResponseBytes} bytes`);
+            stream.destroy(limitErr);
+            throw limitErr;
           }
           chunks.push(chunk);
         }
@@ -956,7 +995,8 @@ function buildMcpServerInstance(definition, reqHeaders, toolCapacity, signal, op
         try {
           const httpEngine = new HttpEngine({ ...definition.httpOptions, signal });
           const headerBudgetRaw = reqHeaders["x-apify-max-total-charge-usd"];
-          const headerBudget = typeof headerBudgetRaw === "string" && Number.isFinite(Number(headerBudgetRaw)) ? Number(headerBudgetRaw) : void 0;
+          const parsedHeaderBudget = typeof headerBudgetRaw === "string" && headerBudgetRaw.trim() !== "" ? Number(headerBudgetRaw) : NaN;
+          const headerBudget = Number.isFinite(parsedHeaderBudget) && parsedHeaderBudget >= 0 ? parsedHeaderBudget : void 0;
           const requestIdRaw = reqHeaders["x-actor-request-id"];
           const requestId = typeof requestIdRaw === "string" && requestIdRaw.trim().length > 0 ? requestIdRaw.trim() : void 0;
           const billing = new BillingGuard({
@@ -1203,7 +1243,10 @@ async function runDualModeActor(definition) {
   const log = createDefaultLogger();
   if (isStandbyExecution()) {
     const handle = await startStandbyServer(definition);
+    let shuttingDown = false;
     const shutdown = async () => {
+      if (shuttingDown) return;
+      shuttingDown = true;
       log.info(`[DualModeRunner] Shutting down Standby MCP server for ${definition.name}...`);
       await handle.close().catch(() => void 0);
       await Actor3.exit();
@@ -1214,20 +1257,25 @@ async function runDualModeActor(definition) {
     return;
   }
   let aborting = false;
+  const abortController = new AbortController();
   Actor3.on("aborting", () => {
     aborting = true;
-    log.warning(`[DualModeRunner] Received aborting signal \u2014 finishing in-flight items cleanly.`);
+    abortController.abort();
+    log.warning(`[DualModeRunner] Received aborting signal \u2014 stopping in-flight requests cleanly.`);
   });
+  let httpEngine;
+  let billing;
   try {
     const rawInput = await Actor3.getInput() ?? {};
     const parsedInput = definition.inputSchema.parse(rawInput);
     const proxyConfiguration = definition.extractProxyConfig?.(parsedInput);
     const maxTotalChargeUsd = definition.extractMaxChargeUsd?.(parsedInput);
-    const httpEngine = new HttpEngine({
+    httpEngine = new HttpEngine({
       ...definition.httpOptions,
-      proxyConfiguration
+      proxyConfiguration,
+      signal: abortController.signal
     });
-    const billing = new BillingGuard({
+    billing = new BillingGuard({
       actorName: definition.name,
       events: definition.events,
       maxTotalChargeUsd,
@@ -1250,6 +1298,17 @@ async function runDualModeActor(definition) {
     });
     await Actor3.exit();
   } catch (err) {
+    if (aborting && billing && httpEngine) {
+      log.warning(`[DualModeRunner] Run aborted cleanly during execution.`);
+      const telemetry = billing.printMarginReport();
+      await Actor3.setValue("RUN_SUMMARY", {
+        ...telemetry,
+        aborted: true,
+        httpStats: httpEngine.getStats()
+      }).catch(() => void 0);
+      await Actor3.exit();
+      return;
+    }
     const message = err instanceof Error ? err.message : String(err);
     log.error(`[DualModeRunner] Batch run failed: ${message}`);
     await Actor3.fail(message);
@@ -1279,16 +1338,27 @@ function normalizeChannelInput(raw) {
   if (/^UC[a-zA-Z0-9_-]{20,26}$/.test(trimmed)) {
     return { browseId: trimmed };
   }
-  const ucFromUrl = trimmed.match(/youtube\.com\/channel\/(UC[a-zA-Z0-9_-]{20,26})/i);
+  const ucFromUrl = trimmed.match(/(?:^|youtube\.com\/channel\/)(UC[a-zA-Z0-9_-]{20,26})(?:[/?#]|$)/i);
   if (ucFromUrl?.[1]) {
     return { browseId: ucFromUrl[1] };
   }
   if (trimmed.startsWith("@")) {
-    return { resolveUrl: `https://www.youtube.com/${trimmed}` };
+    const handleOnly = trimmed.split(/[/?#]/)[0] ?? trimmed;
+    if (/^@[a-zA-Z0-9._-]{2,60}$/.test(handleOnly)) {
+      return { resolveUrl: `https://www.youtube.com/${handleOnly}` };
+    }
+    return null;
   }
-  if (/^https?:\/\/(?:www\.|m\.)?youtube\.com\//i.test(trimmed)) {
-    const cleaned = trimmed.replace(/\/(?:videos|shorts|streams|playlists|community|about|featured)(?:\/.*)?$/i, "");
-    return { resolveUrl: cleaned };
+  if (/^(?:https?:\/\/)?(?:www\.|m\.)?youtube\.com\//i.test(trimmed)) {
+    try {
+      const u = new URL(/^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`);
+      u.search = "";
+      u.hash = "";
+      const cleaned = u.toString().replace(/\/(?:videos|shorts|streams|playlists|community|about|featured)(?:\/.*)?$/i, "");
+      return { resolveUrl: cleaned };
+    } catch {
+      return null;
+    }
   }
   if (/^[a-zA-Z0-9._-]{2,60}$/.test(trimmed)) {
     return { resolveUrl: `https://www.youtube.com/@${trimmed}` };
@@ -1489,7 +1559,7 @@ function parseChannelItemsFromGrid(items, context) {
         durationText: textFromRuns(vr.lengthText) || null,
         publishedTimeText: textFromRuns(vr.publishedTimeText) || null,
         thumbnailUrl: vr.thumbnail?.thumbnails?.slice(-1)?.[0]?.url ?? `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
-        url: `https://www.youtube.com/watch?v=${videoId}`,
+        url: context.defaultShort ? `https://www.youtube.com/shorts/${videoId}` : `https://www.youtube.com/watch?v=${videoId}`,
         scrapedAt: nowIso
       });
     }
@@ -1521,10 +1591,19 @@ async function resolveChannelBrowseId(http2, rawInput) {
   const browseId = data?.endpoint?.browseEndpoint?.browseId;
   return typeof browseId === "string" && browseId.startsWith("UC") ? browseId : null;
 }
-function extractSelectedTabGridItems(payload) {
+function extractSelectedTabGridItems(payload, expectedTab = "videos") {
   const tabs = payload?.contents?.twoColumnBrowseResultsRenderer?.tabs ?? [];
-  const selected = tabs.find((t) => t?.tabRenderer?.selected) ?? tabs[0];
-  return selected?.tabRenderer?.content?.richGridRenderer?.contents ?? [];
+  if (!Array.isArray(tabs) || tabs.length === 0) return [];
+  const selected = tabs.find((t) => t?.tabRenderer?.selected) ?? (expectedTab === "videos" ? tabs[0] : void 0);
+  const tr = selected?.tabRenderer;
+  if (!tr) return [];
+  const tabUrl = String(tr?.endpoint?.commandMetadata?.webCommandMetadata?.url ?? "").trim();
+  const tabTitle = String(tr?.title ?? "").trim();
+  if (tabUrl || tabTitle) {
+    const matchesExpected = expectedTab === "shorts" ? /\/shorts(?:\b|\/|$)/i.test(tabUrl) || /^shorts$/i.test(tabTitle) : /\/videos(?:\b|\/|$)/i.test(tabUrl) || /^videos$/i.test(tabTitle);
+    if (!matchesExpected) return [];
+  }
+  return tr?.content?.richGridRenderer?.contents ?? [];
 }
 function extractContinuationItems(payload) {
   const actions = payload?.onResponseReceivedActions ?? [];
@@ -1536,6 +1615,7 @@ function extractContinuationItems(payload) {
   return collected;
 }
 async function scrapeYouTubeChannel(http2, params) {
+  if (params.shouldStop?.()) return { profile: null, videos: [], shorts: [] };
   const browseId = await resolveChannelBrowseId(http2, params.channelInput);
   if (!browseId) {
     return { profile: null, videos: [], shorts: [] };
@@ -1553,8 +1633,8 @@ async function scrapeYouTubeChannel(http2, params) {
   const handle = profile?.handle ?? null;
   const videos = [];
   const seenVideoIds = /* @__PURE__ */ new Set();
-  if (params.includeVideos && params.maxVideos > 0) {
-    let parsed = parseChannelItemsFromGrid(extractSelectedTabGridItems(firstPayload), {
+  if (params.includeVideos && params.maxVideos > 0 && !params.shouldStop?.()) {
+    let parsed = parseChannelItemsFromGrid(extractSelectedTabGridItems(firstPayload, "videos"), {
       channelId: browseId,
       channelTitle,
       handle,
@@ -1567,7 +1647,10 @@ async function scrapeYouTubeChannel(http2, params) {
       videos.push(v);
     }
     let token = parsed.continuationToken;
+    const seenVideoTokens = /* @__PURE__ */ new Set();
     for (let page = 0; page < 15 && token && videos.length < params.maxVideos; page++) {
+      if (params.shouldStop?.() || seenVideoTokens.has(token)) break;
+      seenVideoTokens.add(token);
       const nextData = await innertubePost(http2, "browse", {
         context: YT_CONTEXT,
         continuation: token
@@ -1580,24 +1663,27 @@ async function scrapeYouTubeChannel(http2, params) {
         defaultShort: false
       });
       if (parsed.videos.length === 0) break;
+      let addedOnPage = 0;
       for (const v of parsed.videos) {
         if (videos.length >= params.maxVideos) break;
         if (seenVideoIds.has(v.videoId)) continue;
         seenVideoIds.add(v.videoId);
+        addedOnPage += 1;
         videos.push(v);
       }
+      if (addedOnPage === 0) break;
       token = parsed.continuationToken;
     }
   }
   const shorts = [];
-  if (params.includeShorts && params.maxShorts > 0) {
+  if (params.includeShorts && params.maxShorts > 0 && !params.shouldStop?.()) {
     const shortsPayload = await innertubePost(http2, "browse", {
       context: YT_CONTEXT,
       browseId,
       params: SHORTS_TAB_PARAMS
     });
     if (shortsPayload) {
-      let parsed = parseChannelItemsFromGrid(extractSelectedTabGridItems(shortsPayload), {
+      let parsed = parseChannelItemsFromGrid(extractSelectedTabGridItems(shortsPayload, "shorts"), {
         channelId: browseId,
         channelTitle,
         handle,
@@ -1610,7 +1696,10 @@ async function scrapeYouTubeChannel(http2, params) {
         shorts.push(s);
       }
       let token = parsed.continuationToken;
+      const seenShortsTokens = /* @__PURE__ */ new Set();
       for (let page = 0; page < 10 && token && shorts.length < params.maxShorts; page++) {
+        if (params.shouldStop?.() || seenShortsTokens.has(token)) break;
+        seenShortsTokens.add(token);
         const nextData = await innertubePost(http2, "browse", {
           context: YT_CONTEXT,
           continuation: token
@@ -1623,12 +1712,15 @@ async function scrapeYouTubeChannel(http2, params) {
           defaultShort: true
         });
         if (parsed.videos.length === 0) break;
+        let addedOnPage = 0;
         for (const s of parsed.videos) {
           if (shorts.length >= params.maxShorts) break;
           if (seenVideoIds.has(s.videoId)) continue;
           seenVideoIds.add(s.videoId);
+          addedOnPage += 1;
           shorts.push(s);
         }
+        if (addedOnPage === 0) break;
         token = parsed.continuationToken;
       }
     }
@@ -1699,30 +1791,37 @@ var youtubeChannelVideosActorDefinition = {
         includeVideos: input.includeVideos,
         maxVideos: input.maxVideosPerChannel,
         includeShorts: input.includeShorts,
-        maxShorts: input.maxShortsPerChannel
+        maxShorts: input.maxShortsPerChannel,
+        shouldStop: isAborting
       });
       if (!res.profile && res.videos.length === 0 && res.shorts.length === 0) {
         log.warning(`[YouTubeChannel] Could not resolve channel "${ch}" \u2014 $0.00 charged.`);
         continue;
       }
+      let profilePushed = false;
       if (res.profile && !seenChannels.has(res.profile.channelId) && !isAborting()) {
         const { pushed } = await billing.chargeAndPush(res.profile, {
           eventName: "channel-scraped"
         });
         if (pushed) {
+          profilePushed = true;
           channelsEmitted += 1;
           seenChannels.add(res.profile.channelId);
         }
       }
+      let chVideosPushed = 0;
       for (const v of [...res.videos, ...res.shorts]) {
         if (isAborting()) break;
         if (seenVideos.has(v.videoId)) continue;
         seenVideos.add(v.videoId);
         const { pushed } = await billing.chargeAndPush(v, { eventName: "video-scraped" });
-        if (pushed) videosEmitted += 1;
+        if (pushed) {
+          chVideosPushed += 1;
+          videosEmitted += 1;
+        }
       }
       log.info(
-        `[YouTubeChannel] ${ch}: profile=${Boolean(res.profile)}, ${res.videos.length} videos, ${res.shorts.length} shorts.`
+        `[YouTubeChannel] ${ch}: profilePushed=${profilePushed}, videosAndShortsPushed=${chVideosPushed}.`
       );
     }
     return { channelsEmitted, videosEmitted };

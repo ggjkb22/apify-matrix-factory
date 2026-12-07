@@ -50,17 +50,29 @@ export const atsTechJobsActorDefinition: DualModeActorDefinition<typeof AtsTechJ
   extractMaxChargeUsd: (input) => input.maxTotalChargeUsd,
   runBatch: async ({ input, http, billing, log, isAborting }) => {
     let totalEmitted = 0;
+    let boardsProcessed = 0;
+    let boardsFailed = 0;
     const seen = new Set<string>();
 
     for (const board of input.boards) {
       if (isAborting()) break;
-      const jobs = await scrapeAtsCompanyJobs(http, {
-        boardTarget: board,
-        keywordFilter: input.keywordFilter,
-        locationFilter: input.locationFilter,
-        remoteOnly: input.remoteOnly,
-        maxJobs: input.maxJobsPerBoard,
-      });
+      let jobs: AtsJobRecord[];
+      try {
+        jobs = await scrapeAtsCompanyJobs(http, {
+          boardTarget: board,
+          keywordFilter: input.keywordFilter,
+          locationFilter: input.locationFilter,
+          remoteOnly: input.remoteOnly,
+          maxJobs: input.maxJobsPerBoard,
+        });
+      } catch (err) {
+        boardsFailed += 1;
+        log.warning(
+          `[AtsTechJobs] Failed board "${board}": ${err instanceof Error ? err.message : String(err)}`,
+        );
+        continue;
+      }
+      boardsProcessed += 1;
 
       let pushedCount = 0;
       for (const job of jobs) {
@@ -77,7 +89,11 @@ export const atsTechJobsActorDefinition: DualModeActorDefinition<typeof AtsTechJ
       log.info(`[AtsTechJobs] Board "${board}" -> pushed ${pushedCount} jobs.`);
     }
 
-    return { boardsProcessed: input.boards.length, totalJobsEmitted: totalEmitted };
+    if (boardsFailed > 0 && boardsProcessed === 0 && !isAborting()) {
+      throw new Error(`All ${boardsFailed} requested ATS boards failed to load.`);
+    }
+
+    return { boardsProcessed, boardsFailed, totalJobsEmitted: totalEmitted };
   },
   mcpTools: [
     defineMcpTool({

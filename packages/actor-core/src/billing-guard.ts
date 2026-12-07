@@ -83,8 +83,10 @@ export function runBaselineSanityCheck(
   for (const field of ['pageTitle', 'html', 'rawHtml', 'errorMessage', 'blockReason']) {
     const val = record[field];
     if (typeof val === 'string' && val.length > 0) {
+      const trimmedVal = val.trim();
       for (const pattern of ANTI_BOT_OR_ERROR_PATTERNS) {
-        if (pattern.test(val)) {
+        const matched = field === 'pageTitle' ? trimmedVal.search(pattern) === 0 : pattern.test(trimmedVal);
+        if (matched) {
           return {
             valid: false,
             reason: `Detected anti-bot/error page signature in "${field}" (${pattern.source})`,
@@ -244,6 +246,33 @@ export class BillingGuard {
 
   public isBudgetExhausted(): boolean {
     return this.budgetExhausted;
+  }
+
+  public estimateMaxAffordableItems(eventName: string, countsAsDatasetItem = true): number {
+    if (!Object.hasOwn(this.events, eventName) || this.exhaustedEvents.has(eventName)) {
+      return 0;
+    }
+    let cap = Infinity;
+    if (countsAsDatasetItem && this.maxPaidDatasetItems !== undefined) {
+      cap = Math.min(cap, Math.max(0, Math.floor(this.maxPaidDatasetItems - this.totalDatasetItemsCharged)));
+    }
+    const spec = this.events[eventName]!;
+    if (this.maxTotalChargeUsd !== undefined) {
+      const remaining = this.maxTotalChargeUsd - this.getGrossRevenueUsd();
+      if (remaining < 0) return 0;
+      if (spec.priceUsd > 0) {
+        cap = Math.min(cap, Math.max(0, Math.floor((remaining + Number.EPSILON) / spec.priceUsd)));
+      } else if (this.maxTotalChargeUsd === 0) {
+        return 0;
+      }
+    }
+    if (!this.simulationMode && !this.chargeAdapter) {
+      const manager = Actor.getChargingManager();
+      if (!manager.isMultiTenant) {
+        cap = Math.min(cap, Math.max(0, manager.calculateMaxEventChargeCountWithinLimit(eventName)));
+      }
+    }
+    return cap;
   }
 
   public getGrossRevenueUsd(): number {

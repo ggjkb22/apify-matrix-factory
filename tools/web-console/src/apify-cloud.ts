@@ -286,6 +286,8 @@ export async function deployActorToApifyCloud(params: {
   description: string;
   seoTitle?: string;
   seoDescription?: string;
+  categories?: string[];
+  syncMetadata?: boolean;
   proxyUrl?: string;
 }): Promise<DeployActorResult> {
   const { token, username, slug, actorDir, title, description, proxyUrl } = params;
@@ -334,10 +336,11 @@ export async function deployActorToApifyCloud(params: {
         description,
         ...(seoTitle ? { seoTitle } : {}),
         ...(seoDescription ? { seoDescription } : {}),
+        ...(params.categories?.length ? { categories: params.categories } : {}),
         defaultRunOptions: {
           build: buildTag,
           timeoutSecs: 300,
-          memoryMbytes: 512,
+          memoryMbytes: 256,
         },
         versions: [versionSpec],
       },
@@ -352,24 +355,28 @@ export async function deployActorToApifyCloud(params: {
   } else if (lookup.statusCode === 200 && lookup.data?.data?.id) {
     actorId = lookup.data.data.id;
 
-    // Update metadata + upsert version source files
-    const update = await apifyApiRequest({
-      method: 'PUT',
-      endpoint: `/acts/${actorId}`,
-      token,
-      proxyUrl,
-      json: {
-        title,
-        description,
-        ...(seoTitle ? { seoTitle } : {}),
-        ...(seoDescription ? { seoDescription } : {}),
-      },
-    });
+    // Preserve existing cloud Store metadata (pictureUrl, categories, pricingInfos, isPublic, custom SEO)
+    // unless syncMetadata is explicitly requested.
+    if (params.syncMetadata) {
+      const update = await apifyApiRequest<{ error?: { message?: string } }>({
+        method: 'PUT',
+        endpoint: `/acts/${actorId}`,
+        token,
+        proxyUrl,
+        json: {
+          title,
+          description,
+          ...(seoTitle ? { seoTitle } : {}),
+          ...(seoDescription ? { seoDescription } : {}),
+        },
+      });
 
-    if (update.statusCode < 200 || update.statusCode >= 300) {
-      throw new Error(update.data?.error?.message || `更新云端 Actor 信息失败 (HTTP ${update.statusCode})`);
+      if (update.statusCode < 200 || update.statusCode >= 300) {
+        throw new Error(update.data?.error?.message || `更新云端 Actor 信息失败 (HTTP ${update.statusCode})`);
+      }
     }
-    const verCheck = await apifyApiRequest({
+
+    const verCheck = await apifyApiRequest<{ data?: { envVars?: unknown[] } }>({
       method: 'GET',
       endpoint: `/acts/${actorId}/versions/${encodeURIComponent(versionNumber)}`,
       token,
@@ -379,6 +386,11 @@ export async function deployActorToApifyCloud(params: {
     if (verCheck.statusCode !== 200 && verCheck.statusCode !== 404) {
       throw new Error(`查询云端源码版本失败 (HTTP ${verCheck.statusCode})`);
     }
+    const existingEnvVars = verCheck.data?.data?.envVars;
+    const versionPayload = Array.isArray(existingEnvVars)
+      ? { ...versionSpec, envVars: existingEnvVars }
+      : versionSpec;
+
     const verRes =
       verCheck.statusCode === 200
         ? await apifyApiRequest<{ error?: { message?: string } }>({
@@ -386,14 +398,14 @@ export async function deployActorToApifyCloud(params: {
             endpoint: `/acts/${actorId}/versions/${encodeURIComponent(versionNumber)}`,
             token,
             proxyUrl,
-            json: versionSpec,
+            json: versionPayload,
           })
         : await apifyApiRequest<{ error?: { message?: string } }>({
             method: 'POST',
             endpoint: `/acts/${actorId}/versions`,
             token,
             proxyUrl,
-            json: versionSpec,
+            json: versionPayload,
           });
 
     if (verRes.statusCode !== 200 && verRes.statusCode !== 201) {

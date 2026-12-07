@@ -7,5 +7,6 @@ RUN npm --quiet set progress=false \
 
 COPY .actor ./.actor
 COPY dist ./dist
+COPY README.md ./README.md
 
 CMD ["node", "dist/main.js"]

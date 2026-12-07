@@ -8,6 +8,7 @@
       "type": "array",
       "description": "Batch of YouTube watch links, Shorts links, youtu.be links, or 11-character video IDs. Pre-filled so clicking Start works immediately!",
       "editor": "stringList",
+      "minItems": 1,
       "default": [
         "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
       ],

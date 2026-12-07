@@ -19,12 +19,18 @@ export interface AtsJobRecord {
   scrapedAt: string;
 }
 
+const SLUG_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
+
+function isSafeAtsSlug(slug: string): boolean {
+  return SLUG_RE.test(slug) && !slug.includes('..');
+}
+
 export function parseAtsBoardTarget(raw: string): { provider: AtsProvider | 'auto'; slug: string } | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
 
   const prefixMatch = trimmed.match(/^(greenhouse|lever|ashby):([a-zA-Z0-9._-]+)$/i);
-  if (prefixMatch?.[1] && prefixMatch[2]) {
+  if (prefixMatch?.[1] && prefixMatch[2] && isSafeAtsSlug(prefixMatch[2])) {
     return {
       provider: prefixMatch[1].toLowerCase() as AtsProvider,
       slug: prefixMatch[2].toLowerCase(),
@@ -36,27 +42,50 @@ export function parseAtsBoardTarget(raw: string): { provider: AtsProvider | 'aut
       const u = new URL(trimmed);
       const segs = u.pathname.split('/').filter(Boolean);
       const host = u.hostname.toLowerCase();
-      if (/(^|\.)greenhouse\.io$/.test(host) && segs[0]) {
-        return { provider: 'greenhouse', slug: segs[0].toLowerCase() };
+      if (/(^|\.)greenhouse\.io$/.test(host)) {
+        const forParam = u.searchParams.get('for')?.trim();
+        const candidate =
+          segs[0]?.toLowerCase() === 'embed' && forParam
+            ? forParam
+            : segs[0]?.toLowerCase() === 'v1' && segs[1]?.toLowerCase() === 'boards'
+              ? segs[2]
+              : segs[0];
+        if (candidate && isSafeAtsSlug(candidate)) {
+          return { provider: 'greenhouse', slug: candidate.toLowerCase() };
+        }
       }
-      if (/(^|\.)lever\.co$/.test(host) && segs[0]) {
-        return { provider: 'lever', slug: segs[0].toLowerCase() };
+      if (/(^|\.)lever\.co$/.test(host)) {
+        const candidate =
+          segs[0]?.toLowerCase() === 'v0' && segs[1]?.toLowerCase() === 'postings' ? segs[2] : segs[0];
+        if (candidate && isSafeAtsSlug(candidate)) {
+          return { provider: 'lever', slug: candidate.toLowerCase() };
+        }
       }
-      if (/(^|\.)ashbyhq\.com$/.test(host) && segs[0]) {
-        return { provider: 'ashby', slug: segs[0].toLowerCase() };
+      if (/(^|\.)ashbyhq\.com$/.test(host)) {
+        const candidate =
+          segs[0]?.toLowerCase() === 'posting-api' && segs[1]?.toLowerCase() === 'job-board'
+            ? segs[2]
+            : segs[0];
+        if (candidate && isSafeAtsSlug(candidate)) {
+          return { provider: 'ashby', slug: candidate.toLowerCase() };
+        }
       }
     }
   } catch {
     // Fall through
   }
 
-  if (/^[a-zA-Z0-9._-]{2,64}$/.test(trimmed)) {
+  if (trimmed.length >= 2 && isSafeAtsSlug(trimmed)) {
     return { provider: 'auto', slug: trimmed.toLowerCase() };
   }
   return null;
 }
 
-export function normalizeGreenhouseJobs(payload: unknown, companySlug: string): AtsJobRecord[] {
+export function normalizeGreenhouseJobs(
+  payload: unknown,
+  companySlug: string,
+  departmentsByJobId?: Map<string, string[]>,
+): AtsJobRecord[] {
   const list = (payload as Record<string, any>)?.jobs;
   if (!Array.isArray(list)) return [];
   const nowIso = new Date().toISOString();
@@ -68,10 +97,11 @@ export function normalizeGreenhouseJobs(payload: unknown, companySlug: string): 
     const applyUrl = typeof j?.absolute_url === 'string' ? j.absolute_url : '';
     if (!jobId || !title || !applyUrl) continue;
 
-    const location = typeof j?.location?.name === 'string' ? j.location.name.trim() : 'Unspecified';
-    const departments = Array.isArray(j?.departments)
-      ? j.departments.map((d: any) => String(d?.name ?? '')).filter(Boolean)
+    const location = (typeof j?.location?.name === 'string' ? j.location.name.trim() : '') || 'Unspecified';
+    const inlineDepts = Array.isArray(j?.departments)
+      ? j.departments.map((d: any) => String(d?.name ?? '').trim()).filter(Boolean)
       : [];
+    const departments = inlineDepts.length > 0 ? inlineDepts : (departmentsByJobId?.get(jobId) ?? []);
     const department = departments[0] ?? 'General';
     const isRemote = /\bremote\b/i.test(location) || /\bremote\b/i.test(title);
 
@@ -110,13 +140,14 @@ export function normalizeLeverJobs(payload: unknown, companySlug: string): AtsJo
           : '';
     if (!jobId || !title || !applyUrl) continue;
 
-    const location = String(j?.categories?.location ?? 'Unspecified').trim();
-    const department = String(j?.categories?.department ?? j?.categories?.team ?? 'General').trim();
-    const team = typeof j?.categories?.team === 'string' ? j.categories.team.trim() : null;
+    const location = String(j?.categories?.location ?? '').trim() || 'Unspecified';
+    const department = String(j?.categories?.department ?? j?.categories?.team ?? '').trim() || 'General';
+    const teamRaw = typeof j?.categories?.team === 'string' ? j.categories.team.trim() : '';
+    const team = teamRaw || null;
     const workplaceType = String(j?.workplaceType ?? '');
     const isRemote =
       /remote/i.test(workplaceType) || /\bremote\b/i.test(location) || /\bremote\b/i.test(title);
-    const employmentType = String(j?.categories?.commitment ?? 'Unspecified').trim();
+    const employmentType = String(j?.categories?.commitment ?? '').trim() || 'Unspecified';
 
     let compensationSummary: string | null = null;
     if (j?.salaryRange?.min || j?.salaryRange?.max) {
@@ -169,14 +200,15 @@ export function normalizeAshbyJobs(payload: unknown, companySlug: string): AtsJo
     const jobId = typeof j?.id === 'string' && j.id ? j.id : idFromUrl;
     if (!jobId || !title || !applyUrl) continue;
 
-    const location = typeof j?.location === 'string' ? j.location.trim() : 'Unspecified';
-    const department = typeof j?.department === 'string' ? j.department.trim() : 'General';
-    const team = typeof j?.team === 'string' ? j.team.trim() : null;
+    const location = (typeof j?.location === 'string' ? j.location.trim() : '') || 'Unspecified';
+    const department = (typeof j?.department === 'string' ? j.department.trim() : '') || 'General';
+    const teamRaw = typeof j?.team === 'string' ? j.team.trim() : '';
+    const team = teamRaw || null;
     const isRemote =
       Boolean(j?.isRemote) ||
       /remote/i.test(String(j?.workplaceType ?? '')) ||
       /\bremote\b/i.test(location);
-    const employmentType = typeof j?.employmentType === 'string' ? j.employmentType : 'Unspecified';
+    const employmentType = (typeof j?.employmentType === 'string' ? j.employmentType.trim() : '') || 'Unspecified';
 
     const compText =
       typeof j?.compensation?.compensationTierSummary === 'string'
@@ -208,12 +240,39 @@ async function fetchSingleProviderBoard(
   slug: string,
 ): Promise<AtsJobRecord[]> {
   if (provider === 'greenhouse') {
-    const res = await http.getJson(`https://boards-api.greenhouse.io/v1/boards/${encodeURIComponent(slug)}/jobs`, {
-      http2: false,
-      useBrowserHeaders: false,
-      maxRetries: 1,
-    });
-    return res.statusCode === 200 ? normalizeGreenhouseJobs(res.data, slug) : [];
+    const [res, deptRes] = await Promise.all([
+      http.getJson(`https://boards-api.greenhouse.io/v1/boards/${encodeURIComponent(slug)}/jobs`, {
+        http2: false,
+        useBrowserHeaders: false,
+        maxRetries: 1,
+      }),
+      http
+        .getJson<{ departments?: Array<{ name?: string; jobs?: Array<{ id?: number | string }> }> }>(
+          `https://boards-api.greenhouse.io/v1/boards/${encodeURIComponent(slug)}/departments`,
+          {
+            http2: false,
+            useBrowserHeaders: false,
+            maxRetries: 0,
+          },
+        )
+        .catch(() => null),
+    ]);
+    if (res.statusCode !== 200) return [];
+    const departmentsByJobId = new Map<string, string[]>();
+    if (deptRes?.statusCode === 200 && Array.isArray(deptRes.data?.departments)) {
+      for (const dept of deptRes.data.departments) {
+        const deptName = typeof dept?.name === 'string' ? dept.name.trim() : '';
+        if (!deptName || /^no department$/i.test(deptName)) continue;
+        for (const dj of dept.jobs ?? []) {
+          if (dj?.id == null) continue;
+          const id = String(dj.id);
+          const list = departmentsByJobId.get(id) ?? [];
+          if (!list.includes(deptName)) list.push(deptName);
+          departmentsByJobId.set(id, list);
+        }
+      }
+    }
+    return normalizeGreenhouseJobs(res.data, slug, departmentsByJobId);
   }
   if (provider === 'lever') {
     const res = await http.getJson(`https://api.lever.co/v0/postings/${encodeURIComponent(slug)}?mode=json`, {
@@ -257,7 +316,11 @@ export async function scrapeAtsCompanyJobs(
   const kw = params.keywordFilter?.trim().toLowerCase();
   const loc = params.locationFilter?.trim().toLowerCase();
 
+  const seenIds = new Set<string>();
   const filtered = jobs.filter((j) => {
+    const key = `${j.atsProvider}/${j.companySlug}/${j.jobId}`;
+    if (seenIds.has(key)) return false;
+    seenIds.add(key);
     if (params.remoteOnly && !j.isRemote) return false;
     if (kw) {
       const hay = `${j.title} ${j.department} ${j.team ?? ''}`.toLowerCase();

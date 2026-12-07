@@ -42,13 +42,17 @@ Click **Start** right away using the pre-filled boards (`greenhouse:anthropic`, 
 {
   "atsProvider": "greenhouse",
   "companySlug": "anthropic",
+  "jobId": "4412345008",
   "title": "Software Engineer, Inference",
   "department": "Engineering",
+  "team": null,
   "location": "San Francisco, CA",
   "isRemote": false,
   "employmentType": "Full-time",
+  "compensationSummary": "$260,000 - $350,000 USD",
+  "applyUrl": "https://boards.greenhouse.io/anthropic/jobs/4412345008",
   "updatedAt": "2026-12-01T18:30:00.000Z",
-  "applyUrl": "https://boards.greenhouse.io/anthropic/jobs/4412345008"
+  "scrapedAt": "2026-12-01T18:35:00.000Z"
 }
 ```
 

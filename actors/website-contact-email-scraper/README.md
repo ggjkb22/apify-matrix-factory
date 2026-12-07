@@ -1,20 +1,111 @@
 # Website Contact, Email, Social & Tech Stack Scraper (+ Standby MCP)
 
-Turn any list of company domains or Google Maps websites into verified **B2B sales leads** — extracting business emails, phone numbers, social media profiles (LinkedIn, X/Twitter, Instagram, Facebook, YouTube, TikTok, GitHub, Discord), and website technology stacks in milliseconds via **pure HTTP** (zero headless browser overhead).
+Turn any list or CSV paste of company domains and Google Maps websites into verified **B2B sales leads** — extracting business emails (including **Cloudflare `data-cfemail` de-obfuscation**), phone numbers, contact forms, 8 social profile platforms, and **33+ website technology stack signals** in milliseconds via **pure HTTP** (zero headless browser overhead).
 
-## Why Choose This Contact Extractor?
-- **Auto-Discovers High-Value Subpages**: Crawls the homepage plus automatically detected `/contact`, `/about`, `/team`, `/imprint`, and `/support` pages on the same domain.
-- **Zero Junk Email Noise**: Strips image filenames (`.png`, `.svg`), `sentry.io`, `wixpress.com`, and placeholder domains, and automatically ranks business contact addresses (`hello@`, `sales@`, `contact@`) as `primaryEmail`.
-- **Bonus Tech Stack Detection**: Automatically flags `Shopify`, `WordPress`, `WooCommerce`, `Webflow`, `Next.js`, `HubSpot`, `Stripe`, `Intercom`, `Zendesk`, `Klaviyo`, `Google Analytics`, and `Meta Pixel`.
-- **Fair Pay-Per-Event Pricing**: Charged per reachable enriched domain (`$2.50 / 1,000 domains` on FREE tier, down to `$1.75 / 1,000` on GOLD). Unreachable domains and 404 pages incur no domain event.
-- **Built-In Standby MCP Server (`/mcp`)**: Ready for Claude, Cursor, LangChain, and AI B2B SDR agents (`extract_website_contacts`).
+Built for B2B lead enrichment, agency prospecting, CRM enrichment, and AI SDR agents via the built-in **Standby MCP Server (`/mcp`)**.
 
-## Quick Start Input
+---
+
+## 1. Input Configuration
+
+Click **Start** right away using the pre-filled domains (`https://apify.com`, `https://www.shopify.com`), or paste thousands of domains directly into `bulkDomainsText`:
+
+| Input Field | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `urls` | `string[]` | `["https://apify.com", "https://www.shopify.com"]` | Company domains or website URLs to enrich |
+| `bulkDomainsText` | `string` | *(optional)* | Paste raw CSV rows, newline lists, or comma-separated domains (merged & deduplicated with `urls`) |
+| `maxPagesPerDomain` | `integer` | `3` | Max high-value pages crawled per domain (`1`–`8`, auto-prioritizing `/contact`, `/about`, `/team`, `/imprint`, `/support`) |
+| `maxTotalChargeUsd` | `number` | *(optional)* | Hard USD spend cap; stops cleanly once reached |
+
+### Example Input JSON
+
 ```json
 {
-  "urls": ["https://apify.com", "https://www.shopify.com"],
+  "urls": [
+    "https://apify.com",
+    "https://www.shopify.com"
+  ],
+  "bulkDomainsText": "stripe.com\nlinear.app",
   "maxPagesPerDomain": 3
 }
 ```
 
+---
+
+## 2. Sample JSON Output
+
+```json
+{
+  "domain": "apify.com",
+  "startUrl": "https://apify.com/",
+  "companyName": "Apify",
+  "title": "Apify: Full-stack web scraping and data extraction platform",
+  "metaDescription": "Cloud platform for web scraping, browser automation, and data for AI.",
+  "primaryEmail": "hello@apify.com",
+  "emails": ["hello@apify.com", "support@apify.com"],
+  "phones": [],
+  "contactFormUrl": "https://apify.com/contact",
+  "hasContactForm": true,
+  "linkedin": "https://www.linkedin.com/company/apifytech",
+  "twitterX": "https://x.com/apify",
+  "instagram": null,
+  "facebook": null,
+  "youtube": "https://www.youtube.com/@Apify",
+  "tiktok": null,
+  "github": "https://github.com/apify",
+  "discord": "https://discord.com/invite/jyEM2PRvMU",
+  "techStack": ["Next.js", "Intercom", "Google Tag Manager", "Cloudflare"],
+  "pagesCrawled": 3,
+  "crawledUrls": [
+    "https://apify.com/",
+    "https://apify.com/contact",
+    "https://apify.com/about"
+  ],
+  "scrapedAt": "2026-12-02T08:25:00.000Z"
+}
+```
+
+---
+
+## 3. Transparent Pay-Per-Event Pricing
+
 Apify charges a separate `apify-actor-start` event at $0.00005 per GB of allocated memory (minimum one event per start). Result-event prices are listed separately.
+
+Protected by `BillingGuard`: unreachable domains, DNS errors, and 4xx/5xx dead sites incur **zero `domain-enriched` charges**.
+
+| Event Name | FREE Tier | BRONZE | SILVER | GOLD | Trigger Condition |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `domain-enriched` *(Primary)* | **$2.50 / 1,000** | **$2.25 / 1,000** | **$2.00 / 1,000** | **$1.75 / 1,000** | Per reachable company domain enriched with contacts & tech stack |
+
+---
+
+## 4. Connect to Claude, Cursor & n8n (Standby MCP Server)
+
+Add this Actor directly to **Claude Desktop**, **Cursor**, **Windsurf**, or **n8n** via Apify Standby Streamable HTTP MCP:
+
+```json
+{
+  "mcpServers": {
+    "website-contacts": {
+      "type": "streamable-http",
+      "url": "https://furry-mead--website-contact-email-scraper.apify.actor/mcp",
+      "headers": {
+        "Authorization": "Bearer <YOUR_APIFY_API_TOKEN>"
+      }
+    }
+  }
+}
+```
+
+**Exposed MCP Tool:** `extract_website_contacts`
+
+---
+
+## 5. FAQ
+
+- **Does it decode Cloudflare Email Address Obfuscation (`[email protected]`)?**
+  Yes. Both `data-cfemail` attributes and `/cdn-cgi/l/email-protection#` links are decoded automatically in pure HTTP.
+- **How does it avoid junk emails like `icon@2x.png` or `sentry.io`?**
+  Executable script bundles are stripped before scanning, asset/retina suffixes and tracker domains (`sentry.io`, `wixpress.com`) are filtered out, and decision-maker/contact prefixes (`hello@`, `sales@`, `contact@`) are ranked first as `primaryEmail`.
+- **Am I charged per page crawled or per company domain?**
+  Only once per reachable company domain (`domain-enriched`), even when up to `maxPagesPerDomain` subpages (`/contact`, `/about`, `/team`) are crawled!

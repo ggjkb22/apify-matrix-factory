@@ -1,4 +1,4 @@
-import type { HttpEngine } from '@factory/actor-core';
+import type { HttpEngine, ProxyTier } from '@factory/actor-core';
 
 const YOUTUBE_PLAYER_ENDPOINT = 'https://www.youtube.com/youtubei/v1/player?prettyPrint=false';
 
@@ -172,7 +172,7 @@ export function extractYoutubeVideoId(rawInput: string): {
 
 export function decodeXmlEntities(str: string): string {
   return str
-    .replace(/&amp;/g, '&')
+    .replace(/&amp;(#(?:x[0-9a-f]+|\d+);|quot;|apos;)/gi, '&$1')
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
@@ -181,7 +181,8 @@ export function decodeXmlEntities(str: string): string {
       const code = hex ? parseInt(hex, 16) : Number(decimal);
       return code > 0 && code <= 0x10ffff && (code < 0xd800 || code > 0xdfff)
         ? String.fromCodePoint(code) : '\uFFFD';
-    });
+    })
+    .replace(/&amp;/g, '&');
 }
 
 export function formatTimestampMs(ms: number): string {
@@ -397,6 +398,7 @@ export async function extractYoutubeTranscriptForInput(
   let bytesForVideo = 0;
   let playerData: Record<string, any> | undefined;
   let winningUserAgent = INNERTUBE_CLIENTS[0]!.userAgent;
+  let winningProxyTier: ProxyTier | undefined;
   let lastPlayabilityReason = 'Video unavailable';
   let sawBotCheck = false;
 
@@ -444,12 +446,14 @@ export async function extractYoutubeTranscriptForInput(
       if (status === 'OK' && Array.isArray(tracks) && tracks.length > 0) {
         playerData = res.data;
         winningUserAgent = client.userAgent;
+        winningProxyTier = res.proxyTierUsed;
         break;
       }
 
       if (status === 'OK' && !playerData) {
         playerData = res.data;
         winningUserAgent = client.userAgent;
+        winningProxyTier = res.proxyTierUsed;
       }
     } catch {
       // Try next lightweight Innertube client profile
@@ -510,26 +514,55 @@ export async function extractYoutubeTranscriptForInput(
   let trackUrl = selectedTrack.baseUrl;
   let outputLangCode = selectedTrack.languageCode;
   let outputLangName = getTrackDisplayName(selectedTrack);
+  const translateTo = options.translateToLanguage?.trim();
 
   if (
-    options.translateToLanguage &&
+    translateTo &&
     selectedTrack.isTranslatable &&
-    selectedTrack.languageCode.toLowerCase() !== options.translateToLanguage.toLowerCase()
+    selectedTrack.languageCode.toLowerCase() !== translateTo.toLowerCase()
   ) {
     const sep = trackUrl.includes('?') ? '&' : '?';
-    trackUrl = `${trackUrl}${sep}tlang=${encodeURIComponent(options.translateToLanguage)}`;
-    outputLangCode = options.translateToLanguage;
-    outputLangName = `${outputLangName} -> ${options.translateToLanguage}`;
+    trackUrl = `${trackUrl}${sep}tlang=${encodeURIComponent(translateTo)}`;
+    outputLangCode = translateTo;
+    outputLangName = `${outputLangName} -> ${translateTo}`;
+  }
+
+  let parsedTrackUrl: URL;
+  try {
+    parsedTrackUrl = new URL(trackUrl);
+    if (
+      parsedTrackUrl.protocol !== 'https:' ||
+      !/(?:^|\.)(?:youtube\.com|googlevideo\.com)$/i.test(parsedTrackUrl.hostname)
+    ) {
+      return {
+        ok: false,
+        inputUrlOrId: rawInput,
+        videoId,
+        code: 'UPSTREAM_ERROR',
+        reason: 'Unexpected caption host returned by upstream',
+        bytesFetchedForVideo: bytesForVideo,
+      };
+    }
+  } catch {
+    return {
+      ok: false,
+      inputUrlOrId: rawInput,
+      videoId,
+      code: 'UPSTREAM_ERROR',
+      reason: 'Invalid caption track URL',
+      bytesFetchedForVideo: bytesForVideo,
+    };
   }
 
   let trackRes;
   try {
     trackRes = await options.http.request({
-      publicTarget: true,
-      url: trackUrl,
+      url: parsedTrackUrl.toString(),
       method: 'GET',
+      http2: false,
       useBrowserHeaders: false,
       headers: { 'user-agent': winningUserAgent },
+      ...(winningProxyTier ? { proxyTier: winningProxyTier } : {}),
     });
   } catch {
     return { ok: false, inputUrlOrId: rawInput, videoId, code: 'UPSTREAM_ERROR',

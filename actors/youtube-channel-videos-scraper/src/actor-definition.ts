@@ -80,6 +80,7 @@ export const youtubeChannelVideosActorDefinition: DualModeActorDefinition<
         maxVideos: input.maxVideosPerChannel,
         includeShorts: input.includeShorts,
         maxShorts: input.maxShortsPerChannel,
+        shouldStop: isAborting,
       });
 
       if (!res.profile && res.videos.length === 0 && res.shorts.length === 0) {
@@ -87,26 +88,32 @@ export const youtubeChannelVideosActorDefinition: DualModeActorDefinition<
         continue;
       }
 
+      let profilePushed = false;
       if (res.profile && !seenChannels.has(res.profile.channelId) && !isAborting()) {
         const { pushed } = await billing.chargeAndPush(res.profile, {
           eventName: 'channel-scraped',
         });
         if (pushed) {
+          profilePushed = true;
           channelsEmitted += 1;
           seenChannels.add(res.profile.channelId);
         }
       }
 
+      let chVideosPushed = 0;
       for (const v of [...res.videos, ...res.shorts]) {
         if (isAborting()) break;
         if (seenVideos.has(v.videoId)) continue;
         seenVideos.add(v.videoId);
         const { pushed } = await billing.chargeAndPush(v, { eventName: 'video-scraped' });
-        if (pushed) videosEmitted += 1;
+        if (pushed) {
+          chVideosPushed += 1;
+          videosEmitted += 1;
+        }
       }
 
       log.info(
-        `[YouTubeChannel] ${ch}: profile=${Boolean(res.profile)}, ${res.videos.length} videos, ${res.shorts.length} shorts.`,
+        `[YouTubeChannel] ${ch}: profilePushed=${profilePushed}, videosAndShortsPushed=${chVideosPushed}.`,
       );
     }
 

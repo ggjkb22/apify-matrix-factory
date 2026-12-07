@@ -24,6 +24,10 @@ describe('batch publication preflight', () => {
       { ...actor, pricingInfos: [] },
       { ...actor, pricingInfos: [{ ...actor.pricingInfos[0]!, startedAt: '2200-01-01' }] },
       { ...actor, pricingInfos: [{ ...actor.pricingInfos[0]!, pricingPerEvent: { actorChargeEvents: {} } }] },
+      { ...actor, categories: [] },
+      { ...actor, pictureUrl: null },
+      { ...actor, seoTitle: '   ' },
+      { ...actor, seoDescription: '' },
     ]) {
       const request = vi.fn(async () => response);
       await expect(publishTarget(target, 'owner', false, request)).rejects.toThrow();

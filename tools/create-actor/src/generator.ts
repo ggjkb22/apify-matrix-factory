@@ -81,6 +81,7 @@ export async function scaffoldActor(options: CreateActorOptions): Promise<{
         editor: 'stringList',
         default: ['apify.com'],
         prefill: ['apify.com'],
+        minItems: 1,
       },
       maxItems: {
         title: 'Max Results',
@@ -190,6 +191,8 @@ export default defineConfig({
   noExternal: [/^@factory\\//],
   external: [
     'apify',
+    'crawlee',
+    /^@crawlee\\//,
     'got-scraping',
     '@modelcontextprotocol/sdk',
     /^@modelcontextprotocol\\/sdk\\//,
@@ -202,16 +205,13 @@ export default defineConfig({
   const dockerfile = `FROM apify/actor-node:20
 
 COPY package*.json ./
-
 RUN npm --quiet set progress=false \\
-    && npm --no-audit --no-fund install --omit=dev --omit=optional \\
-    && echo "Installed NPM packages:" \\
-    && (npm list --omit=dev --all || true) \\
-    && echo "Node.js version:" \\
-    && node --version
+    && npm install --omit=dev --omit=optional \\
+    && rm -rf ~/.npm
 
 COPY .actor ./.actor
 COPY dist ./dist
+COPY README.md ./README.md
 
 CMD ["node", "dist/main.js"]
 `;
@@ -220,14 +220,26 @@ CMD ["node", "dist/main.js"]
 storage
 apify_storage
 crawlee_storage
+.git
+src
 *.test.ts
 tsconfig.json
 tsup.config.ts
 .env
+*.log
+dist/*.map
 `;
 
-  const mainTs = `import { z } from 'zod';
-import { defineMcpTool, isUnusableHtmlPage, runDualModeActor, type HttpEngine } from '@factory/actor-core';
+  const mainTs = `import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { z } from 'zod';
+import {
+  defineMcpTool,
+  isUnusableHtmlPage,
+  runDualModeActor,
+  type DualModeActorDefinition,
+  type HttpEngine,
+} from '@factory/actor-core';
 
 const actorTitle = ${JSON.stringify(title)};
 
@@ -260,10 +272,10 @@ async function fetchVerifiedPage(http: HttpEngine, query: string): Promise<Scrap
   if (res.statusCode !== 200 || isUnusableHtmlPage(res.text, res.headers)) return null;
   const title = res.text.match(/<title[^>]*>([^<]+)<\\/title>/i)?.[1]?.trim();
   if (!title) return null;
-  return { query, title, url: res.url, statusCode: res.statusCode, scrapedAt: new Date().toISOString() };
+  return { query, title, url: res.url, scrapedAt: new Date().toISOString() };
 }
 
-await runDualModeActor({
+export const actorDefinition: DualModeActorDefinition<typeof InputSchema> = {
   name: '${options.slug}',
   version: '1.0.0',
   description: ${JSON.stringify(title + ' with Pay-Per-Event billing guard and Standby MCP endpoint.')},
@@ -281,17 +293,21 @@ await runDualModeActor({
   runBatch: async ({ input, http, billing, log, isAborting }) => {
     let emitted = 0;
     for (const query of input.queries) {
-      if (isAborting() || emitted >= input.maxItems) break;
+      if (isAborting() || billing.isBudgetExhausted() || emitted >= input.maxItems) break;
 
-      const record = await fetchVerifiedPage(http, query);
-      if (!record) continue;
+      try {
+        const record = await fetchVerifiedPage(http, query);
+        if (!record) continue;
 
-      const { pushed } = await billing.chargeAndPush(record, {
-        eventName: '${eventName}',
-      });
-      if (pushed) {
-        emitted += 1;
-        log.info(\`Scraped verified item #\${emitted}: \${record.title}\`);
+        const { pushed } = await billing.chargeAndPush(record, {
+          eventName: '${eventName}',
+        });
+        if (pushed) {
+          emitted += 1;
+          log.info(\`Scraped verified item #\${emitted}: \${record.title}\`);
+        }
+      } catch (err) {
+        log.warning(\`Skipping "\${query}": \${err instanceof Error ? err.message : String(err)}\`);
       }
     }
     return { emitted };
@@ -305,12 +321,17 @@ await runDualModeActor({
         queries: z.array(z.string().min(1)).min(1).describe('Target queries or URLs'),
         maxItems: z.number().int().min(1).max(100).default(10).describe('Max items to return'),
       },
-      handler: async ({ args, http }) => {
+      handler: async ({ args, http, billing }) => {
         const items: ScrapedRecord[] = [];
+        const limit = Math.min(args.maxItems, billing.estimateMaxAffordableItems('${eventName}'));
         for (const query of args.queries) {
-          if (items.length >= args.maxItems) break;
-          const record = await fetchVerifiedPage(http, query);
-          if (record) items.push(record);
+          if (items.length >= limit) break;
+          try {
+            const record = await fetchVerifiedPage(http, query);
+            if (record) items.push(record);
+          } catch {
+            // Skip unreachable target in batch MCP call
+          }
         }
         return {
           items,
@@ -320,7 +341,11 @@ await runDualModeActor({
       },
     }),
   ],
-});
+};
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  await runDualModeActor(actorDefinition);
+}
 `;
 
   const readmeMd = `# ${title} (Pay-Per-Event + MCP Server)
@@ -339,6 +364,15 @@ Click **Start** right away using the pre-filled defaults, or customize your run:
 | \`maxItems\` | \`integer\` | \`20\` | Maximum verified records to output |
 | \`maxTotalChargeUsd\` | \`number\` | *(optional)* | Hard USD budget cap — stops immediately when reached |
 
+### Example Input JSON
+
+\`\`\`json
+{
+  "queries": ["apify.com"],
+  "maxItems": 20
+}
+\`\`\`
+
 ---
 
 ## 2. Sample JSON Output
@@ -356,7 +390,7 @@ Click **Start** right away using the pre-filled defaults, or customize your run:
 
 ## 3. Transparent Pay-Per-Event Pricing
 
-These are the suggested result-event prices. The Actor's Pricing tab shows the configured prices and any separate platform events.
+Apify charges a separate \`apify-actor-start\` event at $0.00005 per GB of allocated memory (minimum one event per start). Result-event prices are listed separately.
 
 | Event Name | FREE Tier | BRONZE | SILVER | GOLD | When Charged |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -373,7 +407,7 @@ This Actor natively exposes a **Streamable HTTP MCP Server** at \`/mcp\`:
   "mcpServers": {
     "${options.slug}": {
       "type": "streamable-http",
-      "url": "https://<YOUR-USERNAME>--${options.slug}.apify.actor/mcp",
+      "url": "https://<ACTOR-OWNER-USERNAME>--${options.slug}.apify.actor/mcp",
       "headers": {
         "Authorization": "Bearer <YOUR_APIFY_API_TOKEN>"
       }

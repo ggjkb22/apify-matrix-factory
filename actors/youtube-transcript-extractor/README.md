@@ -15,6 +15,20 @@ Click **Start** right away using the pre-filled YouTube URLs, or paste hundreds 
 | `fallbackToAnyLanguage` | `boolean` | `true` | Automatically fall back to primary track if `preferredLanguage` is absent |
 | `translateToLanguage` | `string` | *(optional)* | Auto-translate translatable subtitle tracks into target ISO code |
 | `includeSegments` | `boolean` | `true` | Include millisecond-level `segments` array alongside merged `fullText` |
+| `maxTotalChargeUsd` | `number` | *(optional)* | Hard USD spend cap; stops cleanly once reached |
+
+### Example Input JSON
+
+```json
+{
+  "videoUrls": [
+    "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+  ],
+  "preferredLanguage": "en",
+  "fallbackToAnyLanguage": true,
+  "includeSegments": true
+}
+```
 
 ---
 
@@ -83,7 +97,7 @@ Let your AI assistant read full spoken transcripts of any YouTube video or Short
   "mcpServers": {
     "youtube-transcript": {
       "type": "streamable-http",
-      "url": "https://<YOUR-APIFY-USERNAME>--youtube-transcript-extractor.apify.actor/mcp",
+      "url": "https://furry-mead--youtube-transcript-extractor.apify.actor/mcp",
       "headers": {
         "Authorization": "Bearer <YOUR_APIFY_API_TOKEN>"
       }
@@ -100,7 +114,7 @@ Let your AI assistant read full spoken transcripts of any YouTube video or Short
 ## 5. FAQ
 
 - **Am I billed if a YouTube video has no subtitles or is private?**
-  No transcript event is charged. `BillingGuard` blocks `video-transcribed` charges unless `fullText` and `segments` are verified non-empty.
+  No transcript event is charged. `BillingGuard` blocks `video-transcribed` charges unless `fullText` and `segmentCount` are verified non-empty.
 - **Does this work on YouTube Shorts (`youtube.com/shorts/...`)?**
   **Yes!** Shorts links, `youtu.be` links, `/live/` streams with captions, and raw 11-character IDs are all supported natively.
 - **Why is it so fast compared to browser-based scrapers?**

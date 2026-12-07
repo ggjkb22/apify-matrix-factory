@@ -22,19 +22,19 @@ export interface MarkdownPageRecord {
 
 function decodeHtmlEntities(s: string): string {
   return s
-    .replace(/&amp;/g, '&')
     .replace(/&quot;/g, '"')
-    .replace(/&#39;|&apos;|&#x27;/g, "'")
+    .replace(/&#39;|&apos;|&#x27;/gi, "'")
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&nbsp;/g, ' ')
     .replace(/&mdash;/g, '—')
     .replace(/&ndash;/g, '–')
     .replace(/&hellip;/g, '…')
-    .replace(/&#(\d+);/g, (_, code) => {
-      const n = Number(code);
-      return Number.isFinite(n) ? String.fromCharCode(n) : '';
-    });
+    .replace(/&#(?:x([0-9a-f]+)|(\d+));/gi, (_, hex: string, code: string) => {
+      const n = hex ? parseInt(hex, 16) : Number(code);
+      return n > 0 && n <= 0x10ffff && (n < 0xd800 || n > 0xdfff) ? String.fromCodePoint(n) : '';
+    })
+    .replace(/&amp;/g, '&');
 }
 
 function stripInlineTags(html: string): string {
@@ -75,16 +75,22 @@ function selectPrimaryContentHtml(html: string): string {
  * Zero-dependency semantic HTML -> LLM-ready clean Markdown converter.
  * Strips nav/footer/aside/script/style boilerplate and preserves headings, code fences, lists, quotes, and links.
  */
-export function htmlToCleanMarkdown(rawHtml: string, baseUrl: string): {
+export function htmlToCleanMarkdown(
+  rawHtml: string,
+  baseUrl: string,
+  includeLinks = true,
+): {
   markdown: string;
   headings: string[];
 } {
   let content = selectPrimaryContentHtml(rawHtml);
 
-  // Strip noisy non-content containers
+  // Strip embedded media/code noise first, then layout containers using \1 backreference
+  // so an inline <svg> inside <nav> or <footer> never terminates the <nav>/<footer> match prematurely!
   content = content
     .replace(/<!--[\s\S]*?-->/g, ' ')
-    .replace(/<(?:script|style|noscript|svg|canvas|iframe|template|nav|footer|aside|form)\b[^>]*>[\s\S]*?<\/(?:script|style|noscript|svg|canvas|iframe|template|nav|footer|aside|form)>/gi, '\n')
+    .replace(/<(script|style|noscript|svg|canvas|iframe|template)\b[^>]*>[\s\S]*?<\/\1>/gi, '\n')
+    .replace(/<(nav|footer|aside|form)\b[^>]*>[\s\S]*?<\/\1>/gi, '\n')
     .replace(/<header\b[^>]*>[\s\S]*?<\/header>/gi, (block) => {
       // Keep <header> if it holds the article's primary <h1>, otherwise drop site navbar header
       return /<h1\b/i.test(block) ? block : '\n';
@@ -97,7 +103,9 @@ export function htmlToCleanMarkdown(rawHtml: string, baseUrl: string): {
     (_, codeAttrs = '', codeInner = '') => {
       const langMatch = String(codeAttrs).match(/language-([a-z0-9_+-]+)/i);
       const lang = langMatch?.[1] ?? '';
-      const cleanCode = decodeHtmlEntities(String(codeInner).replace(/<[^>]+>/g, '')).trimEnd();
+      const cleanCode = decodeHtmlEntities(
+        String(codeInner).replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]+>/g, ''),
+      ).trimEnd();
       const idx = codeBlocks.length;
       codeBlocks.push(`\n\n\`\`\`${lang}\n${cleanCode}\n\`\`\`\n\n`);
       return `\n__CODE_BLOCK_${idx}__\n`;
@@ -132,7 +140,7 @@ export function htmlToCleanMarkdown(rawHtml: string, baseUrl: string): {
       const href = (qHref || uHref || '').trim();
       const label = stripInlineTags(inner);
       if (!label) return '';
-      if (!href || /^(?:javascript|mailto|tel):/i.test(href)) return label;
+      if (!includeLinks || !href || /^(?:javascript|mailto|tel):/i.test(href)) return label;
       try {
         const abs = new URL(href, baseUrl).toString();
         return `[${label}](${abs})`;
@@ -141,7 +149,7 @@ export function htmlToCleanMarkdown(rawHtml: string, baseUrl: string): {
       }
     });
 
-  // Blockquotes, list items, table rows, paragraphs, line breaks
+  // Blockquotes, list items, GFM tables, paragraphs, line breaks
   content = content
     .replace(/<blockquote\b[^>]*>([\s\S]*?)<\/blockquote>/gi, (_, inner) => {
       const t = stripInlineTags(inner);
@@ -151,9 +159,25 @@ export function htmlToCleanMarkdown(rawHtml: string, baseUrl: string): {
       const t = stripInlineTags(inner);
       return t ? `\n- ${t}` : '';
     })
+    .replace(/<table\b[^>]*>([\s\S]*?)<\/table>/gi, (_, tableInner) => {
+      const rows = Array.from(String(tableInner).matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi))
+        .map((rm) =>
+          Array.from(String(rm[1] ?? '').matchAll(/<t[hd]\b[^>]*>([\s\S]*?)<\/t[hd]>/gi)).map((cm) =>
+            stripInlineTags(cm[1] ?? '').replace(/\|/g, '\\|'),
+          ),
+        )
+        .filter((cells) => cells.length > 0);
+      if (rows.length === 0) return '\n';
+      const colCount = Math.max(...rows.map((r) => r.length));
+      const padRow = (r: string[]) =>
+        `| ${Array.from({ length: colCount }, (__, idx) => r[idx] ?? '').join(' | ')} |`;
+      const sep = `| ${Array.from({ length: colCount }, () => '---').join(' | ')} |`;
+      const lines = [padRow(rows[0]!), sep, ...rows.slice(1).map(padRow)];
+      return `\n\n${lines.join('\n')}\n\n`;
+    })
     .replace(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi, (_, inner) => {
       const cells = Array.from(String(inner).matchAll(/<t[hd]\b[^>]*>([\s\S]*?)<\/t[hd]>/gi)).map(
-        (m) => stripInlineTags(m[1] ?? ''),
+        (m) => stripInlineTags(m[1] ?? '').replace(/\|/g, '\\|'),
       );
       return cells.length > 0 ? `\n| ${cells.join(' | ')} |` : '\n';
     })
@@ -193,11 +217,13 @@ export function extractLinksFromHtml(html: string, baseUrl: string, limit = 100)
   return Array.from(found);
 }
 
+const SITEMAP_LOC_RE = /<loc>\s*(?:<!\[CDATA\[\s*)?(https?:\/\/[^\s<\]]+)(?:\s*\]\]>)?\s*<\/loc>/gi;
+
 export function parseSitemapXmlUrls(xml: string, limit = 200): string[] {
   const urls = new Set<string>();
-  for (const m of xml.matchAll(/<loc>\s*(https?:\/\/[^<\s]+)\s*<\/loc>/gi)) {
+  for (const m of xml.matchAll(SITEMAP_LOC_RE)) {
     const url = decodeHtmlEntities(m[1] ?? '').trim();
-    if (url && !/\.(?:xml|gz|jpg|jpeg|png|webp|gif|pdf|zip)(?:[?#]|$)/i.test(url)) {
+    if (url && !/\.(?:xml|gz|jpg|jpeg|png|webp|gif|svg|avif|pdf|zip)(?:[?#]|$)/i.test(url)) {
       urls.add(url);
       if (urls.size >= limit) break;
     }
@@ -208,6 +234,7 @@ export function parseSitemapXmlUrls(xml: string, limit = 200): string[] {
 export async function discoverSitemapPages(
   http: HttpEngine, seed: string, limit: number, isAborting: () => boolean,
 ): Promise<string[]> {
+  const seedBaseDomain = new URL(seed).hostname.replace(/^www\./i, '').toLowerCase();
   const pending = new Set([seed]);
   const pages = new Set<string>();
   // Bound index traversal independently of the output limit, including cyclic and empty indexes.
@@ -223,12 +250,25 @@ export async function discoverSitemapPages(
     }
     if (res.statusCode !== 200) continue;
     if (/<sitemapindex\b/i.test(res.text)) {
-      for (const m of res.text.matchAll(/<loc>\s*(https?:\/\/[^<\s]+)\s*<\/loc>/gi)) {
+      for (const m of res.text.matchAll(SITEMAP_LOC_RE)) {
         if (pending.size >= 32) break;
-        pending.add(decodeHtmlEntities(m[1]!));
+        const childUrl = decodeHtmlEntities(m[1]!).trim();
+        if (/\.gz(?:[?#]|$)/i.test(childUrl)) continue;
+        try {
+          if (new URL(childUrl).hostname.replace(/^www\./i, '').toLowerCase() === seedBaseDomain) {
+            pending.add(childUrl);
+          }
+        } catch {
+          // Ignore malformed child sitemap URL
+        }
       }
     } else {
       for (const page of parseSitemapXmlUrls(res.text, limit)) {
+        try {
+          if (new URL(page).hostname.replace(/^www\./i, '').toLowerCase() !== seedBaseDomain) continue;
+        } catch {
+          continue;
+        }
         pages.add(page);
         if (pages.size === limit) break;
       }
@@ -314,7 +354,7 @@ export async function extractMarkdownPage(
     const langMatch = html.match(/<html[^>]+lang=["']([a-zA-Z-]{2,12})["']/i);
     language = langMatch?.[1] ?? null;
 
-    const converted = htmlToCleanMarkdown(html, finalUrl);
+    const converted = htmlToCleanMarkdown(html, finalUrl, params.includeLinks);
     markdown = converted.markdown;
     headings = converted.headings;
     if (params.includeLinks) {

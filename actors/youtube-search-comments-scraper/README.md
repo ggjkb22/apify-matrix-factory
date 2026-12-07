@@ -8,12 +8,12 @@ Ideal for content research, audience pain-point mining, brand sentiment monitori
 
 ## 1. Input Configuration
 
-Click **Start** right away using the pre-filled query and video URL, or pass your own keywords and target videos:
+Click **Start** right away using the pre-filled search query (`"AI agents tutorial"`), or pass your own keywords and target video URLs:
 
 | Input Field | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `searchQueries` | `string[]` | `["AI agents tutorial"]` | YouTube search keywords to discover matching videos |
-| `videoUrls` | `string[]` | `["https://www.youtube.com/watch?v=dQw4w9WgXcQ"]` | YouTube watch URLs, Shorts URLs, or 11-character video IDs for comment extraction |
+| `videoUrls` | `string[]` | `[]` | YouTube watch URLs, Shorts URLs, or 11-character video IDs for comment extraction |
 | `maxVideosPerQuery` | `integer` | `10` | Maximum video search results returned per keyword query |
 | `maxCommentsPerVideo` | `integer` | `15` | Maximum top-level viewer comments extracted per video |
 | `country` | `string` | `"US"` | 2-letter region code (`US`, `GB`, `DE`, `JP`, `CA`...) |
@@ -40,14 +40,19 @@ Click **Start** right away using the pre-filled query and video URL, or pass you
 ```json
 {
   "recordType": "video",
+  "query": "AI agents tutorial",
   "videoId": "dQw4w9WgXcQ",
   "title": "Build Production AI Agents in 15 Minutes",
   "channelName": "AI Builder Lab",
+  "channelId": "UCuAXFkgsw1L7xaCfnd5JJOw",
+  "channelUrl": "https://www.youtube.com/channel/UCuAXFkgsw1L7xaCfnd5JJOw",
   "viewCountText": "142,300 views",
-  "text": null,
-  "likeCountText": null,
   "publishedTimeText": "2 weeks ago",
-  "videoUrl": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+  "durationText": "15:24",
+  "descriptionSnippet": "Step-by-step walkthrough building MCP tool-calling AI agents.",
+  "thumbnailUrl": "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
+  "videoUrl": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+  "scrapedAt": "2026-12-01T12:00:00.000Z"
 }
 ```
 
@@ -55,13 +60,15 @@ Click **Start** right away using the pre-filled query and video URL, or pass you
 {
   "recordType": "comment",
   "videoId": "dQw4w9WgXcQ",
-  "title": "Rick Astley - Never Gonna Give You Up",
+  "commentId": "UgzX9abc123def456",
   "channelName": "@viewer_handle",
-  "viewCountText": null,
+  "authorChannelId": "UC9x0AN7BWHpCDHSm9NiJFJQ",
   "text": "The step-by-step walkthrough at 4:20 saved us hours!",
-  "likeCountText": "1.2K",
   "publishedTimeText": "3 days ago",
-  "videoUrl": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+  "likeCountText": "1.2K",
+  "replyCount": 14,
+  "videoUrl": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+  "scrapedAt": "2026-12-01T12:00:02.000Z"
 }
 ```
 

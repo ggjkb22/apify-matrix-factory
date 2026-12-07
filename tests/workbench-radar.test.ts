@@ -42,13 +42,36 @@ describe('工作台的云端操作', () => {
     expect(files[1]).toMatchObject({ format: 'BASE64', content: '+v4=' });
   });
 
+  it('skips destructive top-level PUT /acts/:id by default and preserves version envVars', async () => {
+    http
+      .mockResolvedValueOnce(reply(200, { data: { id: 'act_1' } }))
+      .mockResolvedValueOnce(reply(200, { data: { envVars: [{ name: 'KEEP_ME', value: '1' }] } }))
+      .mockResolvedValueOnce(reply(200, { data: {} }))
+      .mockResolvedValueOnce(reply(201, { data: { id: 'bld_1', status: 'READY' } }));
+
+    const res = await deployActorToApifyCloud({
+      username: 'furry_mead', slug: 'demo', token: 'test', title: 'Demo', description: '', actorDir: dir,
+    });
+    expect(res.mcpUrl).toBe('https://furry-mead--demo.apify.actor/mcp');
+    expect(http).toHaveBeenCalledTimes(4);
+    expect(http.mock.calls.map(([c]) => `${(c as any).method} ${(c as any).url}`)).toEqual([
+      'GET https://api.apify.com/v2/acts/furry_mead~demo',
+      'GET https://api.apify.com/v2/acts/act_1/versions/1.0',
+      'PUT https://api.apify.com/v2/acts/act_1/versions/1.0',
+      'POST https://api.apify.com/v2/acts/act_1/builds',
+    ]);
+    const putCall = http.mock.calls[2]?.[0] as Record<string, any> | undefined;
+    const putBody = JSON.parse(String(putCall?.body ?? '{}'));
+    expect(putBody.envVars).toEqual([{ name: 'KEEP_ME', value: '1' }]);
+  });
+
   it.each([
-    { phase: 'metadata', statuses: [200, 403] },
-    { phase: 'version lookup', statuses: [200, 200, 503] },
-  ])('stops after a failed $phase response', async ({ statuses }) => {
+    { phase: 'explicit syncMetadata', syncMetadata: true, statuses: [200, 403] },
+    { phase: 'version lookup', syncMetadata: false, statuses: [200, 503] },
+  ])('stops after a failed $phase response', async ({ syncMetadata, statuses }) => {
     for (const status of statuses) http.mockResolvedValueOnce(reply(status, { data: { id: 'example' } }));
     await expect(deployActorToApifyCloud({
-      username: 'test', slug: 'demo', token: 'test', title: 'Demo', description: '', actorDir: dir,
+      username: 'test', slug: 'demo', token: 'test', title: 'Demo', description: '', syncMetadata, actorDir: dir,
     })).rejects.toThrow(/HTTP/);
     expect(http).toHaveBeenCalledTimes(statuses.length);
     expect(http).not.toHaveBeenCalledWith(expect.objectContaining({ method: 'POST' }));
@@ -97,13 +120,25 @@ describe('工作台本地 API', () => {
     const foreign = await fetch(`${origin}/api/status`, { headers: { origin: 'https://example.org' } });
     expect(foreign.status).toBe(403);
   });
-  it('rejects malformed build instructions and unknown debugger targets', async () => {
+  it('rejects malformed build instructions, invalid proxy schemes, form CSRF, and bad build IDs', async () => {
     const invalid = await fetch(`${origin}/api/factory/build-all`, { method: 'POST', body: '[' });
     expect(invalid.status).toBe(400);
     const unknown = await fetch(`${origin}/api/playground/mcp-call`, {
       method: 'POST', body: JSON.stringify({ actorSlug: 'unknown', method: 'tools/list' }),
     });
     expect(unknown.status).toBe(400);
+    const badProxy = await fetch(`${origin}/api/settings/proxy`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ proxyUrl: 'ftp://127.0.0.1:21' }),
+    });
+    expect(badProxy.status).toBe(400);
+    const formCsrf = await fetch(`${origin}/api/apify/logout`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: 'a=1',
+    });
+    expect(formCsrf.status).toBe(415);
   });
 });
 
@@ -144,12 +179,14 @@ describe('选品雷达的数据口径', () => {
       progress.mockRestore();
     }
   });
-  it('excludes duplicate page entries and unrelated search and portfolio results', () => {
-    const other = { ...actor, id: '2', name: 'calendar', title: 'Calendar', username: 'other' };
+  it('excludes duplicate page entries, TLD stopwords, and unrelated search and portfolio results', () => {
+    const other = { ...actor, id: '2', name: 'calendar', title: 'Calendar', username: 'other', description: 'https://apollo.com scraper' };
+    const booking = { id: '3', username: 'dev', name: 'booking-scraper', title: 'Booking Hotel Scraper', stats: { totalUsers30Days: 900 } };
     const sample = [actor, actor, other];
     const niche = analyzeNicheDemand('email', sample, 3);
     expect(niche.top5Users30dSum).toBe(2000);
     expect(niche.verdict).toContain('0/1');
+    expect(analyzeNicheDemand('booking.com scraper', [other, booking], 2).topActors.map((a) => a.fullName)).toEqual(['dev/booking-scraper']);
     expect(analyzeCreatorPortfolio('dev', sample)).toMatchObject({ totalActors: 1, totalUsers30d: 2000 });
   });
   it('keeps startup events out of per-result prices and validates scan options', () => {

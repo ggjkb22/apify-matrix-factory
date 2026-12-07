@@ -42,8 +42,10 @@ function runBaselineSanityCheck(item, requiredFields) {
   for (const field of ["pageTitle", "html", "rawHtml", "errorMessage", "blockReason"]) {
     const val = record[field];
     if (typeof val === "string" && val.length > 0) {
+      const trimmedVal = val.trim();
       for (const pattern of ANTI_BOT_OR_ERROR_PATTERNS) {
-        if (pattern.test(val)) {
+        const matched = field === "pageTitle" ? trimmedVal.search(pattern) === 0 : pattern.test(trimmedVal);
+        if (matched) {
           return {
             valid: false,
             reason: `Detected anti-bot/error page signature in "${field}" (${pattern.source})`
@@ -171,6 +173,32 @@ var BillingGuard = class {
   }
   isBudgetExhausted() {
     return this.budgetExhausted;
+  }
+  estimateMaxAffordableItems(eventName, countsAsDatasetItem = true) {
+    if (!Object.hasOwn(this.events, eventName) || this.exhaustedEvents.has(eventName)) {
+      return 0;
+    }
+    let cap = Infinity;
+    if (countsAsDatasetItem && this.maxPaidDatasetItems !== void 0) {
+      cap = Math.min(cap, Math.max(0, Math.floor(this.maxPaidDatasetItems - this.totalDatasetItemsCharged)));
+    }
+    const spec = this.events[eventName];
+    if (this.maxTotalChargeUsd !== void 0) {
+      const remaining = this.maxTotalChargeUsd - this.getGrossRevenueUsd();
+      if (remaining < 0) return 0;
+      if (spec.priceUsd > 0) {
+        cap = Math.min(cap, Math.max(0, Math.floor((remaining + Number.EPSILON) / spec.priceUsd)));
+      } else if (this.maxTotalChargeUsd === 0) {
+        return 0;
+      }
+    }
+    if (!this.simulationMode && !this.chargeAdapter) {
+      const manager = Actor.getChargingManager();
+      if (!manager.isMultiTenant) {
+        cap = Math.min(cap, Math.max(0, manager.calculateMaxEventChargeCountWithinLimit(eventName)));
+      }
+    }
+    return cap;
   }
   getGrossRevenueUsd() {
     let total = 0;
@@ -689,6 +717,7 @@ var HttpEngine = class {
     });
   }
   async executeWithRetry(options) {
+    const initialUrl = new URL(options.url);
     const maxRetries = options.maxRetries ?? this.maxRetries;
     const timeoutMs = options.timeoutMs ?? this.timeoutMs;
     let currentTier = options.proxyTier ?? this.defaultProxyTier;
@@ -758,14 +787,16 @@ var HttpEngine = class {
         }
       }
       const isGoogleFrontEnd = /(?:^|\.)(?:google\.com|youtube\.com|googleusercontent\.com|googlesyndication\.com)$/i.test(
-        new URL(options.url).hostname
+        initialUrl.hostname
       );
       const enableHttp2 = !options.publicTarget && (options.http2 ?? (!isGoogleFrontEnd && attempt === 1));
       try {
-        let origin = new URL(options.url);
+        let origin = new URL(initialUrl.href);
         for (const [key, value] of Object.entries(cleanSearchParams)) origin.searchParams.set(key, String(value));
         const localProxyUrl = getEnvProxyUrl();
-        const target = options.publicTarget ? await pinPublicTarget(origin, localProxyUrl, this.publicDnsCache) : origin;
+        const useExternalProxy = currentTier !== "direct" && Boolean(proxyUrl);
+        const pinned = options.publicTarget ? await pinPublicTarget(origin, localProxyUrl, this.publicDnsCache) : origin;
+        const target = options.publicTarget && useExternalProxy ? origin : pinned;
         if (options.publicTarget) {
           for (const k of Object.keys(headers)) {
             if (k.toLowerCase() === "host") delete headers[k];
@@ -781,7 +812,10 @@ var HttpEngine = class {
           ...bodyPayload !== void 0 ? { body: bodyPayload } : {},
           ...proxyUrl ? { proxyUrl } : {},
           http2: enableHttp2,
-          https: { rejectUnauthorized: true, ...options.publicTarget ? { serverName: tlsName(origin) } : {} },
+          https: {
+            rejectUnauthorized: true,
+            ...options.publicTarget && !useExternalProxy ? { serverName: tlsName(origin) } : {}
+          },
           ...options.publicTarget ? { hooks: {
             beforeRedirect: [(async (redirect, response) => {
               const next = new URL(response.headers.location, origin);
@@ -789,9 +823,12 @@ var HttpEngine = class {
                 delete redirect.headers.authorization;
                 delete redirect.headers.cookie;
               }
-              redirect.url = await pinPublicTarget(next, localProxyUrl, this.publicDnsCache);
+              const nextPinned = await pinPublicTarget(next, localProxyUrl, this.publicDnsCache);
+              redirect.url = useExternalProxy ? next : nextPinned;
               redirect.headers.host = next.host;
-              redirect.https.serverName = tlsName(next);
+              if (!useExternalProxy) {
+                redirect.https.serverName = tlsName(next);
+              }
               origin = next;
             })]
           } } : {},
@@ -827,7 +864,9 @@ var HttpEngine = class {
           this.totalBytesDownloaded += chunk.length;
           this.estimatedProxyCostUsd += chunk.length / 1024 ** 3 * proxyRate;
           if (rawBytes > this.maxResponseBytes) {
-            throw new Error(`[CostGuard] Response exceeds ${this.maxResponseBytes} bytes`);
+            const limitErr = new Error(`[CostGuard] Response exceeds ${this.maxResponseBytes} bytes`);
+            stream.destroy(limitErr);
+            throw limitErr;
           }
           chunks.push(chunk);
         }
@@ -966,7 +1005,8 @@ function buildMcpServerInstance(definition, reqHeaders, toolCapacity, signal, op
         try {
           const httpEngine = new HttpEngine({ ...definition.httpOptions, signal });
           const headerBudgetRaw = reqHeaders["x-apify-max-total-charge-usd"];
-          const headerBudget = typeof headerBudgetRaw === "string" && Number.isFinite(Number(headerBudgetRaw)) ? Number(headerBudgetRaw) : void 0;
+          const parsedHeaderBudget = typeof headerBudgetRaw === "string" && headerBudgetRaw.trim() !== "" ? Number(headerBudgetRaw) : NaN;
+          const headerBudget = Number.isFinite(parsedHeaderBudget) && parsedHeaderBudget >= 0 ? parsedHeaderBudget : void 0;
           const requestIdRaw = reqHeaders["x-actor-request-id"];
           const requestId = typeof requestIdRaw === "string" && requestIdRaw.trim().length > 0 ? requestIdRaw.trim() : void 0;
           const billing = new BillingGuard({
@@ -1213,7 +1253,10 @@ async function runDualModeActor(definition) {
   const log = createDefaultLogger();
   if (isStandbyExecution()) {
     const handle = await startStandbyServer(definition);
+    let shuttingDown = false;
     const shutdown = async () => {
+      if (shuttingDown) return;
+      shuttingDown = true;
       log.info(`[DualModeRunner] Shutting down Standby MCP server for ${definition.name}...`);
       await handle.close().catch(() => void 0);
       await Actor3.exit();
@@ -1224,20 +1267,25 @@ async function runDualModeActor(definition) {
     return;
   }
   let aborting = false;
+  const abortController = new AbortController();
   Actor3.on("aborting", () => {
     aborting = true;
-    log.warning(`[DualModeRunner] Received aborting signal \u2014 finishing in-flight items cleanly.`);
+    abortController.abort();
+    log.warning(`[DualModeRunner] Received aborting signal \u2014 stopping in-flight requests cleanly.`);
   });
+  let httpEngine;
+  let billing;
   try {
     const rawInput = await Actor3.getInput() ?? {};
     const parsedInput = definition.inputSchema.parse(rawInput);
     const proxyConfiguration = definition.extractProxyConfig?.(parsedInput);
     const maxTotalChargeUsd = definition.extractMaxChargeUsd?.(parsedInput);
-    const httpEngine = new HttpEngine({
+    httpEngine = new HttpEngine({
       ...definition.httpOptions,
-      proxyConfiguration
+      proxyConfiguration,
+      signal: abortController.signal
     });
-    const billing = new BillingGuard({
+    billing = new BillingGuard({
       actorName: definition.name,
       events: definition.events,
       maxTotalChargeUsd,
@@ -1260,6 +1308,17 @@ async function runDualModeActor(definition) {
     });
     await Actor3.exit();
   } catch (err) {
+    if (aborting && billing && httpEngine) {
+      log.warning(`[DualModeRunner] Run aborted cleanly during execution.`);
+      const telemetry = billing.printMarginReport();
+      await Actor3.setValue("RUN_SUMMARY", {
+        ...telemetry,
+        aborted: true,
+        httpStats: httpEngine.getStats()
+      }).catch(() => void 0);
+      await Actor3.exit();
+      return;
+    }
     const message = err instanceof Error ? err.message : String(err);
     log.error(`[DualModeRunner] Batch run failed: ${message}`);
     await Actor3.fail(message);
@@ -1319,10 +1378,10 @@ function parseGoogleSuggestPayload(payload) {
 async function expandGoogleAutocomplete(http2, params) {
   const queries = buildExpandedQueries(params.seedKeyword, params.expansionMode);
   const collected = [];
-  const seen = /* @__PURE__ */ new Set();
+  const seen = params.seenSuggestions ?? /* @__PURE__ */ new Set();
   const ds = SOURCE_DS_PARAM[params.source];
   for (const item of queries) {
-    if (collected.length >= params.maxSuggestions) break;
+    if (collected.length >= params.maxSuggestions || params.shouldStop?.()) break;
     const res = await http2.getJson(
       "https://suggestqueries.google.com/complete/search",
       {
@@ -1330,6 +1389,8 @@ async function expandGoogleAutocomplete(http2, params) {
           client: "chrome",
           hl: params.language,
           gl: params.country.toLowerCase(),
+          ie: "utf-8",
+          oe: "utf-8",
           q: item.query,
           ...ds ? { ds } : {}
         },
@@ -1342,7 +1403,7 @@ async function expandGoogleAutocomplete(http2, params) {
     const suggestions = parseGoogleSuggestPayload(res.data);
     const nowIso = (/* @__PURE__ */ new Date()).toISOString();
     for (let i = 0; i < suggestions.length; i++) {
-      if (collected.length >= params.maxSuggestions) break;
+      if (collected.length >= params.maxSuggestions || params.shouldStop?.()) break;
       const suggestion = suggestions[i];
       const normKey = suggestion.toLowerCase();
       if (seen.has(normKey)) continue;
@@ -1364,12 +1425,21 @@ async function expandGoogleAutocomplete(http2, params) {
 }
 
 // src/actor-definition.ts
+var ExpansionModeSchema = z.preprocess((val) => {
+  if (typeof val === "string") {
+    const upper = val.trim().toUpperCase();
+    if (upper === "AZ") return "ALPHABET_AZ";
+    if (upper === "FULL") return "BOTH";
+    return upper;
+  }
+  return val;
+}, z.enum(["NONE", "QUESTIONS", "ALPHABET_AZ", "BOTH"]));
 var GoogleAutocompleteInputSchema = z.object({
   seedKeywords: z.array(z.string().min(1)).min(1).default(["ai agent", "shopify"]).describe("Seed SEO keywords to expand via Google Autocomplete"),
-  expansionMode: z.enum(["NONE", "QUESTIONS", "ALPHABET_AZ", "BOTH"]).default("QUESTIONS"),
+  expansionMode: ExpansionModeSchema.default("QUESTIONS"),
   source: z.enum(["web", "youtube", "news", "shopping"]).default("web"),
-  country: z.string().length(2).default("US"),
-  language: z.string().min(2).max(10).default("en"),
+  country: z.string().trim().regex(/^[a-zA-Z]{2}$/, "Must be a 2-letter ISO country code").default("US"),
+  language: z.string().trim().min(2).max(10).default("en"),
   maxSuggestionsPerSeed: z.number().int().min(1).max(500).default(30),
   maxTotalChargeUsd: z.number().positive().optional(),
   proxyConfiguration: z.object({
@@ -1402,7 +1472,18 @@ var googleAutocompleteActorDefinition = {
   extractMaxChargeUsd: (input) => input.maxTotalChargeUsd,
   runBatch: async ({ input, http: http2, billing, log, isAborting }) => {
     let totalEmitted = 0;
-    for (const seed of new Set(input.seedKeywords.map((s) => s.trim()).filter(Boolean))) {
+    let seedsProcessed = 0;
+    const seenSeeds = /* @__PURE__ */ new Set();
+    const uniqueSeeds = [];
+    for (const rawSeed of input.seedKeywords) {
+      const clean = rawSeed.trim();
+      const lower = clean.toLowerCase();
+      if (!clean || seenSeeds.has(lower)) continue;
+      seenSeeds.add(lower);
+      uniqueSeeds.push(clean);
+    }
+    const globalSeenSuggestions = /* @__PURE__ */ new Set();
+    for (const seed of uniqueSeeds) {
       if (isAborting()) break;
       const rows = await expandGoogleAutocomplete(http2, {
         seedKeyword: seed,
@@ -1410,8 +1491,11 @@ var googleAutocompleteActorDefinition = {
         source: input.source,
         country: input.country,
         language: input.language,
-        maxSuggestions: input.maxSuggestionsPerSeed
+        maxSuggestions: input.maxSuggestionsPerSeed,
+        seenSuggestions: globalSeenSuggestions,
+        shouldStop: isAborting
       });
+      seedsProcessed += 1;
       let seedCount = 0;
       for (const row of rows) {
         if (isAborting()) break;
@@ -1425,7 +1509,7 @@ var googleAutocompleteActorDefinition = {
         `[GoogleAutocomplete] Seed "${seed}" (${input.source}/${input.expansionMode}) -> pushed ${seedCount} unique keywords.`
       );
     }
-    return { seedsProcessed: input.seedKeywords.length, totalKeywordsEmitted: totalEmitted };
+    return { seedsProcessed, totalKeywordsEmitted: totalEmitted };
   },
   mcpTools: [
     defineMcpTool({
@@ -1434,9 +1518,10 @@ var googleAutocompleteActorDefinition = {
       description: "Generate deduplicated long-tail SEO keyword suggestions from Google Web, YouTube, News, or Shopping Autocomplete with optional question or A\u2013Z expansion.",
       inputShape: {
         seedKeyword: z.string().min(1).describe('Base keyword (e.g. "ai workflow")'),
-        expansionMode: z.enum(["NONE", "QUESTIONS", "ALPHABET_AZ", "BOTH"]).default("QUESTIONS"),
+        expansionMode: ExpansionModeSchema.default("QUESTIONS"),
         source: z.enum(["web", "youtube", "news", "shopping"]).default("web"),
-        country: z.string().length(2).default("US"),
+        country: z.string().trim().regex(/^[a-zA-Z]{2}$/, "Must be a 2-letter ISO country code").default("US"),
+        language: z.string().trim().min(2).max(10).default("en"),
         maxSuggestions: z.number().int().min(1).max(100).default(25)
       },
       handler: async ({ args, http: http2 }) => {
@@ -1445,13 +1530,13 @@ var googleAutocompleteActorDefinition = {
           expansionMode: args.expansionMode,
           source: args.source,
           country: args.country,
-          language: "en",
+          language: args.language,
           maxSuggestions: args.maxSuggestions
         });
         return {
           items: rows,
           chargeEventName: "keyword-expanded",
-          summaryText: `Expanded ${rows.length} unique ${args.source} autocomplete keywords for "${args.seedKeyword}" (${args.country}).`
+          summaryText: `Expanded ${rows.length} unique ${args.source} autocomplete keywords for "${args.seedKeyword}" (${args.country.toUpperCase()}/${args.language}).`
         };
       }
     })

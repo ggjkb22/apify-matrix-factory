@@ -22,7 +22,7 @@ apify-matrix-factory/
 │   ├── apple-app-store-scraper/            # Apple App Store Metadata, ASO & Reviews (with Sentiment + Pain-Point NLP) + MCP
 │   ├── google-news-rss-scraper/            # Real-Time Google News Keyword & Brand Monitor (1h/1d/7d/30d) + MCP
 │   ├── shopify-store-products-scraper/     # Shopify Store Products, SKU Variants, Prices & Stock + MCP
-│   ├── website-contact-email-scraper/      # Company Emails, CSV Bulk Paste, JSON-LD Name, Contact Forms & 33+ Tech Stack + MCP
+│   ├── website-contact-email-scraper/      # Company Emails, CSV Bulk Paste, Cloudflare De-Obfuscation & 33+ Tech Stack + MCP
 │   ├── google-play-store-scraper/          # Google Play Android Apps & Reviews (with Sentiment + Pain-Point NLP) + MCP
 │   ├── youtube-search-comments-scraper/    # YouTube Keyword Search & Paginated Viewer Comments + MCP
 │   ├── google-autocomplete-scraper/        # Google/YouTube/News/Shopping A–Z & Question Long-Tail Keywords + MCP

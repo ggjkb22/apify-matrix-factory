@@ -6,7 +6,7 @@ Extract **live competitor Google Search, Display, Shopping & YouTube ads** direc
 
 ## 1. What Goes In (Input)
 
-Click **Start** immediately with the pre-filled sample (`shopify.com`, `monday.com`), or pass your own targets:
+Click **Start** immediately with the pre-filled sample (`shopify.com`), or pass your own targets:
 
 | Input Field | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
@@ -17,6 +17,19 @@ Click **Start** immediately with the pre-filled sample (`shopify.com`, `monday.c
 | `adFormat` | `enum` | `"ALL"` | `"ALL"`, `"TEXT"`, `"IMAGE"`, or `"VIDEO"` |
 | `maxAdsPerTarget` | `integer` | `15` | Max verified creatives per domain/advertiser (`1`–`2000`) |
 | `enrichDetails` | `boolean` | `false` | Also extract ad headline, copy, YouTube ad video ID, and regional impression breakdown |
+| `maxTotalChargeUsd` | `number` | *(optional)* | Hard USD spend cap; stops cleanly once reached |
+
+### Example Input JSON
+
+```json
+{
+  "domains": ["shopify.com", "monday.com"],
+  "region": "US",
+  "adFormat": "ALL",
+  "maxAdsPerTarget": 15,
+  "enrichDetails": false
+}
+```
 
 ---
 
@@ -88,7 +101,7 @@ Add this Actor directly to **Claude Desktop**, **Cursor**, **Windsurf**, or **n8
   "mcpServers": {
     "google-ads-transparency": {
       "type": "streamable-http",
-      "url": "https://<YOUR-APIFY-USERNAME>--google-ads-transparency-scraper.apify.actor/mcp",
+      "url": "https://furry-mead--google-ads-transparency-scraper.apify.actor/mcp",
       "headers": {
         "Authorization": "Bearer <YOUR_APIFY_API_TOKEN>"
       }
@@ -105,7 +118,7 @@ Add this Actor directly to **Claude Desktop**, **Cursor**, **Windsurf**, or **n8
 ## 5. FAQ
 
 - **Does this require Google login cookies or expensive residential proxies?**
-  No. It talks directly to Google Ads Transparency Center's public RPC endpoints over HTTP/2 (~1–2 KB per ad).
+  No. It talks directly to Google Ads Transparency Center's public RPC endpoints over pure HTTPS (~1–2 KB per ad).
 - **What if an advertiser has no active ads in the selected country?**
   No ad event is charged for an empty result.
 - **How do I uncover hidden YouTube unlisted ad videos?**

@@ -218,4 +218,51 @@ describe('BillingGuard — Anti-Empty Sanity Check, Budget Caps & Margin Telemet
     }
     expect((await guard.charge({ eventName: 'item' })).charged).toBe(false);
   });
+
+  it('allows legitimate article titles mentioning 403 Forbidden mid-sentence while blocking WAF challenge titles', async () => {
+    const events = {
+      'page-extracted': {
+        priceUsd: 0.0015,
+        title: 'Page Extracted',
+        requiredFields: ['url', 'pageTitle'],
+      },
+    };
+    const guard = new BillingGuard({
+      actorName: 'markdown-test',
+      simulationMode: true,
+      events,
+      pushDataAdapter: async () => {},
+    });
+
+    const wafBlocked = await guard.chargeAndPush(
+      { url: 'https://example.com', pageTitle: '403 Forbidden' },
+      { eventName: 'page-extracted' },
+    );
+    expect(wafBlocked.pushed).toBe(false);
+
+    const legitArticle = await guard.chargeAndPush(
+      { url: 'https://docs.example.com/nginx', pageTitle: 'How to troubleshoot 403 Forbidden and Rate Limit Exceeded in Nginx' },
+      { eventName: 'page-extracted' },
+    );
+    expect(legitArticle.pushed).toBe(true);
+  });
+
+  it('computes estimateMaxAffordableItems accurately from remaining USD and dataset caps', async () => {
+    const guard = new BillingGuard({
+      actorName: 'budget-estimator',
+      simulationMode: true,
+      maxTotalChargeUsd: 0.005,
+      maxPaidDatasetItems: 2,
+      events: {
+        ad: { priceUsd: 0.002, title: 'Ad' },
+        detail: { priceUsd: 0.003, title: 'Detail' },
+      },
+      pushDataAdapter: async () => {},
+    });
+
+    expect(guard.estimateMaxAffordableItems('ad')).toBe(2);
+    await guard.chargeAndPush({ id: 1 }, { eventName: 'ad' });
+    expect(guard.estimateMaxAffordableItems('ad')).toBe(1);
+    expect(guard.estimateMaxAffordableItems('detail', false)).toBe(1);
+  });
 });

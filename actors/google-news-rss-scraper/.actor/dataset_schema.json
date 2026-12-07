@@ -3,29 +3,106 @@
   "fields": {
     "type": "object",
     "properties": {
-      "query": { "type": "string", "title": "Query" },
-      "headline": { "type": "string", "title": "Headline" },
-      "publisher": { "type": "string", "title": "Publisher" },
-      "publishedAt": { "type": ["string", "null"], "title": "Published At" },
-      "country": { "type": "string", "title": "Country" },
-      "googleNewsUrl": { "type": "string", "title": "Article Link" }
+      "query": {
+        "type": "string",
+        "title": "Query"
+      },
+      "headline": {
+        "type": "string",
+        "title": "Headline"
+      },
+      "publisher": {
+        "type": "string",
+        "title": "Publisher"
+      },
+      "publishedAt": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "Published At"
+      },
+      "country": {
+        "type": "string",
+        "title": "Country"
+      },
+      "googleNewsUrl": {
+        "type": "string",
+        "title": "Article Link"
+      },
+      "guid": {
+        "type": "string",
+        "title": "Article GUID"
+      },
+      "title": {
+        "type": "string",
+        "title": "Raw Title"
+      },
+      "publisherUrl": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "Publisher URL"
+      },
+      "timeWindow": {
+        "type": "string",
+        "title": "Time Window"
+      },
+      "language": {
+        "type": "string",
+        "title": "Language"
+      },
+      "summary": {
+        "type": "string",
+        "title": "Summary"
+      },
+      "scrapedAt": {
+        "type": "string",
+        "title": "Scraped At"
+      }
     }
   },
   "views": {
     "overview": {
       "title": "News Articles",
       "transformation": {
-        "fields": ["query", "headline", "publisher", "publishedAt", "country", "googleNewsUrl"]
+        "fields": [
+          "query",
+          "headline",
+          "publisher",
+          "publishedAt",
+          "country",
+          "googleNewsUrl"
+        ]
       },
       "display": {
         "component": "table",
         "properties": {
-          "query": { "label": "Topic", "format": "text" },
-          "headline": { "label": "Headline", "format": "text" },
-          "publisher": { "label": "Publisher", "format": "text" },
-          "publishedAt": { "label": "Published", "format": "date" },
-          "country": { "label": "Edition", "format": "text" },
-          "googleNewsUrl": { "label": "Link", "format": "link" }
+          "query": {
+            "label": "Topic",
+            "format": "text"
+          },
+          "headline": {
+            "label": "Headline",
+            "format": "text"
+          },
+          "publisher": {
+            "label": "Publisher",
+            "format": "text"
+          },
+          "publishedAt": {
+            "label": "Published",
+            "format": "date"
+          },
+          "country": {
+            "label": "Edition",
+            "format": "text"
+          },
+          "googleNewsUrl": {
+            "label": "Link",
+            "format": "link"
+          }
         }
       }
     }

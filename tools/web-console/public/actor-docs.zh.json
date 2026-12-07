@@ -3,10 +3,10 @@
     "zhName": "苹果 App Store 应用详情与用户差评采集器",
     "category": "应用市场 · ASO 增长",
     "summary": "批量采集全球 175+ 国家/地区苹果 App Store 的 iOS 应用详情、ASO 关键词搜索结果及 1~5 星真实用户评论，原生支持 /mcp 供 AI 实时调研。",
-    "inputs": "App Store 链接或数字 App ID（如 389801252）、ASO 搜索关键词、国家代码（us/jp/cn 等）、可选星级上限（如 maxRating=3 专抓 1~3 星差评）",
-    "outputs": "应用基础资料（开发者、分类、价格、评分/评分数、版本、更新日志、包体大小）以及每条评论的星级、标题、正文、对应版本与时间",
+    "inputs": "App Store 链接或数字 App ID（如 389801252）、ASO 搜索关键词、国家代码（us/jp/cn 等）、星级过滤（minRating/maxRating）及是否仅抓含产品痛点差评（onlyWithPainPoints）",
+    "outputs": "应用基础资料（开发者、分类、价格、评分/评分数、版本、更新日志、包体大小）以及每条评论的星级、情绪极性分（sentimentScore）、10 类痛点标签（painPointTags）、标题、正文与时间",
     "useCases": "出海 App/独立开发者挖掘竞品 1~3 星差评痛点、ASO 团队追踪关键词排名与版本口碑、产品调研 AI Agent",
-    "highlights": "覆盖 175+ 国家商店 · 支持只抓 1~3 星差评 · 纯 HTTP 免登录 · 空结果免结果费",
+    "highlights": "MZStore 深层分页突破 500 条限制 · 自动标注 10 类痛点 NLP · 纯 HTTP 免登录 · 空结果免结果费",
     "mcpTool": "search_app_store_and_reviews"
   },
   "google-ads-transparency-scraper": {
@@ -53,18 +53,18 @@
     "zhName": "企业网站邮箱、电话、社媒与技术栈提取器",
     "category": "B2B 拓客 · 线索清洗",
     "summary": "输入任意企业域名清单，自动巡航首页及 /contact、/about、/imprint 子页，提取去噪后的商业邮箱、电话、LinkedIn/X/Instagram 等全社媒链接并识别建站技术栈。",
-    "inputs": "企业域名或网址列表（如 apify.com、shopify.com）、单域名最大巡航子页数（默认 3 页）",
-    "outputs": "主联系邮箱（自动优先排序 hello/sales/contact）、全部去噪邮箱、电话、8 大主流社媒主页链接及 Shopify/WordPress/HubSpot/Stripe 等技术栈标签",
+    "inputs": "企业域名网址列表（urls）或直接粘贴 CSV/多行文本（bulkDomainsText 自动合并去重）、单域名最大巡航子页数（默认 3 页）",
+    "outputs": "企业名、主联系邮箱（自动优先排序 hello/sales/contact 并解密 Cloudflare data-cfemail）、全部去噪邮箱、电话、联系表单链接、8 大社媒主页及 33+ 建站技术栈标签",
     "useCases": "Google Maps 商家线索二次补全邮箱、海外 B2B 外贸冷邮件获客、SaaS 竞品客户技术栈筛选、AI SDR 拓客代理",
-    "highlights": "纯 HTTP 零浏览器 · 无单一平台封禁风险 · 自动过滤图片/假邮箱 · 死链免结果费",
+    "highlights": "支持 Cloudflare 加密邮箱还原 · 33+ 技术栈精准指纹 · 自动过滤图片/假邮箱 · 死链免结果费",
     "mcpTool": "extract_website_contacts"
   },
   "google-play-store-scraper": {
     "zhName": "Google Play 安卓应用与用户差评采集器",
     "category": "应用市场 · 安卓 ASO",
     "summary": "纯 HTTP 直连 Google Play 底层接口，提取安卓应用详情、安装量、评分、ASO 关键词搜索结果以及带深度游标翻页的 1~5 星用户评论与开发者回复。",
-    "inputs": "Google Play 应用链接或包名（如 com.instagram.android）、可选 ASO 搜索词、国家/语言代码、星级上限过滤（如 maxRating=3 专抓 1~3 星差评）",
-    "outputs": "安卓应用资料（开发者、下载量、评分、更新日期、分类）与每条用户评论正文、星级、点赞数、应用版本及开发者官方回复",
+    "inputs": "Google Play 应用链接或包名（如 com.instagram.android）、可选 ASO 搜索词、国家/语言代码、星级区间过滤及是否仅保留痛点差评（onlyWithPainPoints）",
+    "outputs": "安卓应用资料（开发者、下载量、评分、更新日期、分类）与每条用户评论正文、星级、情绪评分、10 类痛点标签（painPointTags）、点赞数及开发者官方回复",
     "useCases": "出海 App 团队与苹果 App Store 组成双端差评洞察矩阵、竞品版本 Bug 实时监控、ASO 关键词排位追踪",
     "highlights": "纯 HTTP batchexecute 接口仅 3.8 KB/页 · 深度游标翻页最高 2,000 条 · 原生 /mcp 工具",
     "mcpTool": "scrape_google_play_and_reviews"

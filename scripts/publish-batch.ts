@@ -19,6 +19,10 @@ interface CloudActor {
   name: string;
   username: string;
   isPublic: boolean;
+  categories?: string[];
+  pictureUrl?: string | null;
+  seoTitle?: string | null;
+  seoDescription?: string | null;
   pricingInfos?: {
     pricingModel: string;
     startedAt: string;
@@ -60,6 +64,18 @@ export async function publishTarget(target: Target, username: string, dryRun: bo
   if (current?.pricingModel !== 'PAY_PER_EVENT' || !target.events.every(isPaid) || 'apify-default-dataset-item' in events) {
     throw new Error('Active pay-per-event configuration does not match the release');
   }
+  if ('categories' in actor && (!Array.isArray(actor.categories) || actor.categories.length === 0)) {
+    throw new Error('Store readiness check failed: categories is empty');
+  }
+  if ('pictureUrl' in actor && !actor.pictureUrl) {
+    throw new Error('Store readiness check failed: pictureUrl icon is missing');
+  }
+  if ('seoTitle' in actor && !actor.seoTitle?.trim()) {
+    throw new Error('Store readiness check failed: seoTitle is missing');
+  }
+  if ('seoDescription' in actor && !actor.seoDescription?.trim()) {
+    throw new Error('Store readiness check failed: seoDescription is missing');
+  }
   if (dryRun) return 'ready';
   const updated = await request('PUT', target.id);
   validateIdentity(updated, target, username);
@@ -87,7 +103,18 @@ export async function publishBatch(targets: Target[]): Promise<void> {
       throwHttpErrors: false,
       timeout: { request: 20_000 },
     });
-    if (res.statusCode !== 200) throw new Error(`Apify ${method} returned HTTP ${res.statusCode}`);
+    if (res.statusCode !== 200) {
+      let apiDetail = '';
+      try {
+        const errJson = JSON.parse(res.body) as { error?: { type?: string; message?: string } };
+        if (errJson?.error?.type || errJson?.error?.message) {
+          apiDetail = `: [${errJson.error.type ?? 'error'}] ${errJson.error.message ?? ''}`.trim();
+        }
+      } catch {
+        // ignore non-JSON error body
+      }
+      throw new Error(`Apify ${method} returned HTTP ${res.statusCode}${apiDetail}`);
+    }
     const data = JSON.parse(res.body).data;
     if (!data) throw new Error('Apify response is missing Actor data');
     return data;
@@ -97,11 +124,20 @@ export async function publishBatch(targets: Target[]): Promise<void> {
     try {
       const result = await publishTarget(target, username, dryRun, request);
       totals[result]++;
-      if (result === 'published') console.log(`[OK] Published ${target.slug} -> https://apify.com/${username}/${target.slug}`);
-      else console.log(`[${result}] ${target.slug}`);
+      if (result === 'published') {
+        console.log(`[OK] Published ${target.slug} -> https://apify.com/${username}/${target.slug}`);
+        await new Promise((r) => setTimeout(r, 350));
+      } else {
+        console.log(`[${result}] ${target.slug}`);
+      }
     } catch (error) {
       totals.failed++;
-      console.error(`[ERROR] ${target.slug}: ${error instanceof Error ? error.message : String(error)}`);
+      const msg = error instanceof Error ? error.message : String(error);
+      console.error(`[ERROR] ${target.slug}: ${msg}`);
+      if (msg.includes('more-public-actors-require-verified-owner')) {
+        console.error('[STOP] Apify requires owner verification before publishing more Actors.');
+        break;
+      }
     }
   }
   console.log(`Summary: published=${totals.published}, ready=${totals.ready}, alreadyPublic=${totals.alreadyPublic}, failed=${totals.failed}`);

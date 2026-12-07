@@ -190,8 +190,20 @@ export function parseBulkEmailsText(rawText?: string): string[] {
   if (!rawText || !rawText.trim()) return [];
   const found = new Set<string>();
   for (const m of rawText.matchAll(/[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+/gi)) {
-    const email = m[0].toLowerCase();
-    if (EMAIL_SYNTAX_RE.test(email)) found.add(email);
+    const email = m[0]
+      .replace(/^['*._]+/, '')
+      .replace(/['*._]+$/, '')
+      .toLowerCase();
+    const local = email.split('@', 1)[0] ?? '';
+    if (
+      email.length <= 254 &&
+      EMAIL_SYNTAX_RE.test(email) &&
+      !local.startsWith('.') &&
+      !local.endsWith('.') &&
+      !local.includes('..')
+    ) {
+      found.add(email);
+    }
   }
   return Array.from(found);
 }
@@ -284,68 +296,91 @@ async function queryDoh(
   return null;
 }
 
+function isDisposableDomain(domain: string): boolean {
+  if (DISPOSABLE_DOMAINS.has(domain)) return true;
+  const parts = domain.split('.');
+  for (let i = 1; i < parts.length - 1; i++) {
+    if (DISPOSABLE_DOMAINS.has(parts.slice(i).join('.'))) return true;
+  }
+  return false;
+}
+
 export async function resolveDomainDnsProfile(
   http: HttpEngine,
   domain: string,
   checkSpfDmarc: boolean,
   cache: Map<string, DomainDnsProfile>,
+  inflight?: Map<string, Promise<DomainDnsProfile>>,
 ): Promise<DomainDnsProfile> {
   const key = `${domain}|${checkSpfDmarc ? '1' : '0'}`;
   const cached = cache.get(key);
   if (cached) return cached;
 
-  const mxRes = await queryDoh(http, domain, 'MX');
-  if (!mxRes) throw new DnsLookupError(`MX lookup unavailable for ${domain}`);
-  const mxAnswers = mxRes.Answer ?? [];
-  const mxRecords = mxAnswers
-    .filter((a) => a.type === 15 && typeof a.data === 'string')
-    .map((a) => {
-      const parts = String(a.data).trim().split(/\s+/);
-      const priority = Number(parts[0]);
-      const host = (parts[1] ?? parts[0] ?? '').replace(/\.$/, '').toLowerCase();
-      return { priority, host };
-    })
-    .filter((x) => x.host.length > 0 && x.host !== '.')
-    .sort((a, b) => a.priority - b.priority);
+  const existing = inflight?.get(key);
+  if (existing) return await existing;
 
-  const mxHosts = Array.from(new Set(mxRecords.map((m) => m.host)));
-  const hasMx = mxHosts.length > 0;
-  let hasImplicitMx = false;
-  if (!hasMx && mxRes.Status === 0 && !mxAnswers.some((a) => a.type === 15)) {
-    // An absent MX RRset permits delivery to the domain itself. An explicit null MX opts out.
-    const addresses = await Promise.all([queryDoh(http, domain, 'A'), queryDoh(http, domain, 'AAAA')]);
-    hasImplicitMx = addresses.some((r) => r?.Answer?.some((a) => a.type === 1 || a.type === 28));
-    if (!hasImplicitMx && addresses.includes(null)) {
-      throw new DnsLookupError(`Address lookup unavailable for ${domain}`);
+  const task = (async (): Promise<DomainDnsProfile> => {
+    const mxRes = await queryDoh(http, domain, 'MX');
+    if (!mxRes) throw new DnsLookupError(`MX lookup unavailable for ${domain}`);
+    const mxAnswers = mxRes.Answer ?? [];
+    const mxRecords = mxAnswers
+      .filter((a) => a.type === 15 && typeof a.data === 'string')
+      .map((a) => {
+        const parts = String(a.data).trim().split(/\s+/);
+        const priority = Number(parts[0]);
+        const host = parts.length >= 2 ? (parts[1] ?? '').replace(/\.$/, '').toLowerCase() : '';
+        return { priority, host };
+      })
+      .filter((x) => Number.isFinite(x.priority) && x.host.length > 0 && x.host !== '.')
+      .sort((a, b) => a.priority - b.priority);
+
+    const mxHosts = Array.from(new Set(mxRecords.map((m) => m.host)));
+    const hasMx = mxHosts.length > 0;
+    let hasImplicitMx = false;
+    if (!hasMx && mxRes.Status === 0 && !mxAnswers.some((a) => a.type === 15)) {
+      // An absent MX RRset permits delivery to the domain itself. An explicit null MX opts out.
+      const addresses = await Promise.all([queryDoh(http, domain, 'A'), queryDoh(http, domain, 'AAAA')]);
+      hasImplicitMx = addresses.some((r) => r?.Answer?.some((a) => a.type === 1 || a.type === 28));
+      if (!hasImplicitMx && addresses.includes(null)) {
+        throw new DnsLookupError(`Address lookup unavailable for ${domain}`);
+      }
     }
+
+    let hasSpf: boolean | null = null;
+    let hasDmarc: boolean | null = null;
+
+    if (checkSpfDmarc && hasMx) {
+      const [txtRes, dmarcRes] = await Promise.all([
+        queryDoh(http, domain, 'TXT'),
+        queryDoh(http, `_dmarc.${domain}`, 'TXT'),
+      ]);
+      hasSpf = txtRes && (txtRes.Answer ?? []).some(
+        (a) => a.type === 16 && /^"?v=spf1\b/i.test(a.data ?? ''),
+      );
+      hasDmarc = dmarcRes && (dmarcRes.Answer ?? []).some(
+        (a) => a.type === 16 && /^"?v=DMARC1\b/i.test(a.data ?? ''),
+      );
+    }
+
+    const profile: DomainDnsProfile = {
+      hasMx,
+      hasImplicitMx,
+      mxHosts,
+      mailProvider: detectMailProvider(mxHosts),
+      hasSpf,
+      hasDmarc,
+    };
+    if (cache.size >= 10_000) cache.delete(cache.keys().next().value!);
+    cache.set(key, profile);
+    return profile;
+  })();
+
+  inflight?.set(key, task);
+  try {
+    return await task;
+  } finally {
+    inflight?.delete(key);
   }
-
-  let hasSpf: boolean | null = null;
-  let hasDmarc: boolean | null = null;
-
-  if (checkSpfDmarc && hasMx) {
-    const [txtRes, dmarcRes] = await Promise.all([
-      queryDoh(http, domain, 'TXT'),
-      queryDoh(http, `_dmarc.${domain}`, 'TXT'),
-    ]);
-    hasSpf = txtRes && (txtRes.Answer ?? []).some(
-      (a) => a.type === 16 && /^"?v=spf1\b/i.test(a.data ?? ''),
-    );
-    hasDmarc = dmarcRes && (dmarcRes.Answer ?? []).some(
-      (a) => a.type === 16 && /^"?v=DMARC1\b/i.test(a.data ?? ''),
-    );
-  }
-
-  const profile: DomainDnsProfile = {
-    hasMx,
-    hasImplicitMx,
-    mxHosts,
-    mailProvider: detectMailProvider(mxHosts),
-    hasSpf,
-    hasDmarc,
-  };
-  cache.set(key, profile);
-  return profile;
 }
 
 export async function verifySingleEmail(
@@ -354,6 +389,7 @@ export async function verifySingleEmail(
   options: {
     checkSpfDmarc: boolean;
     dnsCache: Map<string, DomainDnsProfile>;
+    inflightDns?: Map<string, Promise<DomainDnsProfile>>;
   },
 ): Promise<EmailVerificationRecord> {
   const email = rawEmail.trim().toLowerCase();
@@ -390,7 +426,7 @@ export async function verifySingleEmail(
 
   const typoDomain = DOMAIN_TYPO_MAP[domain] ?? null;
   const suggestedFix = typoDomain ? `${localPart}@${typoDomain}` : null;
-  const isDisposable = DISPOSABLE_DOMAINS.has(domain);
+  const isDisposable = isDisposableDomain(domain);
   const isFreeProvider = FREE_PROVIDERS.has(domain);
   const baseLocal = localPart.split('+')[0] ?? localPart;
   const isRoleAccount = ROLE_LOCALS.has(baseLocal);
@@ -400,6 +436,7 @@ export async function verifySingleEmail(
     domain,
     options.checkSpfDmarc,
     options.dnsCache,
+    options.inflightDns,
   );
 
   let status: EmailVerificationStatus;

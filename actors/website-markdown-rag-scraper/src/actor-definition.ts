@@ -84,7 +84,9 @@ export const websiteMarkdownRagActorDefinition: DualModeActorDefinition<
       if (/\.xml$/i.test(parsed.pathname)) {
         sitemaps.add(parsed.href);
       } else {
-        enqueue(parsed.href);
+        if (enqueue(parsed.href)) {
+          discoveredPerSite.set(parsed.origin, (discoveredPerSite.get(parsed.origin) ?? 0) + 1);
+        }
         if (input.crawlSitemap) sitemaps.add(`${parsed.origin}/sitemap.xml`);
       }
     }

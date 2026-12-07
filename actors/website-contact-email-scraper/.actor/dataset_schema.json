@@ -3,40 +3,204 @@
   "fields": {
     "type": "object",
     "properties": {
-      "domain": { "type": "string", "title": "Domain" },
-      "companyName": { "type": ["string", "null"], "title": "Company Name" },
-      "title": { "type": "string", "title": "Site Title" },
-      "primaryEmail": { "type": ["string", "null"], "title": "Primary Email" },
-      "emails": { "type": "array", "items": { "type": "string" }, "title": "All Emails" },
-      "phones": { "type": "array", "items": { "type": "string" }, "title": "Phones" },
-      "contactFormUrl": { "type": ["string", "null"], "title": "Contact Form" },
-      "hasContactForm": { "type": "boolean", "title": "Has Contact Form" },
-      "linkedin": { "type": ["string", "null"], "title": "LinkedIn" },
-      "twitterX": { "type": ["string", "null"], "title": "X / Twitter" },
-      "instagram": { "type": ["string", "null"], "title": "Instagram" },
-      "techStack": { "type": "array", "items": { "type": "string" }, "title": "Tech Stack" },
-      "pagesCrawled": { "type": "integer", "title": "Pages" }
+      "domain": {
+        "type": "string",
+        "title": "Domain"
+      },
+      "companyName": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "Company Name"
+      },
+      "title": {
+        "type": "string",
+        "title": "Site Title"
+      },
+      "primaryEmail": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "Primary Email"
+      },
+      "emails": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "title": "All Emails"
+      },
+      "phones": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "title": "Phones"
+      },
+      "contactFormUrl": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "Contact Form"
+      },
+      "hasContactForm": {
+        "type": "boolean",
+        "title": "Has Contact Form"
+      },
+      "linkedin": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "LinkedIn"
+      },
+      "twitterX": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "X / Twitter"
+      },
+      "instagram": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "Instagram"
+      },
+      "techStack": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "title": "Tech Stack"
+      },
+      "pagesCrawled": {
+        "type": "integer",
+        "title": "Pages"
+      },
+      "startUrl": {
+        "type": "string",
+        "title": "Start URL"
+      },
+      "metaDescription": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "Meta Description"
+      },
+      "facebook": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "Facebook"
+      },
+      "youtube": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "YouTube"
+      },
+      "tiktok": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "TikTok"
+      },
+      "github": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "GitHub"
+      },
+      "discord": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "Discord"
+      },
+      "crawledUrls": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "title": "Crawled URLs"
+      },
+      "scrapedAt": {
+        "type": "string",
+        "title": "Scraped At"
+      }
     }
   },
   "views": {
     "overview": {
       "title": "Enriched Website Contacts",
       "transformation": {
-        "fields": ["domain", "companyName", "primaryEmail", "emails", "phones", "hasContactForm", "linkedin", "twitterX", "techStack", "pagesCrawled"]
+        "fields": [
+          "domain",
+          "companyName",
+          "primaryEmail",
+          "emails",
+          "phones",
+          "hasContactForm",
+          "linkedin",
+          "twitterX",
+          "techStack",
+          "pagesCrawled"
+        ]
       },
       "display": {
         "component": "table",
         "properties": {
-          "domain": { "label": "Domain", "format": "text" },
-          "companyName": { "label": "Company", "format": "text" },
-          "primaryEmail": { "label": "Primary Email", "format": "text" },
-          "emails": { "label": "All Emails", "format": "array" },
-          "phones": { "label": "Phones", "format": "array" },
-          "hasContactForm": { "label": "Form?", "format": "boolean" },
-          "linkedin": { "label": "LinkedIn", "format": "link" },
-          "twitterX": { "label": "X / Twitter", "format": "link" },
-          "techStack": { "label": "Tech Stack", "format": "array" },
-          "pagesCrawled": { "label": "Pages", "format": "number" }
+          "domain": {
+            "label": "Domain",
+            "format": "text"
+          },
+          "companyName": {
+            "label": "Company",
+            "format": "text"
+          },
+          "primaryEmail": {
+            "label": "Primary Email",
+            "format": "text"
+          },
+          "emails": {
+            "label": "All Emails",
+            "format": "array"
+          },
+          "phones": {
+            "label": "Phones",
+            "format": "array"
+          },
+          "hasContactForm": {
+            "label": "Form?",
+            "format": "boolean"
+          },
+          "linkedin": {
+            "label": "LinkedIn",
+            "format": "link"
+          },
+          "twitterX": {
+            "label": "X / Twitter",
+            "format": "link"
+          },
+          "techStack": {
+            "label": "Tech Stack",
+            "format": "array"
+          },
+          "pagesCrawled": {
+            "label": "Pages",
+            "format": "number"
+          }
         }
       }
     }

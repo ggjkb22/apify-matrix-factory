@@ -23,15 +23,52 @@ export interface LinkedInAdRecord {
 
 function decodeHtml(s: string): string {
   return s
-    .replace(/&amp;/g, '&')
     .replace(/&quot;/g, '"')
-    .replace(/&#39;|&apos;|&#x27;/g, "'")
+    .replace(/&#39;|&apos;|&#x27;/gi, "'")
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&nbsp;/g, ' ')
-    .replace(/&#(\d+);/g, (_, num) => String.fromCharCode(Number(num)))
+    .replace(/&#(?:x([0-9a-f]+)|(\d+));/gi, (_, hex: string, num: string) => {
+      const cp = hex ? parseInt(hex, 16) : Number(num);
+      return cp > 0 && cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff)
+        ? String.fromCodePoint(cp)
+        : '';
+    })
+    .replace(/&amp;/g, '&')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+function extractSearchResultCards(html: string): string[] {
+  const cards: string[] = [];
+  const startRe = /<li\b[^>]*search-result[^>]*>/gi;
+  const starts: Array<{ index: number; endOfOpen: number }> = [];
+  let m: RegExpExecArray | null;
+  while ((m = startRe.exec(html)) !== null) {
+    starts.push({ index: m.index, endOfOpen: m.index + m[0].length });
+  }
+  const liTagRe = /<\/?li\b[^>]*>/gi;
+  for (let i = 0; i < starts.length; i++) {
+    const start = starts[i]!;
+    const upperBound = starts[i + 1]?.index ?? html.length;
+    liTagRe.lastIndex = start.endOfOpen;
+    let depth = 1;
+    let end = upperBound;
+    let tagMatch: RegExpExecArray | null;
+    while ((tagMatch = liTagRe.exec(html)) !== null && tagMatch.index < upperBound) {
+      if (tagMatch[0].startsWith('</')) {
+        depth -= 1;
+        if (depth === 0) {
+          end = tagMatch.index + tagMatch[0].length;
+          break;
+        }
+      } else {
+        depth += 1;
+      }
+    }
+    cards.push(html.slice(start.index, end));
+  }
+  return cards;
 }
 
 function stripTags(html: string): string {
@@ -52,11 +89,11 @@ export function parseLinkedInAdSearchHtml(
     html.match(/paginationToken=([a-zA-Z0-9_%-]+)/);
   let paginationToken: string | null = null;
   if (tokenMatch?.[1]) {
-    try { paginationToken = decodeURIComponent(tokenMatch[1]); } catch { /* Invalid continuation. */ }
+    try { paginationToken = decodeURIComponent(decodeHtml(tokenMatch[1])); } catch { /* Invalid continuation. */ }
   }
 
-  // LinkedIn SSR renders each ad card inside `<li ... search-result ...>...</li>`
-  const cardBlocks = html.match(/<li\b[^>]*search-result[^>]*>[\s\S]*?<\/li>/gi) ?? [];
+  // LinkedIn SSR renders each ad card inside `<li ... search-result ...>...</li>` (may contain nested `<li>` carousel slides)
+  const cardBlocks = extractSearchResultCards(html);
 
   for (const card of cardBlocks) {
     const idMatch = card.match(/\/ad-library\/detail\/(\d{6,20})/);
@@ -115,7 +152,7 @@ export function parseLinkedInAdSearchHtml(
     const ctaText = ctaMatch?.[1] ? stripTags(ctaMatch[1]) || null : null;
 
     const landingMatch = card.match(
-      /href=["'](https?:\/\/(?!(?:www\.)?linkedin\.com\/ad-library)[^"']+)["'][^>]*data-tracking-control-name=["'][^"']*(?:cta|preview_headline|link)[^"']*["']/i,
+      /<a\b(?=[^>]*data-tracking-control-name=["'][^"']*(?:cta|preview_headline|link)[^"']*["'])[^>]*href=["'](https?:\/\/(?!(?:www\.)?linkedin\.com\/ad-library)[^"']+)["']/i,
     );
     const landingUrl = landingMatch?.[1] ? decodeHtml(landingMatch[1]) : null;
 
@@ -179,8 +216,11 @@ export async function scrapeLinkedInAdLibraryQuery(
     dateOption: 'last-30-days' | 'current-year' | 'last-year' | 'all-time';
     maxAds: number;
     enrichDetails: boolean;
+    excludeAdIds?: Set<string>;
+    shouldStop?: () => boolean;
   },
 ): Promise<LinkedInAdRecord[]> {
+  if (params.maxAds <= 0 || params.shouldStop?.()) return [];
   const searchParams: Record<string, string> = {};
   if (params.queryType === 'advertiser') {
     searchParams.accountOwner = params.query;
@@ -197,7 +237,8 @@ export async function scrapeLinkedInAdLibraryQuery(
   }
 
   const collected: LinkedInAdRecord[] = [];
-  const seenIds = new Set<string>();
+  const seenIds = new Set<string>(params.excludeAdIds);
+  const seenTokens = new Set<string>();
 
   const firstRes = await http.request({
     url: 'https://www.linkedin.com/ad-library/search',
@@ -226,6 +267,8 @@ export async function scrapeLinkedInAdLibraryQuery(
   // Follow pagination if more ads are requested and LinkedIn provided a pagination token
   let nextToken = parsed.paginationToken;
   for (let page = 1; page <= 8 && nextToken && collected.length < params.maxAds; page++) {
+    if (params.shouldStop?.() || seenTokens.has(nextToken)) break;
+    seenTokens.add(nextToken);
     const nextRes = await http.request({
       url: 'https://www.linkedin.com/ad-library/api/searchResults',
       searchParams: {
@@ -244,18 +287,22 @@ export async function scrapeLinkedInAdLibraryQuery(
       queryType: params.queryType,
     });
     if (parsed.ads.length === 0) break;
+    let addedOnPage = 0;
     for (const ad of parsed.ads) {
       if (collected.length >= params.maxAds) break;
       if (seenIds.has(ad.adId)) continue;
       seenIds.add(ad.adId);
+      addedOnPage += 1;
       collected.push(ad);
     }
+    if (addedOnPage === 0) break;
     nextToken = parsed.paginationToken;
   }
 
   if (params.enrichDetails && collected.length > 0) {
     const enrichedList: LinkedInAdRecord[] = [];
     for (const ad of collected) {
+      if (params.shouldStop?.()) break;
       try {
         const det = await http.request({
           url: ad.detailUrl,

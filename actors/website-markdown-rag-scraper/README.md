@@ -47,11 +47,15 @@ Click **Start** right away using the pre-filled documentation URLs, or feed your
   "metaDescription": "Get started with the Model Context Protocol (MCP).",
   "author": null,
   "publishedAt": null,
+  "ogImage": null,
   "language": "en",
+  "headings": ["Introduction", "Why MCP?", "General architecture"],
   "wordCount": 642,
   "estimatedTokens": 856,
-  "headings": ["Introduction", "Why MCP?", "General architecture"],
-  "markdown": "# Introduction\n\nMCP is an open protocol that standardizes how applications provide context to LLMs..."
+  "markdown": "# Introduction\n\nMCP is an open protocol that standardizes how applications provide context to LLMs...",
+  "links": ["https://modelcontextprotocol.io/quickstart"],
+  "httpStatus": 200,
+  "scrapedAt": "2026-12-01T10:20:00.000Z"
 }
 ```
 

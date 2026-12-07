@@ -21,6 +21,7 @@
       "type": "string",
       "description": "2-letter ISO country code (US, GB, DE, JP, BR, IN, CA, AU...).",
       "editor": "textfield",
+      "pattern": "^[a-zA-Z]{2}$",
       "default": "US",
       "prefill": "US"
     },
@@ -38,6 +39,14 @@
       "description": "Fetch paginated Google Play user reviews (with star rating, thumbs up, and developer replies) for each targeted app.",
       "default": true
     },
+    "maxAppsPerSearch": {
+      "title": "Max Apps Per Search Keyword",
+      "type": "integer",
+      "description": "Maximum number of ranking Android apps to return per ASO search keyword.",
+      "default": 8,
+      "minimum": 1,
+      "maximum": 30
+    },
     "maxReviewsPerApp": {
       "title": "Max Reviews Per App",
       "type": "integer",
@@ -53,6 +62,13 @@
       "description": "Sort customer reviews by newest or most relevant.",
       "enum": ["newest", "relevant"],
       "default": "newest"
+    },
+    "minRating": {
+      "title": "Min Star Rating Filter (Optional)",
+      "type": "integer",
+      "description": "Optional minimum star rating (1–5).",
+      "minimum": 1,
+      "maximum": 5
     },
     "maxRating": {
       "title": "Max Star Rating Filter (Optional)",

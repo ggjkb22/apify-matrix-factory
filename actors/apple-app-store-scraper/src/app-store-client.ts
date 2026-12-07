@@ -129,6 +129,7 @@ export function parseAppStoreReviewsFeed(
     const title = String(e?.title?.label ?? '').trim();
     const nlp = analyzeReviewSentiment(`${title} ${content}`, rating);
 
+    const linkNode = Array.isArray(e?.link) ? e.link[0] : e?.link;
     reviews.push({
       recordType: 'review',
       appId,
@@ -145,7 +146,7 @@ export function parseAppStoreReviewsFeed(
       sentimentScore: nlp.sentimentScore,
       painPointTags: nlp.painPointTags,
       updatedAt: typeof e?.updated?.label === 'string' ? e.updated.label : null,
-      reviewUrl: typeof e?.link?.attributes?.href === 'string' ? e.link.attributes.href : null,
+      reviewUrl: typeof linkNode?.attributes?.href === 'string' ? linkNode.attributes.href : null,
       scrapedAt: nowIso,
     });
   }
@@ -173,9 +174,14 @@ export async function searchAppStoreApps(
   if (res.statusCode !== 200 || !Array.isArray(res.data?.results)) {
     return [];
   }
+  const seenApps = new Set<string>();
   return res.data.results
     .map((r) => normalizeAppStoreResult(r, params.country))
-    .filter((x): x is AppStoreAppRecord => x !== null);
+    .filter((x): x is AppStoreAppRecord => {
+      if (!x || seenApps.has(x.appId)) return false;
+      seenApps.add(x.appId);
+      return true;
+    });
 }
 
 export async function lookupAppStoreAppById(
@@ -297,7 +303,14 @@ function extractNextReviewsPageUrl(feedJson: unknown): string | null {
   const next = links.find((l) => l?.attributes?.rel === 'next');
   const href = typeof next?.attributes?.href === 'string' ? next.attributes.href : null;
   if (!href) return null;
-  return href.replace(/\/xml(\?|$)/i, '/json$1');
+  const normalized = href.replace(/\/xml(\?|$)/i, '/json$1');
+  try {
+    const parsed = new URL(normalized);
+    if (parsed.protocol !== 'https:' || !/(?:^|\.)apple\.com$/i.test(parsed.hostname)) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
 }
 
 export async function fetchAppStoreReviews(
@@ -310,21 +323,24 @@ export async function fetchAppStoreReviews(
     maxRating?: number;
     onlyWithPainPoints?: boolean;
     sortBy?: 'mostrecent' | 'mosthelpful';
+    shouldStop?: () => boolean;
   },
 ): Promise<AppStoreReviewRecord[]> {
   const collected: AppStoreReviewRecord[] = [];
   const seenIds = new Set<string>();
-  const cc = params.country.toLowerCase();
+  const cc = params.country.trim().toLowerCase();
+  if (!/^[a-z]{2}$/.test(cc)) return [];
   const storefrontId = APPLE_STOREFRONT_IDS[cc];
 
   // Primary engine: Apple's live MZStore JSON endpoint (real-time, deep pagination, zero RSS cache-miss bugs)
+  let mzStoreResponded = false;
   if (storefrontId) {
     const sortCode = params.sortBy === 'mosthelpful' ? 1 : 4; // 4 = Most Recent, 1 = Most Helpful
     const pageSize = 100;
     const maxPages = Math.min(25, Math.ceil((params.maxReviews * 3) / pageSize) + 2);
 
     for (let page = 0; page < maxPages; page++) {
-      if (collected.length >= params.maxReviews) break;
+      if (collected.length >= params.maxReviews || params.shouldStop?.()) break;
       const startIndex = page * pageSize;
       const endIndex = startIndex + pageSize;
       const url = `https://itunes.apple.com/WebObjects/MZStore.woa/wa/userReviewsRow?id=${params.appId}&displayable-kind=11&startIndex=${startIndex}&endIndex=${endIndex}&sort=${sortCode}`;
@@ -340,12 +356,13 @@ export async function fetchAppStoreReviews(
       });
 
       if (res.statusCode !== 200 || !res.data) break;
+      mzStoreResponded = true;
       const pageReviews = parseMzStoreReviewsResponse(res.data, params.appId, params.country);
       if (pageReviews.length === 0) break;
 
       const seenBeforePage = seenIds.size;
       for (const rev of pageReviews) {
-        if (collected.length >= params.maxReviews) break;
+        if (collected.length >= params.maxReviews || params.shouldStop?.()) break;
         if (seenIds.has(rev.reviewId)) continue;
         seenIds.add(rev.reviewId);
         if (params.minRating !== undefined && rev.rating < params.minRating) continue;
@@ -359,7 +376,7 @@ export async function fetchAppStoreReviews(
       }
     }
 
-    if (collected.length > 0) {
+    if (mzStoreResponded || collected.length > 0) {
       return collected;
     }
   }
@@ -371,12 +388,11 @@ export async function fetchAppStoreReviews(
     `https://itunes.apple.com/${cc}/rss/customerreviews/id=${params.appId}/sortBy=${sortByParam}/json`;
 
   for (let page = 1; page <= 10 && nextUrl; page++) {
-    if (collected.length >= params.maxReviews) break;
+    if (collected.length >= params.maxReviews || params.shouldStop?.()) break;
     if (visitedUrls.has(nextUrl)) break;
     visitedUrls.add(nextUrl);
 
     const res = await http.getJson(nextUrl, {
-      publicTarget: true,
       http2: false,
       useBrowserHeaders: false,
       headers: {

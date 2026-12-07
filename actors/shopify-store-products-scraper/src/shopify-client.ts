@@ -35,15 +35,21 @@ export interface ShopifyProductRecord {
   scrapedAt: string;
 }
 
-export function normalizeStoreOrigin(raw: string): { origin: string; domain: string } | null {
+export function normalizeStoreOrigin(raw: string): {
+  origin: string;
+  domain: string;
+  collectionHandle?: string;
+} | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
   try {
     const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
     const u = new URL(withProto);
+    const colMatch = u.pathname.match(/^\/collections\/([^/?#]+)/i);
     return {
       origin: `${u.protocol}//${u.host}`,
       domain: u.hostname.replace(/^www\./i, '').toLowerCase(),
+      ...(colMatch?.[1] ? { collectionHandle: decodeURIComponent(colMatch[1]) } : {}),
     };
   } catch {
     return null;
@@ -55,10 +61,20 @@ function stripHtml(html: string): string {
     .replace(/<script[\s\S]*?<\/script>/gi, ' ')
     .replace(/<style[\s\S]*?<\/style>/gi, ' ')
     .replace(/<[^>]+>/g, ' ')
-    .replace(/&amp;/g, '&')
     .replace(/&quot;/g, '"')
-    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&#39;|&apos;|&#x27;/gi, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
     .replace(/&nbsp;/g, ' ')
+    .replace(/&mdash;/g, '—')
+    .replace(/&ndash;/g, '–')
+    .replace(/&#(?:x([0-9a-f]+)|(\d+));/gi, (_, hex: string, dec: string) => {
+      const cp = hex ? parseInt(hex, 16) : Number(dec);
+      return cp > 0 && cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff)
+        ? String.fromCodePoint(cp)
+        : '';
+    })
+    .replace(/&amp;/g, '&')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -165,13 +181,15 @@ export async function* streamShopifyStoreProducts(
   }
 
   const maxProducts = Math.min(2000, Math.max(1, params.maxProducts ?? 30));
-  const collectionPath = params.collectionHandle?.trim()
-    ? `/collections/${encodeURIComponent(params.collectionHandle.trim())}/products.json`
+  const effectiveCollection = params.collectionHandle?.trim() || normalized.collectionHandle;
+  const collectionPath = effectiveCollection
+    ? `/collections/${encodeURIComponent(effectiveCollection)}/products.json`
     : '/products.json';
 
   let yielded = 0;
   const seenIds = new Set<string>();
   const limit = Math.min(250, Math.max(20, maxProducts));
+  let firstPageRawCount: number | null = null;
 
   for (let page = 1; page <= 20; page++) {
     if (params.shouldStop?.()) return;
@@ -194,21 +212,26 @@ export async function* streamShopifyStoreProducts(
     }
 
     if (res.data.products.length === 0) break;
+    if (firstPageRawCount === null) firstPageRawCount = res.data.products.length;
 
     let validOnPage = 0;
+    let newIdsOnPage = 0;
     for (const rawProd of res.data.products) {
       const rec = normalizeShopifyProduct(rawProd, normalized.origin, normalized.domain);
       if (!rec) continue;
       validOnPage++;
       if (seenIds.has(rec.productId)) continue;
+      seenIds.add(rec.productId);
+      newIdsOnPage++;
       if (params.onlyInStock && !rec.inStock) continue;
       if (params.shouldStop?.()) return;
-      seenIds.add(rec.productId);
       yield rec;
       if (++yielded >= maxProducts) return;
     }
     if (!validOnPage) throw new ShopifyCatalogError(`${normalized.domain} page ${page} contained no readable product records`);
-    if (res.data.products.length < limit) break;
+    if (newIdsOnPage === 0) break;
+    const effectivePageSize = firstPageRawCount >= 25 ? Math.min(limit, firstPageRawCount) : limit;
+    if (res.data.products.length < effectivePageSize) break;
   }
 }
 

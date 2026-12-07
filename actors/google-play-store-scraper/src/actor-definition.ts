@@ -18,8 +18,8 @@ const inputFields = z.object({
     .array(z.string().min(1))
     .default([])
     .describe('Optional Play Store ASO search keywords'),
-  country: z.string().length(2).default('US'),
-  language: z.string().min(2).max(10).default('en'),
+  country: z.string().trim().regex(/^[a-zA-Z]{2}$/, 'Must be a 2-letter ISO country code').default('US'),
+  language: z.string().trim().min(2).max(10).default('en'),
   includeReviews: z.boolean().default(true),
   maxAppsPerSearch: z.number().int().min(1).max(30).default(8),
   maxReviewsPerApp: z.number().int().min(1).max(2000).default(25),
@@ -121,13 +121,18 @@ export const googlePlayActorDefinition: DualModeActorDefinition<typeof GooglePla
           minRating: input.minRating,
           maxRating: input.maxRating,
           onlyWithPainPoints: input.onlyWithPainPoints,
+          shouldStop: isAborting,
         });
+        let appReviewsPushed = 0;
         for (const rev of reviews) {
           if (isAborting()) break;
           const { pushed } = await billing.chargeAndPush(rev, { eventName: 'review-scraped' });
-          if (pushed) reviewsEmitted += 1;
+          if (pushed) {
+            appReviewsPushed += 1;
+            reviewsEmitted += 1;
+          }
         }
-        log.info(`[GooglePlay] App ${appId} (${input.country}): pushed ${reviews.length} reviews.`);
+        log.info(`[GooglePlay] App ${appId} (${input.country.toUpperCase()}): pushed ${appReviewsPushed} reviews.`);
       }
     }
 
@@ -170,32 +175,52 @@ export const googlePlayActorDefinition: DualModeActorDefinition<typeof GooglePla
           .string()
           .min(1)
           .describe('Google Play URL, Android package ID (e.g. "com.instagram.android"), or search keyword'),
-        country: z.string().length(2).default('US'),
-        language: z.string().min(2).max(10).default('en'),
+        country: z.string().trim().regex(/^[a-zA-Z]{2}$/, 'Must be a 2-letter ISO country code').default('US'),
+        language: z.string().trim().min(2).max(10).default('en'),
         maxResults: z.number().int().min(1).max(100).default(15),
+        minRating: z.number().int().min(1).max(5).optional(),
         maxRating: z.number().int().min(1).max(5).optional(),
+        onlyWithPainPoints: z.boolean().default(false),
+        reviewSortBy: z.enum(['newest', 'relevant']).default('newest'),
+        includeAppMetadata: z.boolean().default(false),
       },
       handler: async ({ args, http }): Promise<McpToolResult<GooglePlayAppRecord | GooglePlayReviewRecord>> => {
         const appId = extractGooglePlayAppId(args.queryOrAppId);
         if (appId) {
-          const reviews = await fetchGooglePlayReviews(http, {
-            appId,
-            country: args.country,
-            language: args.language,
-            maxReviews: args.maxResults,
-            maxRating: args.maxRating,
-          });
+          const [appMeta, reviews] = await Promise.all([
+            args.includeAppMetadata
+              ? fetchGooglePlayAppDetails(http, {
+                  appId,
+                  country: args.country,
+                  language: args.language,
+                })
+              : Promise.resolve(null),
+            fetchGooglePlayReviews(http, {
+              appId,
+              country: args.country,
+              language: args.language,
+              maxReviews: args.maxResults,
+              minRating: args.minRating,
+              maxRating: args.maxRating,
+              onlyWithPainPoints: args.onlyWithPainPoints,
+              sortBy: args.reviewSortBy,
+            }),
+          ]);
+          const items: Array<GooglePlayAppRecord | GooglePlayReviewRecord> = [
+            ...(appMeta ? [appMeta] : []),
+            ...reviews,
+          ];
           return {
-            items: reviews,
-            chargeEventName: 'review-scraped',
-            summaryText: `Extracted ${reviews.length} Google Play reviews for ${appId} (${args.country}).`,
+            items,
+            getChargeEventName: (item) => (item.recordType === 'app' ? 'app-scraped' : 'review-scraped'),
+            summaryText: `Extracted ${reviews.length} Google Play reviews${appMeta ? ` + app metadata for "${appMeta.title}"` : ''} (${appId}, ${args.country.toUpperCase()}).`,
           };
         }
         const ids = await searchGooglePlayAppIds(http, {
           term: args.queryOrAppId,
           country: args.country,
           language: args.language,
-          limit: Math.min(10, args.maxResults),
+          limit: Math.min(30, args.maxResults),
         });
         const apps: GooglePlayAppRecord[] = [];
         for (const id of ids) {

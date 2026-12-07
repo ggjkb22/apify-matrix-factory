@@ -296,6 +296,7 @@ export class HttpEngine {
   private async executeWithRetry<T>(
     options: HttpRequestOptions & { parseJson?: boolean },
   ): Promise<HttpResponseResult<T>> {
+    const initialUrl = new URL(options.url);
     const maxRetries = options.maxRetries ?? this.maxRetries;
     const timeoutMs = options.timeoutMs ?? this.timeoutMs;
     let currentTier: ProxyTier = options.proxyTier ?? this.defaultProxyTier;
@@ -378,16 +379,20 @@ export class HttpEngine {
       }
 
       const isGoogleFrontEnd = /(?:^|\.)(?:google\.com|youtube\.com|googleusercontent\.com|googlesyndication\.com)$/i.test(
-        new URL(options.url).hostname,
+        initialUrl.hostname,
       );
       // Avoid Node http2-wrapper SETTINGS frame fingerprinting on Google Front End (GFE), or downgrade on retry
       const enableHttp2 = !options.publicTarget && (options.http2 ?? (!isGoogleFrontEnd && attempt === 1));
 
       try {
-        let origin = new URL(options.url);
+        let origin = new URL(initialUrl.href);
         for (const [key, value] of Object.entries(cleanSearchParams)) origin.searchParams.set(key, String(value));
         const localProxyUrl = getEnvProxyUrl();
-        const target = options.publicTarget ? await pinPublicTarget(origin, localProxyUrl, this.publicDnsCache) : origin;
+        const useExternalProxy = currentTier !== 'direct' && Boolean(proxyUrl);
+        const pinned = options.publicTarget
+          ? await pinPublicTarget(origin, localProxyUrl, this.publicDnsCache)
+          : origin;
+        const target = options.publicTarget && useExternalProxy ? origin : pinned;
         if (options.publicTarget) {
           for (const k of Object.keys(headers)) {
             if (k.toLowerCase() === 'host') delete headers[k];
@@ -403,7 +408,10 @@ export class HttpEngine {
           ...(bodyPayload !== undefined ? { body: bodyPayload } : {}),
           ...(proxyUrl ? { proxyUrl } : {}),
           http2: enableHttp2,
-          https: { rejectUnauthorized: true, ...(options.publicTarget ? { serverName: tlsName(origin) } : {}) },
+          https: {
+            rejectUnauthorized: true,
+            ...(options.publicTarget && !useExternalProxy ? { serverName: tlsName(origin) } : {}),
+          },
           ...(options.publicTarget ? { hooks: {
             beforeRedirect: [(async (redirect, response) => {
               const next = new URL(response.headers.location!, origin);
@@ -411,9 +419,12 @@ export class HttpEngine {
                 delete redirect.headers.authorization;
                 delete redirect.headers.cookie;
               }
-              redirect.url = await pinPublicTarget(next, localProxyUrl, this.publicDnsCache);
+              const nextPinned = await pinPublicTarget(next, localProxyUrl, this.publicDnsCache);
+              redirect.url = useExternalProxy ? next : nextPinned;
               redirect.headers.host = next.host;
-              redirect.https.serverName = tlsName(next);
+              if (!useExternalProxy) {
+                redirect.https.serverName = tlsName(next);
+              }
               origin = next;
             }) satisfies BeforeRedirectHook],
           } } : {}),
@@ -451,7 +462,9 @@ export class HttpEngine {
           this.totalBytesDownloaded += chunk.length;
           this.estimatedProxyCostUsd += (chunk.length / 1024 ** 3) * proxyRate;
           if (rawBytes > this.maxResponseBytes) {
-            throw new Error(`[CostGuard] Response exceeds ${this.maxResponseBytes} bytes`);
+            const limitErr = new Error(`[CostGuard] Response exceeds ${this.maxResponseBytes} bytes`);
+            stream.destroy(limitErr);
+            throw limitErr;
           }
           chunks.push(chunk);
         }

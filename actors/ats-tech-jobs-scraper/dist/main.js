@@ -42,8 +42,10 @@ function runBaselineSanityCheck(item, requiredFields) {
   for (const field of ["pageTitle", "html", "rawHtml", "errorMessage", "blockReason"]) {
     const val = record[field];
     if (typeof val === "string" && val.length > 0) {
+      const trimmedVal = val.trim();
       for (const pattern of ANTI_BOT_OR_ERROR_PATTERNS) {
-        if (pattern.test(val)) {
+        const matched = field === "pageTitle" ? trimmedVal.search(pattern) === 0 : pattern.test(trimmedVal);
+        if (matched) {
           return {
             valid: false,
             reason: `Detected anti-bot/error page signature in "${field}" (${pattern.source})`
@@ -171,6 +173,32 @@ var BillingGuard = class {
   }
   isBudgetExhausted() {
     return this.budgetExhausted;
+  }
+  estimateMaxAffordableItems(eventName, countsAsDatasetItem = true) {
+    if (!Object.hasOwn(this.events, eventName) || this.exhaustedEvents.has(eventName)) {
+      return 0;
+    }
+    let cap = Infinity;
+    if (countsAsDatasetItem && this.maxPaidDatasetItems !== void 0) {
+      cap = Math.min(cap, Math.max(0, Math.floor(this.maxPaidDatasetItems - this.totalDatasetItemsCharged)));
+    }
+    const spec = this.events[eventName];
+    if (this.maxTotalChargeUsd !== void 0) {
+      const remaining = this.maxTotalChargeUsd - this.getGrossRevenueUsd();
+      if (remaining < 0) return 0;
+      if (spec.priceUsd > 0) {
+        cap = Math.min(cap, Math.max(0, Math.floor((remaining + Number.EPSILON) / spec.priceUsd)));
+      } else if (this.maxTotalChargeUsd === 0) {
+        return 0;
+      }
+    }
+    if (!this.simulationMode && !this.chargeAdapter) {
+      const manager = Actor.getChargingManager();
+      if (!manager.isMultiTenant) {
+        cap = Math.min(cap, Math.max(0, manager.calculateMaxEventChargeCountWithinLimit(eventName)));
+      }
+    }
+    return cap;
   }
   getGrossRevenueUsd() {
     let total = 0;
@@ -689,6 +717,7 @@ var HttpEngine = class {
     });
   }
   async executeWithRetry(options) {
+    const initialUrl = new URL(options.url);
     const maxRetries = options.maxRetries ?? this.maxRetries;
     const timeoutMs = options.timeoutMs ?? this.timeoutMs;
     let currentTier = options.proxyTier ?? this.defaultProxyTier;
@@ -758,14 +787,16 @@ var HttpEngine = class {
         }
       }
       const isGoogleFrontEnd = /(?:^|\.)(?:google\.com|youtube\.com|googleusercontent\.com|googlesyndication\.com)$/i.test(
-        new URL(options.url).hostname
+        initialUrl.hostname
       );
       const enableHttp2 = !options.publicTarget && (options.http2 ?? (!isGoogleFrontEnd && attempt === 1));
       try {
-        let origin = new URL(options.url);
+        let origin = new URL(initialUrl.href);
         for (const [key, value] of Object.entries(cleanSearchParams)) origin.searchParams.set(key, String(value));
         const localProxyUrl = getEnvProxyUrl();
-        const target = options.publicTarget ? await pinPublicTarget(origin, localProxyUrl, this.publicDnsCache) : origin;
+        const useExternalProxy = currentTier !== "direct" && Boolean(proxyUrl);
+        const pinned = options.publicTarget ? await pinPublicTarget(origin, localProxyUrl, this.publicDnsCache) : origin;
+        const target = options.publicTarget && useExternalProxy ? origin : pinned;
         if (options.publicTarget) {
           for (const k of Object.keys(headers)) {
             if (k.toLowerCase() === "host") delete headers[k];
@@ -781,7 +812,10 @@ var HttpEngine = class {
           ...bodyPayload !== void 0 ? { body: bodyPayload } : {},
           ...proxyUrl ? { proxyUrl } : {},
           http2: enableHttp2,
-          https: { rejectUnauthorized: true, ...options.publicTarget ? { serverName: tlsName(origin) } : {} },
+          https: {
+            rejectUnauthorized: true,
+            ...options.publicTarget && !useExternalProxy ? { serverName: tlsName(origin) } : {}
+          },
           ...options.publicTarget ? { hooks: {
             beforeRedirect: [(async (redirect, response) => {
               const next = new URL(response.headers.location, origin);
@@ -789,9 +823,12 @@ var HttpEngine = class {
                 delete redirect.headers.authorization;
                 delete redirect.headers.cookie;
               }
-              redirect.url = await pinPublicTarget(next, localProxyUrl, this.publicDnsCache);
+              const nextPinned = await pinPublicTarget(next, localProxyUrl, this.publicDnsCache);
+              redirect.url = useExternalProxy ? next : nextPinned;
               redirect.headers.host = next.host;
-              redirect.https.serverName = tlsName(next);
+              if (!useExternalProxy) {
+                redirect.https.serverName = tlsName(next);
+              }
               origin = next;
             })]
           } } : {},
@@ -827,7 +864,9 @@ var HttpEngine = class {
           this.totalBytesDownloaded += chunk.length;
           this.estimatedProxyCostUsd += chunk.length / 1024 ** 3 * proxyRate;
           if (rawBytes > this.maxResponseBytes) {
-            throw new Error(`[CostGuard] Response exceeds ${this.maxResponseBytes} bytes`);
+            const limitErr = new Error(`[CostGuard] Response exceeds ${this.maxResponseBytes} bytes`);
+            stream.destroy(limitErr);
+            throw limitErr;
           }
           chunks.push(chunk);
         }
@@ -966,7 +1005,8 @@ function buildMcpServerInstance(definition, reqHeaders, toolCapacity, signal, op
         try {
           const httpEngine = new HttpEngine({ ...definition.httpOptions, signal });
           const headerBudgetRaw = reqHeaders["x-apify-max-total-charge-usd"];
-          const headerBudget = typeof headerBudgetRaw === "string" && Number.isFinite(Number(headerBudgetRaw)) ? Number(headerBudgetRaw) : void 0;
+          const parsedHeaderBudget = typeof headerBudgetRaw === "string" && headerBudgetRaw.trim() !== "" ? Number(headerBudgetRaw) : NaN;
+          const headerBudget = Number.isFinite(parsedHeaderBudget) && parsedHeaderBudget >= 0 ? parsedHeaderBudget : void 0;
           const requestIdRaw = reqHeaders["x-actor-request-id"];
           const requestId = typeof requestIdRaw === "string" && requestIdRaw.trim().length > 0 ? requestIdRaw.trim() : void 0;
           const billing = new BillingGuard({
@@ -1213,7 +1253,10 @@ async function runDualModeActor(definition) {
   const log = createDefaultLogger();
   if (isStandbyExecution()) {
     const handle = await startStandbyServer(definition);
+    let shuttingDown = false;
     const shutdown = async () => {
+      if (shuttingDown) return;
+      shuttingDown = true;
       log.info(`[DualModeRunner] Shutting down Standby MCP server for ${definition.name}...`);
       await handle.close().catch(() => void 0);
       await Actor3.exit();
@@ -1224,20 +1267,25 @@ async function runDualModeActor(definition) {
     return;
   }
   let aborting = false;
+  const abortController = new AbortController();
   Actor3.on("aborting", () => {
     aborting = true;
-    log.warning(`[DualModeRunner] Received aborting signal \u2014 finishing in-flight items cleanly.`);
+    abortController.abort();
+    log.warning(`[DualModeRunner] Received aborting signal \u2014 stopping in-flight requests cleanly.`);
   });
+  let httpEngine;
+  let billing;
   try {
     const rawInput = await Actor3.getInput() ?? {};
     const parsedInput = definition.inputSchema.parse(rawInput);
     const proxyConfiguration = definition.extractProxyConfig?.(parsedInput);
     const maxTotalChargeUsd = definition.extractMaxChargeUsd?.(parsedInput);
-    const httpEngine = new HttpEngine({
+    httpEngine = new HttpEngine({
       ...definition.httpOptions,
-      proxyConfiguration
+      proxyConfiguration,
+      signal: abortController.signal
     });
-    const billing = new BillingGuard({
+    billing = new BillingGuard({
       actorName: definition.name,
       events: definition.events,
       maxTotalChargeUsd,
@@ -1260,6 +1308,17 @@ async function runDualModeActor(definition) {
     });
     await Actor3.exit();
   } catch (err) {
+    if (aborting && billing && httpEngine) {
+      log.warning(`[DualModeRunner] Run aborted cleanly during execution.`);
+      const telemetry = billing.printMarginReport();
+      await Actor3.setValue("RUN_SUMMARY", {
+        ...telemetry,
+        aborted: true,
+        httpStats: httpEngine.getStats()
+      }).catch(() => void 0);
+      await Actor3.exit();
+      return;
+    }
     const message = err instanceof Error ? err.message : String(err);
     log.error(`[DualModeRunner] Batch run failed: ${message}`);
     await Actor3.fail(message);
@@ -1275,11 +1334,15 @@ function defineMcpTool(tool) {
 import { z } from "zod";
 
 // src/ats-jobs-client.ts
+var SLUG_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
+function isSafeAtsSlug(slug) {
+  return SLUG_RE.test(slug) && !slug.includes("..");
+}
 function parseAtsBoardTarget(raw) {
   const trimmed = raw.trim();
   if (!trimmed) return null;
   const prefixMatch = trimmed.match(/^(greenhouse|lever|ashby):([a-zA-Z0-9._-]+)$/i);
-  if (prefixMatch?.[1] && prefixMatch[2]) {
+  if (prefixMatch?.[1] && prefixMatch[2] && isSafeAtsSlug(prefixMatch[2])) {
     return {
       provider: prefixMatch[1].toLowerCase(),
       slug: prefixMatch[2].toLowerCase()
@@ -1290,24 +1353,34 @@ function parseAtsBoardTarget(raw) {
       const u = new URL(trimmed);
       const segs = u.pathname.split("/").filter(Boolean);
       const host = u.hostname.toLowerCase();
-      if (/(^|\.)greenhouse\.io$/.test(host) && segs[0]) {
-        return { provider: "greenhouse", slug: segs[0].toLowerCase() };
+      if (/(^|\.)greenhouse\.io$/.test(host)) {
+        const forParam = u.searchParams.get("for")?.trim();
+        const candidate = segs[0]?.toLowerCase() === "embed" && forParam ? forParam : segs[0]?.toLowerCase() === "v1" && segs[1]?.toLowerCase() === "boards" ? segs[2] : segs[0];
+        if (candidate && isSafeAtsSlug(candidate)) {
+          return { provider: "greenhouse", slug: candidate.toLowerCase() };
+        }
       }
-      if (/(^|\.)lever\.co$/.test(host) && segs[0]) {
-        return { provider: "lever", slug: segs[0].toLowerCase() };
+      if (/(^|\.)lever\.co$/.test(host)) {
+        const candidate = segs[0]?.toLowerCase() === "v0" && segs[1]?.toLowerCase() === "postings" ? segs[2] : segs[0];
+        if (candidate && isSafeAtsSlug(candidate)) {
+          return { provider: "lever", slug: candidate.toLowerCase() };
+        }
       }
-      if (/(^|\.)ashbyhq\.com$/.test(host) && segs[0]) {
-        return { provider: "ashby", slug: segs[0].toLowerCase() };
+      if (/(^|\.)ashbyhq\.com$/.test(host)) {
+        const candidate = segs[0]?.toLowerCase() === "posting-api" && segs[1]?.toLowerCase() === "job-board" ? segs[2] : segs[0];
+        if (candidate && isSafeAtsSlug(candidate)) {
+          return { provider: "ashby", slug: candidate.toLowerCase() };
+        }
       }
     }
   } catch {
   }
-  if (/^[a-zA-Z0-9._-]{2,64}$/.test(trimmed)) {
+  if (trimmed.length >= 2 && isSafeAtsSlug(trimmed)) {
     return { provider: "auto", slug: trimmed.toLowerCase() };
   }
   return null;
 }
-function normalizeGreenhouseJobs(payload, companySlug) {
+function normalizeGreenhouseJobs(payload, companySlug, departmentsByJobId) {
   const list = payload?.jobs;
   if (!Array.isArray(list)) return [];
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
@@ -1317,8 +1390,9 @@ function normalizeGreenhouseJobs(payload, companySlug) {
     const title = typeof j?.title === "string" ? j.title.trim() : "";
     const applyUrl = typeof j?.absolute_url === "string" ? j.absolute_url : "";
     if (!jobId || !title || !applyUrl) continue;
-    const location = typeof j?.location?.name === "string" ? j.location.name.trim() : "Unspecified";
-    const departments = Array.isArray(j?.departments) ? j.departments.map((d) => String(d?.name ?? "")).filter(Boolean) : [];
+    const location = (typeof j?.location?.name === "string" ? j.location.name.trim() : "") || "Unspecified";
+    const inlineDepts = Array.isArray(j?.departments) ? j.departments.map((d) => String(d?.name ?? "").trim()).filter(Boolean) : [];
+    const departments = inlineDepts.length > 0 ? inlineDepts : departmentsByJobId?.get(jobId) ?? [];
     const department = departments[0] ?? "General";
     const isRemote = /\bremote\b/i.test(location) || /\bremote\b/i.test(title);
     out.push({
@@ -1348,12 +1422,13 @@ function normalizeLeverJobs(payload, companySlug) {
     const title = typeof j?.text === "string" ? j.text.trim() : "";
     const applyUrl = typeof j?.hostedUrl === "string" ? j.hostedUrl : typeof j?.applyUrl === "string" ? j.applyUrl : "";
     if (!jobId || !title || !applyUrl) continue;
-    const location = String(j?.categories?.location ?? "Unspecified").trim();
-    const department = String(j?.categories?.department ?? j?.categories?.team ?? "General").trim();
-    const team = typeof j?.categories?.team === "string" ? j.categories.team.trim() : null;
+    const location = String(j?.categories?.location ?? "").trim() || "Unspecified";
+    const department = String(j?.categories?.department ?? j?.categories?.team ?? "").trim() || "General";
+    const teamRaw = typeof j?.categories?.team === "string" ? j.categories.team.trim() : "";
+    const team = teamRaw || null;
     const workplaceType = String(j?.workplaceType ?? "");
     const isRemote = /remote/i.test(workplaceType) || /\bremote\b/i.test(location) || /\bremote\b/i.test(title);
-    const employmentType = String(j?.categories?.commitment ?? "Unspecified").trim();
+    const employmentType = String(j?.categories?.commitment ?? "").trim() || "Unspecified";
     let compensationSummary = null;
     if (j?.salaryRange?.min || j?.salaryRange?.max) {
       const cur = j.salaryRange.currency ?? "";
@@ -1394,11 +1469,12 @@ function normalizeAshbyJobs(payload, companySlug) {
     const idFromUrl = applyUrl.match(/\/([\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12})(?:[/?#]|$)/i)?.[1];
     const jobId = typeof j?.id === "string" && j.id ? j.id : idFromUrl;
     if (!jobId || !title || !applyUrl) continue;
-    const location = typeof j?.location === "string" ? j.location.trim() : "Unspecified";
-    const department = typeof j?.department === "string" ? j.department.trim() : "General";
-    const team = typeof j?.team === "string" ? j.team.trim() : null;
+    const location = (typeof j?.location === "string" ? j.location.trim() : "") || "Unspecified";
+    const department = (typeof j?.department === "string" ? j.department.trim() : "") || "General";
+    const teamRaw = typeof j?.team === "string" ? j.team.trim() : "";
+    const team = teamRaw || null;
     const isRemote = Boolean(j?.isRemote) || /remote/i.test(String(j?.workplaceType ?? "")) || /\bremote\b/i.test(location);
-    const employmentType = typeof j?.employmentType === "string" ? j.employmentType : "Unspecified";
+    const employmentType = (typeof j?.employmentType === "string" ? j.employmentType.trim() : "") || "Unspecified";
     const compText = typeof j?.compensation?.compensationTierSummary === "string" ? j.compensation.compensationTierSummary : null;
     out.push({
       atsProvider: "ashby",
@@ -1420,12 +1496,37 @@ function normalizeAshbyJobs(payload, companySlug) {
 }
 async function fetchSingleProviderBoard(http2, provider, slug) {
   if (provider === "greenhouse") {
-    const res2 = await http2.getJson(`https://boards-api.greenhouse.io/v1/boards/${encodeURIComponent(slug)}/jobs`, {
-      http2: false,
-      useBrowserHeaders: false,
-      maxRetries: 1
-    });
-    return res2.statusCode === 200 ? normalizeGreenhouseJobs(res2.data, slug) : [];
+    const [res2, deptRes] = await Promise.all([
+      http2.getJson(`https://boards-api.greenhouse.io/v1/boards/${encodeURIComponent(slug)}/jobs`, {
+        http2: false,
+        useBrowserHeaders: false,
+        maxRetries: 1
+      }),
+      http2.getJson(
+        `https://boards-api.greenhouse.io/v1/boards/${encodeURIComponent(slug)}/departments`,
+        {
+          http2: false,
+          useBrowserHeaders: false,
+          maxRetries: 0
+        }
+      ).catch(() => null)
+    ]);
+    if (res2.statusCode !== 200) return [];
+    const departmentsByJobId = /* @__PURE__ */ new Map();
+    if (deptRes?.statusCode === 200 && Array.isArray(deptRes.data?.departments)) {
+      for (const dept of deptRes.data.departments) {
+        const deptName = typeof dept?.name === "string" ? dept.name.trim() : "";
+        if (!deptName || /^no department$/i.test(deptName)) continue;
+        for (const dj of dept.jobs ?? []) {
+          if (dj?.id == null) continue;
+          const id = String(dj.id);
+          const list = departmentsByJobId.get(id) ?? [];
+          if (!list.includes(deptName)) list.push(deptName);
+          departmentsByJobId.set(id, list);
+        }
+      }
+    }
+    return normalizeGreenhouseJobs(res2.data, slug, departmentsByJobId);
   }
   if (provider === "lever") {
     const res2 = await http2.getJson(`https://api.lever.co/v0/postings/${encodeURIComponent(slug)}?mode=json`, {
@@ -1456,7 +1557,11 @@ async function scrapeAtsCompanyJobs(http2, params) {
   }
   const kw = params.keywordFilter?.trim().toLowerCase();
   const loc = params.locationFilter?.trim().toLowerCase();
+  const seenIds = /* @__PURE__ */ new Set();
   const filtered = jobs.filter((j) => {
+    const key = `${j.atsProvider}/${j.companySlug}/${j.jobId}`;
+    if (seenIds.has(key)) return false;
+    seenIds.add(key);
     if (params.remoteOnly && !j.isRemote) return false;
     if (kw) {
       const hay = `${j.title} ${j.department} ${j.team ?? ""}`.toLowerCase();
@@ -1508,16 +1613,28 @@ var atsTechJobsActorDefinition = {
   extractMaxChargeUsd: (input) => input.maxTotalChargeUsd,
   runBatch: async ({ input, http: http2, billing, log, isAborting }) => {
     let totalEmitted = 0;
+    let boardsProcessed = 0;
+    let boardsFailed = 0;
     const seen = /* @__PURE__ */ new Set();
     for (const board of input.boards) {
       if (isAborting()) break;
-      const jobs = await scrapeAtsCompanyJobs(http2, {
-        boardTarget: board,
-        keywordFilter: input.keywordFilter,
-        locationFilter: input.locationFilter,
-        remoteOnly: input.remoteOnly,
-        maxJobs: input.maxJobsPerBoard
-      });
+      let jobs;
+      try {
+        jobs = await scrapeAtsCompanyJobs(http2, {
+          boardTarget: board,
+          keywordFilter: input.keywordFilter,
+          locationFilter: input.locationFilter,
+          remoteOnly: input.remoteOnly,
+          maxJobs: input.maxJobsPerBoard
+        });
+      } catch (err) {
+        boardsFailed += 1;
+        log.warning(
+          `[AtsTechJobs] Failed board "${board}": ${err instanceof Error ? err.message : String(err)}`
+        );
+        continue;
+      }
+      boardsProcessed += 1;
       let pushedCount = 0;
       for (const job of jobs) {
         if (isAborting()) break;
@@ -1532,7 +1649,10 @@ var atsTechJobsActorDefinition = {
       }
       log.info(`[AtsTechJobs] Board "${board}" -> pushed ${pushedCount} jobs.`);
     }
-    return { boardsProcessed: input.boards.length, totalJobsEmitted: totalEmitted };
+    if (boardsFailed > 0 && boardsProcessed === 0 && !isAborting()) {
+      throw new Error(`All ${boardsFailed} requested ATS boards failed to load.`);
+    }
+    return { boardsProcessed, boardsFailed, totalJobsEmitted: totalEmitted };
   },
   mcpTools: [
     defineMcpTool({

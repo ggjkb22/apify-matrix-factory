@@ -19,6 +19,8 @@
     "radar": "tsx tools/market-radar/src/cli.ts",
     "create-actor": "tsx tools/create-actor/src/cli.ts",
     "generate-icons": "tsx scripts/generate-icons.ts",
+    "publish:dry-run": "tsx scripts/publish-batch-2.ts --dry-run && tsx scripts/publish-batch-3.ts --dry-run",
+    "publish:remaining": "tsx scripts/publish-batch-2.ts && tsx scripts/publish-batch-3.ts",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:live": "tsx scripts/smoke-live.ts",

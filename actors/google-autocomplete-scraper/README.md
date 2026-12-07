@@ -13,7 +13,7 @@ Click **Start** right away using the pre-filled seed keywords (`"ai agent"`, `"s
 | Input Field | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `seedKeywords` | `string[]` | `["ai agent", "shopify"]` | Base seed keywords to expand into real-time autocomplete suggestions |
-| `expansionMode` | `enum` | `"QUESTIONS"` | Expansion strategy: `"NONE"`, `"QUESTIONS"` (how/what/best/vs/for/alternative), `"AZ"`, or `"FULL"` |
+| `expansionMode` | `enum` | `"QUESTIONS"` | Expansion strategy: `"NONE"`, `"QUESTIONS"` (how/what/best/vs/for/alternative), `"ALPHABET_AZ"`, or `"BOTH"` |
 | `source` | `enum` | `"web"` | Target suggestion engine: `"web"`, `"youtube"`, `"news"`, or `"shopping"` |
 | `country` | `string` | `"US"` | 2-letter ISO country code (`US`, `GB`, `CA`, `AU`, `DE`, `FR`...) |
 | `language` | `string` | `"en"` | 2-letter ISO language code (`en`, `es`, `de`, `fr`, `ja`...) |
@@ -40,12 +40,14 @@ Click **Start** right away using the pre-filled seed keywords (`"ai agent"`, `"s
 ```json
 {
   "seedKeyword": "ai agent",
+  "querySent": "best ai agent",
   "modifier": "best",
   "suggestion": "best ai agent frameworks for python",
   "rank": 1,
   "source": "web",
   "country": "US",
-  "language": "en"
+  "language": "en",
+  "scrapedAt": "2026-12-01T09:15:00.000Z"
 }
 ```
 
@@ -89,7 +91,7 @@ Add this Actor directly to **Claude Desktop**, **Cursor**, **Windsurf**, or **n8
 
 - **How fast is it?**
   Each autocomplete query returns `<1 KB` of JSON over pure HTTP, so expanding 30–100 deduplicated long-tail keywords typically completes in under 1 second.
-- **What is the difference between `QUESTIONS`, `AZ`, and `FULL`?**
-  `QUESTIONS` focuses on high-intent buyer and informational modifiers (`best`, `vs`, `how`, `alternative`); `AZ` appends letters `a`–`z` for broad topic coverage; `FULL` combines both.
+- **What is the difference between `QUESTIONS`, `ALPHABET_AZ`, and `BOTH`?**
+  `QUESTIONS` focuses on high-intent buyer and informational modifiers (`best`, `vs`, `how`, `alternative`); `ALPHABET_AZ` appends letters `a`–`z` for broad topic coverage; `BOTH` combines both.
 - **Can I pull YouTube or Google Shopping keywords?**
   Yes. Simply switch `source` to `"youtube"`, `"shopping"`, or `"news"` to target that vertical's autocomplete engine.

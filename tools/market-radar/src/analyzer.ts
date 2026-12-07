@@ -105,22 +105,28 @@ export interface BreakoutCandidate {
 
 const PLATFORM_DICT: Array<[RegExp, string, 'easy' | 'hard' | 'normal']> = [
   [/youtube/i, 'YouTube 视频', 'easy'],
-  [/reddit/i, 'Reddit 海外社区', 'easy'],
+  [/reddit/i, 'Reddit 海外社区', 'hard'],
   [/google\s*ads?\s*transparen/i, 'Google 广告透明度库', 'easy'],
+  [/google\s*autocomplete|google\s*suggest/i, 'Google 下拉联想词', 'easy'],
+  [/google\s*news/i, 'Google 新闻资讯', 'easy'],
+  [/google\s*trends/i, 'Google 趋势热度', 'hard'],
   [/google\s*maps?/i, 'Google 地图商家', 'normal'],
   [/google\s*flights?/i, 'Google 机票比价', 'normal'],
   [/google\s*images?/i, 'Google 图片搜索', 'easy'],
+  [/google\s*play|apple\s*app\s*store|\bapp\s*store\b/i, '应用商店与差评', 'easy'],
   [/google\s*search|serp/i, 'Google 搜索结果', 'normal'],
   [/facebook\s*ads?|meta\s*ads?/i, 'Facebook/Meta 广告库', 'hard'],
   [/tiktok\s*shop/i, 'TikTok 电商小店', 'hard'],
-  [/tiktok\s*creative/i, 'TikTok 创意广告中心', 'normal'],
+  [/tiktok\s*creative/i, 'TikTok 创意广告中心', 'hard'],
   [/tiktok/i, 'TikTok 短视频', 'hard'],
   [/instagram/i, 'Instagram 社媒', 'hard'],
   [/facebook/i, 'Facebook 社媒', 'hard'],
+  [/linkedin\s*ads?\s*library/i, 'LinkedIn 官方广告库', 'easy'],
   [/linkedin/i, 'LinkedIn 领英职场', 'hard'],
   [/threads/i, 'Threads 社媒', 'hard'],
   [/twitter|tweet|\bx\.com\b/i, 'X (推特)', 'hard'],
-  [/trustpilot/i, 'Trustpilot 企业口碑点评', 'easy'],
+  [/trustpilot/i, 'Trustpilot 企业口碑点评', 'normal'],
+  [/greenhouse|lever|ashby/i, '科技大厂 ATS 招聘板', 'easy'],
   [/shopify/i, 'Shopify 独立站', 'easy'],
   [/aliexpress/i, '速卖通跨境商品', 'normal'],
   [/amazon/i, '亚马逊电商', 'normal'],
@@ -392,10 +398,13 @@ export function analyzeNicheDemand(
   items: StoreActorItem[],
   totalMatchingActors: number,
 ): NicheAnalysisResult {
-  const tokens = [...new Set(keyword
+  const TLD_STOPWORDS = new Set(['com', 'org', 'net', 'io', 'co', 'dev', 'www', 'http', 'https']);
+  const rawTokens = [...new Set(keyword
     .toLowerCase()
     .split(/[^a-z0-9]+/)
     .filter((t) => t.length >= 2))];
+  const filteredTokens = rawTokens.filter((t) => !TLD_STOPWORDS.has(t));
+  const tokens = filteredTokens.length > 0 ? filteredTokens : rawTokens;
 
   // Filter out unrelated Apify Store fuzzy OR-fallback noise when searching multi-token phrases
   const relevantItems =

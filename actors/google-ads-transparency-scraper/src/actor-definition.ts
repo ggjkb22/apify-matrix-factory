@@ -17,7 +17,13 @@ const inputFields = z.object({
     .default([])
     .describe('Optional advertiser brand or legal names (resolved via SearchSuggestions RPC)'),
   advertiserIds: z
-    .array(z.string().regex(/^AR\d+$/, 'Advertiser ID must start with AR followed by digits'))
+    .array(
+      z
+        .string()
+        .trim()
+        .transform((s) => s.toUpperCase())
+        .pipe(z.string().regex(/^AR\d+$/, 'Advertiser ID must start with AR followed by digits')),
+    )
     .default([])
     .describe('Optional exact Google Advertiser IDs (e.g., "AR01625195283841286145")'),
   region: z
@@ -154,6 +160,7 @@ export const googleAdsActorDefinition: DualModeActorDefinition<typeof GoogleAdsI
         adFormat: input.adFormat as AdFormatFilter,
         maxAds: input.maxAdsPerTarget,
         enrichDetails: input.enrichDetails,
+        excludeCreativeKeys: seen,
         isAborting,
       });
 
@@ -213,14 +220,14 @@ export const googleAdsActorDefinition: DualModeActorDefinition<typeof GoogleAdsI
       },
       handler: async ({ args, http, billing }) => {
         const rawQuery = args.domain.trim();
-        const searchType: 'domain' | 'advertiserId' | 'advertiserName' = /^AR\d+$/.test(rawQuery)
+        const searchType: 'domain' | 'advertiserId' | 'advertiserName' = /^AR\d+$/i.test(rawQuery)
           ? 'advertiserId'
           : rawQuery.includes('.') && !rawQuery.includes(' ')
             ? 'domain'
             : 'advertiserName';
 
         const creatives = await scrapeGoogleAdsForTarget(
-          { query: rawQuery, type: searchType },
+          { query: searchType === 'advertiserId' ? rawQuery.toUpperCase() : rawQuery, type: searchType },
           {
             http,
             billing,

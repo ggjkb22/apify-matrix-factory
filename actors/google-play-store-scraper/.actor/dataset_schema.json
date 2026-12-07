@@ -3,39 +3,206 @@
   "fields": {
     "type": "object",
     "properties": {
-      "recordType": { "type": "string", "title": "Type" },
-      "appId": { "type": "string", "title": "Package ID" },
-      "title": { "type": "string", "title": "App Name" },
-      "rating": { "type": ["number", "null"], "title": "Stars" },
-      "sentiment": { "type": ["string", "null"], "title": "Sentiment" },
-      "sentimentScore": { "type": ["number", "null"], "title": "Sentiment Score" },
-      "painPointTags": { "type": "array", "items": { "type": "string" }, "title": "Pain Points" },
-      "content": { "type": "string", "title": "Review Text" },
-      "author": { "type": "string", "title": "Reviewer" },
-      "thumbsUpCount": { "type": "integer", "title": "Helpful" },
-      "developer": { "type": "string", "title": "Developer" },
-      "updatedAt": { "type": ["string", "null"], "title": "Date" }
+      "recordType": {
+        "type": "string",
+        "title": "Type"
+      },
+      "appId": {
+        "type": "string",
+        "title": "Package ID"
+      },
+      "title": {
+        "type": "string",
+        "title": "App Name"
+      },
+      "rating": {
+        "type": [
+          "number",
+          "null"
+        ],
+        "title": "Stars"
+      },
+      "sentiment": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "Sentiment"
+      },
+      "sentimentScore": {
+        "type": [
+          "number",
+          "null"
+        ],
+        "title": "Sentiment Score"
+      },
+      "painPointTags": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "title": "Pain Points"
+      },
+      "content": {
+        "type": "string",
+        "title": "Review Text"
+      },
+      "author": {
+        "type": "string",
+        "title": "Reviewer"
+      },
+      "thumbsUpCount": {
+        "type": "integer",
+        "title": "Helpful"
+      },
+      "developer": {
+        "type": "string",
+        "title": "Developer"
+      },
+      "updatedAt": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "Date"
+      },
+      "genre": {
+        "type": "string",
+        "title": "Genre"
+      },
+      "ratingCount": {
+        "type": "integer",
+        "title": "Rating Count"
+      },
+      "reviewCount": {
+        "type": "integer",
+        "title": "Review Count"
+      },
+      "installs": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "Installs"
+      },
+      "priceText": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "Price"
+      },
+      "iconUrl": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "Icon URL"
+      },
+      "description": {
+        "type": "string",
+        "title": "Description"
+      },
+      "playStoreUrl": {
+        "type": "string",
+        "title": "Play Store URL"
+      },
+      "reviewId": {
+        "type": "string",
+        "title": "Review ID"
+      },
+      "appVersion": {
+        "type": "string",
+        "title": "App Version"
+      },
+      "developerReplyText": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "Developer Reply"
+      },
+      "developerReplyAt": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "Developer Reply Date"
+      },
+      "country": {
+        "type": "string",
+        "title": "Country"
+      },
+      "language": {
+        "type": "string",
+        "title": "Language"
+      },
+      "scrapedAt": {
+        "type": "string",
+        "title": "Scraped At"
+      }
     }
   },
   "views": {
     "overview": {
       "title": "Google Play Results",
       "transformation": {
-        "fields": ["recordType", "appId", "title", "rating", "sentiment", "painPointTags", "content", "author", "thumbsUpCount", "updatedAt"]
+        "fields": [
+          "recordType",
+          "appId",
+          "title",
+          "rating",
+          "sentiment",
+          "painPointTags",
+          "content",
+          "author",
+          "thumbsUpCount",
+          "updatedAt"
+        ]
       },
       "display": {
         "component": "table",
         "properties": {
-          "recordType": { "label": "Type", "format": "text" },
-          "appId": { "label": "Package ID", "format": "text" },
-          "title": { "label": "App Name", "format": "text" },
-          "rating": { "label": "Stars", "format": "number" },
-          "sentiment": { "label": "Sentiment", "format": "text" },
-          "painPointTags": { "label": "Pain Points", "format": "array" },
-          "content": { "label": "Review Body", "format": "text" },
-          "author": { "label": "Reviewer", "format": "text" },
-          "thumbsUpCount": { "label": "Thumbs Up", "format": "number" },
-          "updatedAt": { "label": "Date", "format": "date" }
+          "recordType": {
+            "label": "Type",
+            "format": "text"
+          },
+          "appId": {
+            "label": "Package ID",
+            "format": "text"
+          },
+          "title": {
+            "label": "App Name",
+            "format": "text"
+          },
+          "rating": {
+            "label": "Stars",
+            "format": "number"
+          },
+          "sentiment": {
+            "label": "Sentiment",
+            "format": "text"
+          },
+          "painPointTags": {
+            "label": "Pain Points",
+            "format": "array"
+          },
+          "content": {
+            "label": "Review Body",
+            "format": "text"
+          },
+          "author": {
+            "label": "Reviewer",
+            "format": "text"
+          },
+          "thumbsUpCount": {
+            "label": "Thumbs Up",
+            "format": "number"
+          },
+          "updatedAt": {
+            "label": "Date",
+            "format": "text"
+          }
         }
       }
     }

@@ -42,8 +42,10 @@ function runBaselineSanityCheck(item, requiredFields) {
   for (const field of ["pageTitle", "html", "rawHtml", "errorMessage", "blockReason"]) {
     const val = record[field];
     if (typeof val === "string" && val.length > 0) {
+      const trimmedVal = val.trim();
       for (const pattern of ANTI_BOT_OR_ERROR_PATTERNS) {
-        if (pattern.test(val)) {
+        const matched = field === "pageTitle" ? trimmedVal.search(pattern) === 0 : pattern.test(trimmedVal);
+        if (matched) {
           return {
             valid: false,
             reason: `Detected anti-bot/error page signature in "${field}" (${pattern.source})`
@@ -171,6 +173,32 @@ var BillingGuard = class {
   }
   isBudgetExhausted() {
     return this.budgetExhausted;
+  }
+  estimateMaxAffordableItems(eventName, countsAsDatasetItem = true) {
+    if (!Object.hasOwn(this.events, eventName) || this.exhaustedEvents.has(eventName)) {
+      return 0;
+    }
+    let cap = Infinity;
+    if (countsAsDatasetItem && this.maxPaidDatasetItems !== void 0) {
+      cap = Math.min(cap, Math.max(0, Math.floor(this.maxPaidDatasetItems - this.totalDatasetItemsCharged)));
+    }
+    const spec = this.events[eventName];
+    if (this.maxTotalChargeUsd !== void 0) {
+      const remaining = this.maxTotalChargeUsd - this.getGrossRevenueUsd();
+      if (remaining < 0) return 0;
+      if (spec.priceUsd > 0) {
+        cap = Math.min(cap, Math.max(0, Math.floor((remaining + Number.EPSILON) / spec.priceUsd)));
+      } else if (this.maxTotalChargeUsd === 0) {
+        return 0;
+      }
+    }
+    if (!this.simulationMode && !this.chargeAdapter) {
+      const manager = Actor.getChargingManager();
+      if (!manager.isMultiTenant) {
+        cap = Math.min(cap, Math.max(0, manager.calculateMaxEventChargeCountWithinLimit(eventName)));
+      }
+    }
+    return cap;
   }
   getGrossRevenueUsd() {
     let total = 0;
@@ -689,6 +717,7 @@ var HttpEngine = class {
     });
   }
   async executeWithRetry(options) {
+    const initialUrl = new URL(options.url);
     const maxRetries = options.maxRetries ?? this.maxRetries;
     const timeoutMs = options.timeoutMs ?? this.timeoutMs;
     let currentTier = options.proxyTier ?? this.defaultProxyTier;
@@ -758,14 +787,16 @@ var HttpEngine = class {
         }
       }
       const isGoogleFrontEnd = /(?:^|\.)(?:google\.com|youtube\.com|googleusercontent\.com|googlesyndication\.com)$/i.test(
-        new URL(options.url).hostname
+        initialUrl.hostname
       );
       const enableHttp2 = !options.publicTarget && (options.http2 ?? (!isGoogleFrontEnd && attempt === 1));
       try {
-        let origin = new URL(options.url);
+        let origin = new URL(initialUrl.href);
         for (const [key, value] of Object.entries(cleanSearchParams)) origin.searchParams.set(key, String(value));
         const localProxyUrl = getEnvProxyUrl();
-        const target = options.publicTarget ? await pinPublicTarget(origin, localProxyUrl, this.publicDnsCache) : origin;
+        const useExternalProxy = currentTier !== "direct" && Boolean(proxyUrl);
+        const pinned = options.publicTarget ? await pinPublicTarget(origin, localProxyUrl, this.publicDnsCache) : origin;
+        const target = options.publicTarget && useExternalProxy ? origin : pinned;
         if (options.publicTarget) {
           for (const k of Object.keys(headers)) {
             if (k.toLowerCase() === "host") delete headers[k];
@@ -781,7 +812,10 @@ var HttpEngine = class {
           ...bodyPayload !== void 0 ? { body: bodyPayload } : {},
           ...proxyUrl ? { proxyUrl } : {},
           http2: enableHttp2,
-          https: { rejectUnauthorized: true, ...options.publicTarget ? { serverName: tlsName(origin) } : {} },
+          https: {
+            rejectUnauthorized: true,
+            ...options.publicTarget && !useExternalProxy ? { serverName: tlsName(origin) } : {}
+          },
           ...options.publicTarget ? { hooks: {
             beforeRedirect: [(async (redirect, response) => {
               const next = new URL(response.headers.location, origin);
@@ -789,9 +823,12 @@ var HttpEngine = class {
                 delete redirect.headers.authorization;
                 delete redirect.headers.cookie;
               }
-              redirect.url = await pinPublicTarget(next, localProxyUrl, this.publicDnsCache);
+              const nextPinned = await pinPublicTarget(next, localProxyUrl, this.publicDnsCache);
+              redirect.url = useExternalProxy ? next : nextPinned;
               redirect.headers.host = next.host;
-              redirect.https.serverName = tlsName(next);
+              if (!useExternalProxy) {
+                redirect.https.serverName = tlsName(next);
+              }
               origin = next;
             })]
           } } : {},
@@ -827,7 +864,9 @@ var HttpEngine = class {
           this.totalBytesDownloaded += chunk.length;
           this.estimatedProxyCostUsd += chunk.length / 1024 ** 3 * proxyRate;
           if (rawBytes > this.maxResponseBytes) {
-            throw new Error(`[CostGuard] Response exceeds ${this.maxResponseBytes} bytes`);
+            const limitErr = new Error(`[CostGuard] Response exceeds ${this.maxResponseBytes} bytes`);
+            stream.destroy(limitErr);
+            throw limitErr;
           }
           chunks.push(chunk);
         }
@@ -966,7 +1005,8 @@ function buildMcpServerInstance(definition, reqHeaders, toolCapacity, signal, op
         try {
           const httpEngine = new HttpEngine({ ...definition.httpOptions, signal });
           const headerBudgetRaw = reqHeaders["x-apify-max-total-charge-usd"];
-          const headerBudget = typeof headerBudgetRaw === "string" && Number.isFinite(Number(headerBudgetRaw)) ? Number(headerBudgetRaw) : void 0;
+          const parsedHeaderBudget = typeof headerBudgetRaw === "string" && headerBudgetRaw.trim() !== "" ? Number(headerBudgetRaw) : NaN;
+          const headerBudget = Number.isFinite(parsedHeaderBudget) && parsedHeaderBudget >= 0 ? parsedHeaderBudget : void 0;
           const requestIdRaw = reqHeaders["x-actor-request-id"];
           const requestId = typeof requestIdRaw === "string" && requestIdRaw.trim().length > 0 ? requestIdRaw.trim() : void 0;
           const billing = new BillingGuard({
@@ -1213,7 +1253,10 @@ async function runDualModeActor(definition) {
   const log = createDefaultLogger();
   if (isStandbyExecution()) {
     const handle = await startStandbyServer(definition);
+    let shuttingDown = false;
     const shutdown = async () => {
+      if (shuttingDown) return;
+      shuttingDown = true;
       log.info(`[DualModeRunner] Shutting down Standby MCP server for ${definition.name}...`);
       await handle.close().catch(() => void 0);
       await Actor3.exit();
@@ -1224,20 +1267,25 @@ async function runDualModeActor(definition) {
     return;
   }
   let aborting = false;
+  const abortController = new AbortController();
   Actor3.on("aborting", () => {
     aborting = true;
-    log.warning(`[DualModeRunner] Received aborting signal \u2014 finishing in-flight items cleanly.`);
+    abortController.abort();
+    log.warning(`[DualModeRunner] Received aborting signal \u2014 stopping in-flight requests cleanly.`);
   });
+  let httpEngine;
+  let billing;
   try {
     const rawInput = await Actor3.getInput() ?? {};
     const parsedInput = definition.inputSchema.parse(rawInput);
     const proxyConfiguration = definition.extractProxyConfig?.(parsedInput);
     const maxTotalChargeUsd = definition.extractMaxChargeUsd?.(parsedInput);
-    const httpEngine = new HttpEngine({
+    httpEngine = new HttpEngine({
       ...definition.httpOptions,
-      proxyConfiguration
+      proxyConfiguration,
+      signal: abortController.signal
     });
-    const billing = new BillingGuard({
+    billing = new BillingGuard({
       actorName: definition.name,
       events: definition.events,
       maxTotalChargeUsd,
@@ -1260,6 +1308,17 @@ async function runDualModeActor(definition) {
     });
     await Actor3.exit();
   } catch (err) {
+    if (aborting && billing && httpEngine) {
+      log.warning(`[DualModeRunner] Run aborted cleanly during execution.`);
+      const telemetry = billing.printMarginReport();
+      await Actor3.setValue("RUN_SUMMARY", {
+        ...telemetry,
+        aborted: true,
+        httpStats: httpEngine.getStats()
+      }).catch(() => void 0);
+      await Actor3.exit();
+      return;
+    }
     const message = err instanceof Error ? err.message : String(err);
     log.error(`[DualModeRunner] Batch run failed: ${message}`);
     await Actor3.fail(message);
@@ -1310,7 +1369,27 @@ var REGION_GEO_CODES = {
   AE: 2784,
   IL: 2376,
   ZA: 2710,
-  NZ: 2554
+  NZ: 2554,
+  IE: 2372,
+  AT: 2040,
+  BE: 2056,
+  DK: 2208,
+  FI: 2246,
+  NO: 2578,
+  PT: 2620,
+  GR: 2300,
+  CZ: 2203,
+  RO: 2642,
+  HU: 2348,
+  TR: 2792,
+  SA: 2682,
+  TH: 2764,
+  VN: 2704,
+  ID: 2360,
+  MY: 2458,
+  PH: 2608,
+  CL: 2152,
+  CO: 2170
 };
 var GEO_CODE_TO_ISO = Object.entries(REGION_GEO_CODES).reduce(
   (acc, [iso, id]) => {
@@ -1354,7 +1433,10 @@ function yyyymmddToIsoDate(numRaw) {
   return `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}`;
 }
 function decodeHtmlEntities(input) {
-  return input.replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/[\u2066\u2067\u2068\u2069\u200e\u200f]/g, "").trim();
+  return input.replace(/&quot;/g, '"').replace(/&#39;|&apos;|&#x27;/gi, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&#(?:x([0-9a-f]+)|(\d+));/gi, (_, hex, dec) => {
+    const code = hex ? parseInt(hex, 16) : Number(dec);
+    return code > 0 && code <= 1114111 && (code < 55296 || code > 57343) ? String.fromCodePoint(code) : "";
+  }).replace(/&amp;/g, "&").replace(/[\u2066\u2067\u2068\u2069\u200e\u200f]/g, "").trim();
 }
 function parseSearchSuggestionsResponse(raw) {
   const root = raw ?? {};
@@ -1444,14 +1526,21 @@ function parsePreviewJsContent(jsSource) {
   );
   const youtubeVideoId = ytMatch?.[1] ?? null;
   const unescaped = jsSource.replace(/\\x([0-9a-fA-F]{2})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16))).replace(/\\u([0-9a-fA-F]{4})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
-  const htmlStart = unescaped.indexOf("<!doctype") >= 0 ? unescaped.indexOf("<!doctype") : unescaped.indexOf("<html");
-  const htmlEnd = unescaped.lastIndexOf("</html>");
+  const startMatch = unescaped.match(/<!doctype|<html/i);
+  const endMatch = [...unescaped.matchAll(/<\/html>/gi)].at(-1);
+  const htmlStart = startMatch?.index ?? -1;
+  const htmlEnd = endMatch?.index ?? -1;
   const htmlBody = htmlStart >= 0 && htmlEnd > htmlStart ? unescaped.slice(htmlStart, htmlEnd + 7) : "";
   let landingPageUrl = null;
   for (const match of unescaped.matchAll(/(?:adurl=|dest_url=)([^"&'\\\s<>]+)/gi)) {
     try {
       const candidate = decodeURIComponent(match[1]);
-      if (/^https?:\/\//i.test(candidate) && !candidate.includes("google")) {
+      const parsed = new URL(candidate);
+      const host = parsed.hostname.toLowerCase();
+      const isAdServerHost = /(?:^|\.)(?:googleadservices\.com|googlesyndication\.com|doubleclick\.net|googleusercontent\.com|adstransparency\.google\.com)$/i.test(
+        host
+      ) || /(?:^|\.)google\./i.test(host) && /^\/(?:aclk|pagead|url)\b/i.test(parsed.pathname);
+      if ((parsed.protocol === "https:" || parsed.protocol === "http:") && !isAdServerHost) {
         landingPageUrl = candidate;
         break;
       }
@@ -1571,14 +1660,17 @@ async function enrichCreativeRecord(http2, creative) {
     let jsSource;
     const scriptUrl = creative.previewScriptUrl ?? rpcData?.["1"]?.["5"]?.[0]?.["1"]?.["4"];
     if (scriptUrl && scriptUrl.startsWith("https://")) {
-      const jsRes = await http2.request({
-        publicTarget: true,
-        url: scriptUrl,
-        method: "GET",
-        maxRetries: 1
-      });
-      if (jsRes.statusCode === 200) {
-        jsSource = jsRes.text;
+      const scriptHost = new URL(scriptUrl).hostname.toLowerCase();
+      if (/(?:^|\.)(?:googleusercontent\.com|googlesyndication\.com|2mdn\.net|doubleclick\.net)$/i.test(scriptHost)) {
+        const jsRes = await http2.request({
+          url: scriptUrl,
+          method: "GET",
+          http2: false,
+          maxRetries: 1
+        });
+        if (jsRes.statusCode === 200) {
+          jsSource = jsRes.text;
+        }
       }
     }
     return parseCreativeDetailResponse(rpcData, jsSource);
@@ -1594,8 +1686,12 @@ async function scrapeGoogleAdsForTarget(target, options) {
     adFormat = "ALL",
     maxAds = 20,
     enrichDetails = false,
+    excludeCreativeKeys,
     isAborting
   } = options;
+  const affordableAds = billing ? billing.estimateMaxAffordableItems("ad-scraped") : Infinity;
+  const effectiveMaxAds = Math.min(maxAds, affordableAds);
+  if (effectiveMaxAds <= 0) return [];
   const normalizedRegion = region.trim().toUpperCase();
   const geoCode = normalizedRegion === "ALL" || normalizedRegion === "ANYWHERE" ? void 0 : REGION_GEO_CODES[normalizedRegion];
   if (geoCode === void 0 && normalizedRegion !== "ALL" && normalizedRegion !== "ANYWHERE") {
@@ -1626,9 +1722,9 @@ async function scrapeGoogleAdsForTarget(target, options) {
   const seenCreatives = /* @__PURE__ */ new Set();
   const seenTokens = /* @__PURE__ */ new Set();
   let pageToken = null;
-  while (results.length < maxAds) {
+  while (results.length < effectiveMaxAds) {
     if (isAborting?.() || billing?.isBudgetExhausted()) break;
-    const remaining = maxAds - results.length;
+    const remaining = effectiveMaxAds - results.length;
     const pageSize = Math.min(40, Math.max(10, remaining));
     const filterSpec = {};
     if (adFormat !== "ALL" && FORMAT_NAME_TO_CODE[adFormat]) {
@@ -1661,10 +1757,11 @@ async function scrapeGoogleAdsForTarget(target, options) {
     if (parsed.creatives.length === 0) break;
     const sizeBeforePage = seenCreatives.size;
     for (const creative of parsed.creatives) {
-      if (results.length >= maxAds || isAborting?.() || billing?.isBudgetExhausted()) break;
+      if (results.length >= effectiveMaxAds || isAborting?.() || billing?.isBudgetExhausted()) break;
       const id = `${creative.advertiserId}/${creative.creativeId}`;
       if (seenCreatives.has(id)) continue;
       seenCreatives.add(id);
+      if (excludeCreativeKeys?.has(id)) continue;
       if (enrichDetails) {
         const details = await enrichCreativeRecord(http2, creative);
         if (details) {
@@ -1687,7 +1784,9 @@ async function scrapeGoogleAdsForTarget(target, options) {
 var inputFields = z.object({
   domains: z.array(z.string().min(1)).default([]).describe('Advertiser domains to search in Google Ads Transparency Center (e.g., "shopify.com", "monday.com")'),
   advertiserNames: z.array(z.string().min(1)).default([]).describe("Optional advertiser brand or legal names (resolved via SearchSuggestions RPC)"),
-  advertiserIds: z.array(z.string().regex(/^AR\d+$/, "Advertiser ID must start with AR followed by digits")).default([]).describe('Optional exact Google Advertiser IDs (e.g., "AR01625195283841286145")'),
+  advertiserIds: z.array(
+    z.string().trim().transform((s) => s.toUpperCase()).pipe(z.string().regex(/^AR\d+$/, "Advertiser ID must start with AR followed by digits"))
+  ).default([]).describe('Optional exact Google Advertiser IDs (e.g., "AR01625195283841286145")'),
   region: z.string().default("US").describe('ISO country code (e.g., "US", "GB", "DE", "CA", "AU", "FR", "JP") or "ALL" for worldwide'),
   adFormat: z.enum(["ALL", "TEXT", "IMAGE", "VIDEO"]).default("ALL").describe("Filter creatives by format"),
   maxAdsPerTarget: z.number().int().min(1).max(2e3).default(15).describe("Maximum creatives to extract per target domain/advertiser"),
@@ -1787,6 +1886,7 @@ var googleAdsActorDefinition = {
         adFormat: input.adFormat,
         maxAds: input.maxAdsPerTarget,
         enrichDetails: input.enrichDetails,
+        excludeCreativeKeys: seen,
         isAborting
       });
       let targetPushed = 0;
@@ -1824,9 +1924,9 @@ var googleAdsActorDefinition = {
       },
       handler: async ({ args, http: http2, billing }) => {
         const rawQuery = args.domain.trim();
-        const searchType = /^AR\d+$/.test(rawQuery) ? "advertiserId" : rawQuery.includes(".") && !rawQuery.includes(" ") ? "domain" : "advertiserName";
+        const searchType = /^AR\d+$/i.test(rawQuery) ? "advertiserId" : rawQuery.includes(".") && !rawQuery.includes(" ") ? "domain" : "advertiserName";
         const creatives = await scrapeGoogleAdsForTarget(
-          { query: rawQuery, type: searchType },
+          { query: searchType === "advertiserId" ? rawQuery.toUpperCase() : rawQuery, type: searchType },
           {
             http: http2,
             billing,

@@ -8,6 +8,7 @@
       "type": "array",
       "description": "Use prefix format (greenhouse:anthropic, lever:spotify, ashby:openai), career board URLs, or bare company slugs. Pre-filled so clicking Start works immediately.",
       "editor": "stringList",
+      "minItems": 1,
       "default": ["greenhouse:anthropic", "lever:spotify"],
       "prefill": ["greenhouse:anthropic", "lever:spotify"]
     },

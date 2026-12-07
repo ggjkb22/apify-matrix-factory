@@ -1,7 +1,12 @@
 node_modules
 storage
+apify_storage
+crawlee_storage
 .git
 src
+*.test.ts
 tsconfig.json
 tsup.config.ts
+.env
 *.log
+dist/*.map

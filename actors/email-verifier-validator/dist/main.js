@@ -1,16 +1,5 @@
-// ../../packages/actor-core/dist/index.js
+// ../../packages/actor-core/src/billing-guard.ts
 import { Actor, log as crawleeLog } from "apify";
-import http from "http";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { Actor as Actor3, log as crawleeLog3 } from "apify";
-import { Actor as Actor2, log as crawleeLog2 } from "apify";
-import { gotScraping as gotScraping2 } from "got-scraping";
-import { isIP as isIP2 } from "net";
-import { setTimeout as delay } from "timers/promises";
-import { gotScraping } from "got-scraping";
-import { lookup } from "dns/promises";
-import { BlockList, isIP } from "net";
 var ANTI_BOT_OR_ERROR_PATTERNS = [
   /attention required!\s*\|\s*cloudflare/i,
   /just a moment\.{3}/i,
@@ -53,8 +42,10 @@ function runBaselineSanityCheck(item, requiredFields) {
   for (const field of ["pageTitle", "html", "rawHtml", "errorMessage", "blockReason"]) {
     const val = record[field];
     if (typeof val === "string" && val.length > 0) {
+      const trimmedVal = val.trim();
       for (const pattern of ANTI_BOT_OR_ERROR_PATTERNS) {
-        if (pattern.test(val)) {
+        const matched = field === "pageTitle" ? trimmedVal.search(pattern) === 0 : pattern.test(trimmedVal);
+        if (matched) {
           return {
             valid: false,
             reason: `Detected anti-bot/error page signature in "${field}" (${pattern.source})`
@@ -182,6 +173,32 @@ var BillingGuard = class {
   }
   isBudgetExhausted() {
     return this.budgetExhausted;
+  }
+  estimateMaxAffordableItems(eventName, countsAsDatasetItem = true) {
+    if (!Object.hasOwn(this.events, eventName) || this.exhaustedEvents.has(eventName)) {
+      return 0;
+    }
+    let cap = Infinity;
+    if (countsAsDatasetItem && this.maxPaidDatasetItems !== void 0) {
+      cap = Math.min(cap, Math.max(0, Math.floor(this.maxPaidDatasetItems - this.totalDatasetItemsCharged)));
+    }
+    const spec = this.events[eventName];
+    if (this.maxTotalChargeUsd !== void 0) {
+      const remaining = this.maxTotalChargeUsd - this.getGrossRevenueUsd();
+      if (remaining < 0) return 0;
+      if (spec.priceUsd > 0) {
+        cap = Math.min(cap, Math.max(0, Math.floor((remaining + Number.EPSILON) / spec.priceUsd)));
+      } else if (this.maxTotalChargeUsd === 0) {
+        return 0;
+      }
+    }
+    if (!this.simulationMode && !this.chargeAdapter) {
+      const manager = Actor.getChargingManager();
+      if (!manager.isMultiTenant) {
+        cap = Math.min(cap, Math.max(0, manager.calculateMaxEventChargeCountWithinLimit(eventName)));
+      }
+    }
+    return cap;
   }
   getGrossRevenueUsd() {
     let total = 0;
@@ -385,6 +402,23 @@ var BillingGuard = class {
     return r;
   }
 };
+
+// ../../packages/actor-core/src/dual-mode-runner.ts
+import http from "http";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { Actor as Actor3, log as crawleeLog3 } from "apify";
+
+// ../../packages/actor-core/src/http-engine.ts
+import { Actor as Actor2, log as crawleeLog2 } from "apify";
+import { gotScraping as gotScraping2 } from "got-scraping";
+import { isIP as isIP2 } from "net";
+import { setTimeout as delay } from "timers/promises";
+
+// ../../packages/actor-core/src/public-target.ts
+import { gotScraping } from "got-scraping";
+import { lookup } from "dns/promises";
+import { BlockList, isIP } from "net";
 var reserved = new BlockList();
 var reservedV4 = [
   ["0.0.0.0", 8],
@@ -473,6 +507,8 @@ async function pinPublicTarget(origin, localProxyUrl, cache) {
   pinned.hostname = version === 6 ? `[${address}]` : address;
   return pinned;
 }
+
+// ../../packages/actor-core/src/http-engine.ts
 var BROWSER_PROFILES = [
   {
     os: "windows",
@@ -681,6 +717,7 @@ var HttpEngine = class {
     });
   }
   async executeWithRetry(options) {
+    const initialUrl = new URL(options.url);
     const maxRetries = options.maxRetries ?? this.maxRetries;
     const timeoutMs = options.timeoutMs ?? this.timeoutMs;
     let currentTier = options.proxyTier ?? this.defaultProxyTier;
@@ -750,14 +787,16 @@ var HttpEngine = class {
         }
       }
       const isGoogleFrontEnd = /(?:^|\.)(?:google\.com|youtube\.com|googleusercontent\.com|googlesyndication\.com)$/i.test(
-        new URL(options.url).hostname
+        initialUrl.hostname
       );
       const enableHttp2 = !options.publicTarget && (options.http2 ?? (!isGoogleFrontEnd && attempt === 1));
       try {
-        let origin = new URL(options.url);
+        let origin = new URL(initialUrl.href);
         for (const [key, value] of Object.entries(cleanSearchParams)) origin.searchParams.set(key, String(value));
         const localProxyUrl = getEnvProxyUrl();
-        const target = options.publicTarget ? await pinPublicTarget(origin, localProxyUrl, this.publicDnsCache) : origin;
+        const useExternalProxy = currentTier !== "direct" && Boolean(proxyUrl);
+        const pinned = options.publicTarget ? await pinPublicTarget(origin, localProxyUrl, this.publicDnsCache) : origin;
+        const target = options.publicTarget && useExternalProxy ? origin : pinned;
         if (options.publicTarget) {
           for (const k of Object.keys(headers)) {
             if (k.toLowerCase() === "host") delete headers[k];
@@ -773,7 +812,10 @@ var HttpEngine = class {
           ...bodyPayload !== void 0 ? { body: bodyPayload } : {},
           ...proxyUrl ? { proxyUrl } : {},
           http2: enableHttp2,
-          https: { rejectUnauthorized: true, ...options.publicTarget ? { serverName: tlsName(origin) } : {} },
+          https: {
+            rejectUnauthorized: true,
+            ...options.publicTarget && !useExternalProxy ? { serverName: tlsName(origin) } : {}
+          },
           ...options.publicTarget ? { hooks: {
             beforeRedirect: [(async (redirect, response) => {
               const next = new URL(response.headers.location, origin);
@@ -781,9 +823,12 @@ var HttpEngine = class {
                 delete redirect.headers.authorization;
                 delete redirect.headers.cookie;
               }
-              redirect.url = await pinPublicTarget(next, localProxyUrl, this.publicDnsCache);
+              const nextPinned = await pinPublicTarget(next, localProxyUrl, this.publicDnsCache);
+              redirect.url = useExternalProxy ? next : nextPinned;
               redirect.headers.host = next.host;
-              redirect.https.serverName = tlsName(next);
+              if (!useExternalProxy) {
+                redirect.https.serverName = tlsName(next);
+              }
               origin = next;
             })]
           } } : {},
@@ -819,7 +864,9 @@ var HttpEngine = class {
           this.totalBytesDownloaded += chunk.length;
           this.estimatedProxyCostUsd += chunk.length / 1024 ** 3 * proxyRate;
           if (rawBytes > this.maxResponseBytes) {
-            throw new Error(`[CostGuard] Response exceeds ${this.maxResponseBytes} bytes`);
+            const limitErr = new Error(`[CostGuard] Response exceeds ${this.maxResponseBytes} bytes`);
+            stream.destroy(limitErr);
+            throw limitErr;
           }
           chunks.push(chunk);
         }
@@ -880,6 +927,8 @@ var HttpEngine = class {
     return Math.min(15e3, exp + jitter);
   }
 };
+
+// ../../packages/actor-core/src/dual-mode-runner.ts
 function createDefaultLogger() {
   return {
     info: (msg, data) => data ? crawleeLog3.info(msg, data) : crawleeLog3.info(msg),
@@ -956,7 +1005,8 @@ function buildMcpServerInstance(definition, reqHeaders, toolCapacity, signal, op
         try {
           const httpEngine = new HttpEngine({ ...definition.httpOptions, signal });
           const headerBudgetRaw = reqHeaders["x-apify-max-total-charge-usd"];
-          const headerBudget = typeof headerBudgetRaw === "string" && Number.isFinite(Number(headerBudgetRaw)) ? Number(headerBudgetRaw) : void 0;
+          const parsedHeaderBudget = typeof headerBudgetRaw === "string" && headerBudgetRaw.trim() !== "" ? Number(headerBudgetRaw) : NaN;
+          const headerBudget = Number.isFinite(parsedHeaderBudget) && parsedHeaderBudget >= 0 ? parsedHeaderBudget : void 0;
           const requestIdRaw = reqHeaders["x-actor-request-id"];
           const requestId = typeof requestIdRaw === "string" && requestIdRaw.trim().length > 0 ? requestIdRaw.trim() : void 0;
           const billing = new BillingGuard({
@@ -1203,7 +1253,10 @@ async function runDualModeActor(definition) {
   const log = createDefaultLogger();
   if (isStandbyExecution()) {
     const handle = await startStandbyServer(definition);
+    let shuttingDown = false;
     const shutdown = async () => {
+      if (shuttingDown) return;
+      shuttingDown = true;
       log.info(`[DualModeRunner] Shutting down Standby MCP server for ${definition.name}...`);
       await handle.close().catch(() => void 0);
       await Actor3.exit();
@@ -1214,20 +1267,25 @@ async function runDualModeActor(definition) {
     return;
   }
   let aborting = false;
+  const abortController = new AbortController();
   Actor3.on("aborting", () => {
     aborting = true;
-    log.warning(`[DualModeRunner] Received aborting signal \u2014 finishing in-flight items cleanly.`);
+    abortController.abort();
+    log.warning(`[DualModeRunner] Received aborting signal \u2014 stopping in-flight requests cleanly.`);
   });
+  let httpEngine;
+  let billing;
   try {
     const rawInput = await Actor3.getInput() ?? {};
     const parsedInput = definition.inputSchema.parse(rawInput);
     const proxyConfiguration = definition.extractProxyConfig?.(parsedInput);
     const maxTotalChargeUsd = definition.extractMaxChargeUsd?.(parsedInput);
-    const httpEngine = new HttpEngine({
+    httpEngine = new HttpEngine({
       ...definition.httpOptions,
-      proxyConfiguration
+      proxyConfiguration,
+      signal: abortController.signal
     });
-    const billing = new BillingGuard({
+    billing = new BillingGuard({
       actorName: definition.name,
       events: definition.events,
       maxTotalChargeUsd,
@@ -1250,14 +1308,29 @@ async function runDualModeActor(definition) {
     });
     await Actor3.exit();
   } catch (err) {
+    if (aborting && billing && httpEngine) {
+      log.warning(`[DualModeRunner] Run aborted cleanly during execution.`);
+      const telemetry = billing.printMarginReport();
+      await Actor3.setValue("RUN_SUMMARY", {
+        ...telemetry,
+        aborted: true,
+        httpStats: httpEngine.getStats()
+      }).catch(() => void 0);
+      await Actor3.exit();
+      return;
+    }
     const message = err instanceof Error ? err.message : String(err);
     log.error(`[DualModeRunner] Batch run failed: ${message}`);
     await Actor3.fail(message);
   }
 }
+
+// ../../packages/actor-core/src/types.ts
 function defineMcpTool(tool) {
   return tool;
 }
+
+// ../../packages/actor-core/src/index.ts
 function withTargetDefaults(input, targetKeys, defaults) {
   if (!input || typeof input !== "object" || Array.isArray(input)) return input;
   const record = input;
@@ -1429,8 +1502,11 @@ function parseBulkEmailsText(rawText) {
   if (!rawText || !rawText.trim()) return [];
   const found = /* @__PURE__ */ new Set();
   for (const m of rawText.matchAll(/[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+/gi)) {
-    const email = m[0].toLowerCase();
-    if (EMAIL_SYNTAX_RE.test(email)) found.add(email);
+    const email = m[0].replace(/^['*._]+/, "").replace(/['*._]+$/, "").toLowerCase();
+    const local = email.split("@", 1)[0] ?? "";
+    if (email.length <= 254 && EMAIL_SYNTAX_RE.test(email) && !local.startsWith(".") && !local.endsWith(".") && !local.includes("..")) {
+      found.add(email);
+    }
   }
   return Array.from(found);
 }
@@ -1491,53 +1567,72 @@ async function queryDoh(http2, name, type) {
   }
   return null;
 }
-async function resolveDomainDnsProfile(http2, domain, checkSpfDmarc, cache) {
+function isDisposableDomain(domain) {
+  if (DISPOSABLE_DOMAINS.has(domain)) return true;
+  const parts = domain.split(".");
+  for (let i = 1; i < parts.length - 1; i++) {
+    if (DISPOSABLE_DOMAINS.has(parts.slice(i).join("."))) return true;
+  }
+  return false;
+}
+async function resolveDomainDnsProfile(http2, domain, checkSpfDmarc, cache, inflight) {
   const key = `${domain}|${checkSpfDmarc ? "1" : "0"}`;
   const cached = cache.get(key);
   if (cached) return cached;
-  const mxRes = await queryDoh(http2, domain, "MX");
-  if (!mxRes) throw new DnsLookupError(`MX lookup unavailable for ${domain}`);
-  const mxAnswers = mxRes.Answer ?? [];
-  const mxRecords = mxAnswers.filter((a) => a.type === 15 && typeof a.data === "string").map((a) => {
-    const parts = String(a.data).trim().split(/\s+/);
-    const priority = Number(parts[0]);
-    const host = (parts[1] ?? parts[0] ?? "").replace(/\.$/, "").toLowerCase();
-    return { priority, host };
-  }).filter((x) => x.host.length > 0 && x.host !== ".").sort((a, b) => a.priority - b.priority);
-  const mxHosts = Array.from(new Set(mxRecords.map((m) => m.host)));
-  const hasMx = mxHosts.length > 0;
-  let hasImplicitMx = false;
-  if (!hasMx && mxRes.Status === 0 && !mxAnswers.some((a) => a.type === 15)) {
-    const addresses = await Promise.all([queryDoh(http2, domain, "A"), queryDoh(http2, domain, "AAAA")]);
-    hasImplicitMx = addresses.some((r) => r?.Answer?.some((a) => a.type === 1 || a.type === 28));
-    if (!hasImplicitMx && addresses.includes(null)) {
-      throw new DnsLookupError(`Address lookup unavailable for ${domain}`);
+  const existing = inflight?.get(key);
+  if (existing) return await existing;
+  const task = (async () => {
+    const mxRes = await queryDoh(http2, domain, "MX");
+    if (!mxRes) throw new DnsLookupError(`MX lookup unavailable for ${domain}`);
+    const mxAnswers = mxRes.Answer ?? [];
+    const mxRecords = mxAnswers.filter((a) => a.type === 15 && typeof a.data === "string").map((a) => {
+      const parts = String(a.data).trim().split(/\s+/);
+      const priority = Number(parts[0]);
+      const host = parts.length >= 2 ? (parts[1] ?? "").replace(/\.$/, "").toLowerCase() : "";
+      return { priority, host };
+    }).filter((x) => Number.isFinite(x.priority) && x.host.length > 0 && x.host !== ".").sort((a, b) => a.priority - b.priority);
+    const mxHosts = Array.from(new Set(mxRecords.map((m) => m.host)));
+    const hasMx = mxHosts.length > 0;
+    let hasImplicitMx = false;
+    if (!hasMx && mxRes.Status === 0 && !mxAnswers.some((a) => a.type === 15)) {
+      const addresses = await Promise.all([queryDoh(http2, domain, "A"), queryDoh(http2, domain, "AAAA")]);
+      hasImplicitMx = addresses.some((r) => r?.Answer?.some((a) => a.type === 1 || a.type === 28));
+      if (!hasImplicitMx && addresses.includes(null)) {
+        throw new DnsLookupError(`Address lookup unavailable for ${domain}`);
+      }
     }
+    let hasSpf = null;
+    let hasDmarc = null;
+    if (checkSpfDmarc && hasMx) {
+      const [txtRes, dmarcRes] = await Promise.all([
+        queryDoh(http2, domain, "TXT"),
+        queryDoh(http2, `_dmarc.${domain}`, "TXT")
+      ]);
+      hasSpf = txtRes && (txtRes.Answer ?? []).some(
+        (a) => a.type === 16 && /^"?v=spf1\b/i.test(a.data ?? "")
+      );
+      hasDmarc = dmarcRes && (dmarcRes.Answer ?? []).some(
+        (a) => a.type === 16 && /^"?v=DMARC1\b/i.test(a.data ?? "")
+      );
+    }
+    const profile = {
+      hasMx,
+      hasImplicitMx,
+      mxHosts,
+      mailProvider: detectMailProvider(mxHosts),
+      hasSpf,
+      hasDmarc
+    };
+    if (cache.size >= 1e4) cache.delete(cache.keys().next().value);
+    cache.set(key, profile);
+    return profile;
+  })();
+  inflight?.set(key, task);
+  try {
+    return await task;
+  } finally {
+    inflight?.delete(key);
   }
-  let hasSpf = null;
-  let hasDmarc = null;
-  if (checkSpfDmarc && hasMx) {
-    const [txtRes, dmarcRes] = await Promise.all([
-      queryDoh(http2, domain, "TXT"),
-      queryDoh(http2, `_dmarc.${domain}`, "TXT")
-    ]);
-    hasSpf = txtRes && (txtRes.Answer ?? []).some(
-      (a) => a.type === 16 && /^"?v=spf1\b/i.test(a.data ?? "")
-    );
-    hasDmarc = dmarcRes && (dmarcRes.Answer ?? []).some(
-      (a) => a.type === 16 && /^"?v=DMARC1\b/i.test(a.data ?? "")
-    );
-  }
-  const profile = {
-    hasMx,
-    hasImplicitMx,
-    mxHosts,
-    mailProvider: detectMailProvider(mxHosts),
-    hasSpf,
-    hasDmarc
-  };
-  cache.set(key, profile);
-  return profile;
 }
 async function verifySingleEmail(http2, rawEmail, options) {
   const email = rawEmail.trim().toLowerCase();
@@ -1570,7 +1665,7 @@ async function verifySingleEmail(http2, rawEmail, options) {
   const domain = email.slice(atIdx + 1);
   const typoDomain = DOMAIN_TYPO_MAP[domain] ?? null;
   const suggestedFix = typoDomain ? `${localPart}@${typoDomain}` : null;
-  const isDisposable = DISPOSABLE_DOMAINS.has(domain);
+  const isDisposable = isDisposableDomain(domain);
   const isFreeProvider = FREE_PROVIDERS.has(domain);
   const baseLocal = localPart.split("+")[0] ?? localPart;
   const isRoleAccount = ROLE_LOCALS.has(baseLocal);
@@ -1578,7 +1673,8 @@ async function verifySingleEmail(http2, rawEmail, options) {
     http2,
     domain,
     options.checkSpfDmarc,
-    options.dnsCache
+    options.dnsCache,
+    options.inflightDns
   );
   let status;
   let score = 0;
@@ -1684,30 +1780,45 @@ var emailVerifierActorDefinition = {
       new Set(rawList.map((e) => e.trim().toLowerCase()).filter(Boolean))
     );
     const dnsCache = /* @__PURE__ */ new Map();
+    const inflightDns = /* @__PURE__ */ new Map();
     let verifiedCount = 0;
     let validCount = 0;
     let dnsFailures = 0;
-    for (const email of uniqueEmails) {
+    const waveSize = 6;
+    for (let i = 0; i < uniqueEmails.length; i += waveSize) {
       if (isAborting()) break;
-      let rec;
-      try {
-        rec = await verifySingleEmail(http2, email, {
-          checkSpfDmarc: input.checkSpfDmarc,
-          dnsCache
-        });
-      } catch (error) {
-        if (!(error instanceof DnsLookupError)) throw error;
-        log.warning(error.message);
-        dnsFailures++;
-        continue;
-      }
-      if (input.onlyDeliverable && (rec.status === "invalid" || rec.status === "disposable")) {
-        continue;
-      }
-      const { pushed } = await billing.chargeAndPush(rec, { eventName: "email-verified" });
-      if (pushed) {
-        verifiedCount += 1;
-        if (rec.status === "valid") validCount += 1;
+      const batch = uniqueEmails.slice(i, i + waveSize);
+      const settled = await Promise.all(
+        batch.map(async (email) => {
+          try {
+            const rec = await verifySingleEmail(http2, email, {
+              checkSpfDmarc: input.checkSpfDmarc,
+              dnsCache,
+              inflightDns
+            });
+            return { ok: true, rec };
+          } catch (error) {
+            if (!(error instanceof DnsLookupError)) throw error;
+            return { ok: false, error };
+          }
+        })
+      );
+      for (const item of settled) {
+        if (isAborting()) break;
+        if (!item.ok) {
+          log.warning(item.error.message);
+          dnsFailures += 1;
+          continue;
+        }
+        const rec = item.rec;
+        if (input.onlyDeliverable && (rec.status === "invalid" || rec.status === "disposable")) {
+          continue;
+        }
+        const { pushed } = await billing.chargeAndPush(rec, { eventName: "email-verified" });
+        if (pushed) {
+          verifiedCount += 1;
+          if (rec.status === "valid") validCount += 1;
+        }
       }
     }
     if (dnsFailures > 0 && dnsFailures === uniqueEmails.length) {
@@ -1731,27 +1842,41 @@ var emailVerifierActorDefinition = {
       description: "Verify one or more email addresses via live DNS MX, SPF & DMARC checks, disposable domain detection, role/free flags, typo suggestions, and 0\u2013100 deliverability scores.",
       inputShape: {
         emails: z.array(z.string().min(1)).min(1).max(50).describe('Array of email addresses to validate (e.g., ["hello@apify.com"])'),
-        checkSpfDmarc: z.boolean().default(true)
+        checkSpfDmarc: z.boolean().default(true),
+        onlyDeliverable: z.boolean().default(false)
       },
-      handler: async ({ args, http: http2 }) => {
+      handler: async ({ args, http: http2, log }) => {
         const dnsCache = /* @__PURE__ */ new Map();
+        const inflightDns = /* @__PURE__ */ new Map();
         const unique = Array.from(
           new Set(args.emails.map((e) => e.trim().toLowerCase()).filter(Boolean))
         );
-        const items = [];
-        for (const email of unique) {
-          items.push(
-            await verifySingleEmail(http2, email, {
-              checkSpfDmarc: args.checkSpfDmarc,
-              dnsCache
-            })
-          );
+        const settled = await Promise.all(
+          unique.map(async (email) => {
+            try {
+              const rec = await verifySingleEmail(http2, email, {
+                checkSpfDmarc: args.checkSpfDmarc,
+                dnsCache,
+                inflightDns
+              });
+              return { ok: true, rec };
+            } catch (error) {
+              if (!(error instanceof DnsLookupError)) throw error;
+              log.warning(error.message);
+              return { ok: false, error };
+            }
+          })
+        );
+        const dnsFailures = settled.filter((s) => !s.ok).length;
+        if (dnsFailures > 0 && dnsFailures === unique.length) {
+          throw new DnsLookupError("DNS verification unavailable for all requested addresses.");
         }
+        const items = settled.flatMap((s) => s.ok ? [s.rec] : []).filter((rec) => !args.onlyDeliverable || rec.status !== "invalid" && rec.status !== "disposable");
         const valid = items.filter((i) => i.status === "valid").length;
         return {
           items,
           chargeEventName: "email-verified",
-          summaryText: `Verified ${items.length} emails: ${valid} valid, ${items.length - valid} risky/disposable/invalid.`
+          summaryText: `Verified ${items.length} emails: ${valid} valid, ${items.length - valid} risky/disposable/invalid${dnsFailures ? ` (${dnsFailures} skipped due to transient DNS error)` : ""}.`
         };
       }
     })

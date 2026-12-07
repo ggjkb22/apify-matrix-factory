@@ -8,13 +8,14 @@
       "type": "array",
       "description": "Base SEO keywords or topics to expand via Google Autocomplete. Pre-filled so clicking Start works immediately.",
       "editor": "stringList",
+      "minItems": 1,
       "default": ["ai agent", "shopify"],
       "prefill": ["ai agent", "shopify"]
     },
     "expansionMode": {
       "title": "Expansion Mode",
       "type": "string",
-      "description": "NONE = base keyword only; QUESTIONS = adds how/what/why/best/vs/for modifiers; ALPHABET_AZ = adds a..z suffixes; BOTH = questions + a..z.",
+      "description": "NONE = base keyword only; QUESTIONS = adds how/what/best/vs/for/alternative modifiers; ALPHABET_AZ = adds a..z suffixes; BOTH = questions + a..z.",
       "enum": ["NONE", "QUESTIONS", "ALPHABET_AZ", "BOTH"],
       "default": "QUESTIONS"
     },
@@ -30,6 +31,7 @@
       "type": "string",
       "description": "2-letter ISO country code (US, GB, DE, FR, JP, CA, AU, BR...).",
       "editor": "textfield",
+      "pattern": "^[a-zA-Z]{2}$",
       "default": "US",
       "prefill": "US"
     },

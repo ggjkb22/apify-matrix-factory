@@ -21,6 +21,7 @@
       "type": "string",
       "description": "2-letter ISO code (us, gb, jp, de, ca, au, fr, sg...).",
       "editor": "textfield",
+      "pattern": "^[a-zA-Z]{2}$",
       "default": "us",
       "prefill": "us"
     },
@@ -29,6 +30,14 @@
       "type": "boolean",
       "description": "Fetch verified customer reviews for each targeted App ID.",
       "default": true
+    },
+    "maxAppsPerSearch": {
+      "title": "Max Apps Per Search Keyword",
+      "type": "integer",
+      "description": "Maximum number of ranking iOS apps to return per ASO search keyword.",
+      "default": 10,
+      "minimum": 1,
+      "maximum": 200
     },
     "maxReviewsPerApp": {
       "title": "Max Reviews Per App",
@@ -45,6 +54,13 @@
       "description": "Sort customer reviews by most recent or most helpful.",
       "enum": ["mostrecent", "mosthelpful"],
       "default": "mostrecent"
+    },
+    "minRating": {
+      "title": "Min Star Rating Filter (Optional)",
+      "type": "integer",
+      "description": "Optional minimum star rating (1–5).",
+      "minimum": 1,
+      "maximum": 5
     },
     "maxRating": {
       "title": "Max Star Rating Filter (Optional)",

@@ -1,4 +1,5 @@
 import { gotScraping } from 'got-scraping';
+import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -12,17 +13,34 @@ import {
 
 const APIFY_STORE_API = 'https://api.apify.com/v2/store';
 
-function getEnvProxyUrl(): string | undefined {
+let detectedProxyPromise: Promise<string | undefined> | null = null;
+
+async function resolveRadarProxyUrl(): Promise<string | undefined> {
   const raw =
     process.env.HTTPS_PROXY ||
     process.env.https_proxy ||
     process.env.HTTP_PROXY ||
     process.env.http_proxy;
-  return raw && raw.trim().length > 0 ? raw.trim() : undefined;
+  if (raw && raw.trim().length > 0) return raw.trim();
+  if (!detectedProxyPromise) {
+    detectedProxyPromise = new Promise<string | undefined>((resolve) => {
+      const socket = net.createConnection({ host: '127.0.0.1', port: 7890 });
+      const done = (val?: string) => {
+        socket.removeAllListeners();
+        socket.destroy();
+        resolve(val);
+      };
+      socket.setTimeout(300);
+      socket.once('connect', () => done('http://127.0.0.1:7890'));
+      socket.once('timeout', () => done(undefined));
+      socket.once('error', () => done(undefined));
+    });
+  }
+  return detectedProxyPromise;
 }
 
 async function fetchStorePage(params: Record<string, string | number>): Promise<StoreListResponse> {
-  const proxyUrl = getEnvProxyUrl();
+  const proxyUrl = await resolveRadarProxyUrl();
   let lastError: unknown;
 
   for (let attempt = 1; attempt <= 3; attempt++) {
@@ -31,7 +49,7 @@ async function fetchStorePage(params: Record<string, string | number>): Promise<
         url: APIFY_STORE_API,
         searchParams: params,
         ...(proxyUrl ? { proxyUrl } : {}),
-        http2: true,
+        http2: attempt === 1,
         timeout: { request: 20_000 },
         retry: { limit: 0 },
       });
@@ -280,22 +298,28 @@ function parseCliArgs(argv: string[]): {
   positional: string[];
   flags: Record<string, string>;
 } {
+  const BOOLEAN_FLAGS = new Set(['json', 'help']);
   const positional: string[] = [];
   const flags: Record<string, string> = {};
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
+    if (arg === '-h') {
+      flags['help'] = 'true';
+      continue;
+    }
     if (arg.startsWith('--')) {
       const eqIdx = arg.indexOf('=');
       if (eqIdx > 0) {
         flags[arg.slice(2, eqIdx)] = arg.slice(eqIdx + 1);
       } else {
+        const name = arg.slice(2);
         const next = argv[i + 1];
-        if (next && !next.startsWith('--')) {
-          flags[arg.slice(2)] = next;
+        if (!BOOLEAN_FLAGS.has(name) && next && !next.startsWith('-')) {
+          flags[name] = next;
           i += 1;
         } else {
-          flags[arg.slice(2)] = 'true';
+          flags[name] = 'true';
         }
       }
     } else {
@@ -304,7 +328,7 @@ function parseCliArgs(argv: string[]): {
   }
 
   return {
-    command: positional[0] ?? 'help',
+    command: flags['help'] === 'true' ? 'help' : (positional[0] ?? 'help'),
     positional: positional.slice(1),
     flags,
   };

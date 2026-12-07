@@ -5,16 +5,26 @@ import {
   type AutocompleteKeywordRecord,
 } from './autocomplete-client.js';
 
+const ExpansionModeSchema = z.preprocess((val) => {
+  if (typeof val === 'string') {
+    const upper = val.trim().toUpperCase();
+    if (upper === 'AZ') return 'ALPHABET_AZ';
+    if (upper === 'FULL') return 'BOTH';
+    return upper;
+  }
+  return val;
+}, z.enum(['NONE', 'QUESTIONS', 'ALPHABET_AZ', 'BOTH']));
+
 export const GoogleAutocompleteInputSchema = z.object({
   seedKeywords: z
     .array(z.string().min(1))
     .min(1)
     .default(['ai agent', 'shopify'])
     .describe('Seed SEO keywords to expand via Google Autocomplete'),
-  expansionMode: z.enum(['NONE', 'QUESTIONS', 'ALPHABET_AZ', 'BOTH']).default('QUESTIONS'),
+  expansionMode: ExpansionModeSchema.default('QUESTIONS'),
   source: z.enum(['web', 'youtube', 'news', 'shopping']).default('web'),
-  country: z.string().length(2).default('US'),
-  language: z.string().min(2).max(10).default('en'),
+  country: z.string().trim().regex(/^[a-zA-Z]{2}$/, 'Must be a 2-letter ISO country code').default('US'),
+  language: z.string().trim().min(2).max(10).default('en'),
   maxSuggestionsPerSeed: z.number().int().min(1).max(500).default(30),
   maxTotalChargeUsd: z.number().positive().optional(),
   proxyConfiguration: z
@@ -55,8 +65,20 @@ export const googleAutocompleteActorDefinition: DualModeActorDefinition<
   extractMaxChargeUsd: (input) => input.maxTotalChargeUsd,
   runBatch: async ({ input, http, billing, log, isAborting }) => {
     let totalEmitted = 0;
+    let seedsProcessed = 0;
+    const seenSeeds = new Set<string>();
+    const uniqueSeeds: string[] = [];
+    for (const rawSeed of input.seedKeywords) {
+      const clean = rawSeed.trim();
+      const lower = clean.toLowerCase();
+      if (!clean || seenSeeds.has(lower)) continue;
+      seenSeeds.add(lower);
+      uniqueSeeds.push(clean);
+    }
 
-    for (const seed of new Set(input.seedKeywords.map((s) => s.trim()).filter(Boolean))) {
+    const globalSeenSuggestions = new Set<string>();
+
+    for (const seed of uniqueSeeds) {
       if (isAborting()) break;
       const rows = await expandGoogleAutocomplete(http, {
         seedKeyword: seed,
@@ -65,7 +87,10 @@ export const googleAutocompleteActorDefinition: DualModeActorDefinition<
         country: input.country,
         language: input.language,
         maxSuggestions: input.maxSuggestionsPerSeed,
+        seenSuggestions: globalSeenSuggestions,
+        shouldStop: isAborting,
       });
+      seedsProcessed += 1;
 
       let seedCount = 0;
       for (const row of rows) {
@@ -81,7 +106,7 @@ export const googleAutocompleteActorDefinition: DualModeActorDefinition<
       );
     }
 
-    return { seedsProcessed: input.seedKeywords.length, totalKeywordsEmitted: totalEmitted };
+    return { seedsProcessed, totalKeywordsEmitted: totalEmitted };
   },
   mcpTools: [
     defineMcpTool({
@@ -91,9 +116,10 @@ export const googleAutocompleteActorDefinition: DualModeActorDefinition<
         'Generate deduplicated long-tail SEO keyword suggestions from Google Web, YouTube, News, or Shopping Autocomplete with optional question or A–Z expansion.',
       inputShape: {
         seedKeyword: z.string().min(1).describe('Base keyword (e.g. "ai workflow")'),
-        expansionMode: z.enum(['NONE', 'QUESTIONS', 'ALPHABET_AZ', 'BOTH']).default('QUESTIONS'),
+        expansionMode: ExpansionModeSchema.default('QUESTIONS'),
         source: z.enum(['web', 'youtube', 'news', 'shopping']).default('web'),
-        country: z.string().length(2).default('US'),
+        country: z.string().trim().regex(/^[a-zA-Z]{2}$/, 'Must be a 2-letter ISO country code').default('US'),
+        language: z.string().trim().min(2).max(10).default('en'),
         maxSuggestions: z.number().int().min(1).max(100).default(25),
       },
       handler: async ({ args, http }) => {
@@ -102,13 +128,13 @@ export const googleAutocompleteActorDefinition: DualModeActorDefinition<
           expansionMode: args.expansionMode,
           source: args.source,
           country: args.country,
-          language: 'en',
+          language: args.language,
           maxSuggestions: args.maxSuggestions,
         });
         return {
           items: rows,
           chargeEventName: 'keyword-expanded',
-          summaryText: `Expanded ${rows.length} unique ${args.source} autocomplete keywords for "${args.seedKeyword}" (${args.country}).`,
+          summaryText: `Expanded ${rows.length} unique ${args.source} autocomplete keywords for "${args.seedKeyword}" (${args.country.toUpperCase()}/${args.language}).`,
         };
       },
     }),

@@ -43,15 +43,19 @@ Click **Start** right away using the pre-filled advertiser (`"Shopify"`), or sea
   "query": "Shopify",
   "queryType": "advertiser",
   "advertiserName": "Shopify",
+  "advertiserUrl": "https://www.linkedin.com/company/shopify",
   "promotedBy": "Shopify",
   "paidForBy": "Shopify Inc.",
-  "adFormat": "SINGLE_IMAGE",
+  "adFormat": "Single Image Ad",
   "adCopy": "Scale your enterprise commerce stack faster with lower total cost of ownership.",
   "headline": "Built for Enterprise Commerce",
   "ctaText": "Learn more",
   "landingUrl": "https://www.shopify.com/enterprise",
   "previewImageUrl": "https://media.licdn.com/dms/image/...",
-  "detailUrl": "https://www.linkedin.com/ad-library/detail/548291034"
+  "impressionsRange": "100k-500k",
+  "detailUrl": "https://www.linkedin.com/ad-library/detail/548291034",
+  "enriched": true,
+  "scrapedAt": "2026-12-01T16:10:00.000Z"
 }
 ```
 

@@ -80,15 +80,17 @@ export async function expandGoogleAutocomplete(
     country: string;
     language: string;
     maxSuggestions: number;
+    seenSuggestions?: Set<string>;
+    shouldStop?: () => boolean;
   },
 ): Promise<AutocompleteKeywordRecord[]> {
   const queries = buildExpandedQueries(params.seedKeyword, params.expansionMode);
   const collected: AutocompleteKeywordRecord[] = [];
-  const seen = new Set<string>();
+  const seen = params.seenSuggestions ?? new Set<string>();
   const ds = SOURCE_DS_PARAM[params.source];
 
   for (const item of queries) {
-    if (collected.length >= params.maxSuggestions) break;
+    if (collected.length >= params.maxSuggestions || params.shouldStop?.()) break;
     const res = await http.getJson<unknown>(
       'https://suggestqueries.google.com/complete/search',
       {
@@ -96,6 +98,8 @@ export async function expandGoogleAutocomplete(
           client: 'chrome',
           hl: params.language,
           gl: params.country.toLowerCase(),
+          ie: 'utf-8',
+          oe: 'utf-8',
           q: item.query,
           ...(ds ? { ds } : {}),
         },
@@ -110,7 +114,7 @@ export async function expandGoogleAutocomplete(
     const nowIso = new Date().toISOString();
 
     for (let i = 0; i < suggestions.length; i++) {
-      if (collected.length >= params.maxSuggestions) break;
+      if (collected.length >= params.maxSuggestions || params.shouldStop?.()) break;
       const suggestion = suggestions[i]!;
       const normKey = suggestion.toLowerCase();
       if (seen.has(normKey)) continue;

@@ -57,19 +57,32 @@ export function normalizeChannelInput(raw: string): { browseId?: string; resolve
     return { browseId: trimmed };
   }
 
-  const ucFromUrl = trimmed.match(/youtube\.com\/channel\/(UC[a-zA-Z0-9_-]{20,26})/i);
+  const ucFromUrl = trimmed.match(/(?:^|youtube\.com\/channel\/)(UC[a-zA-Z0-9_-]{20,26})(?:[/?#]|$)/i);
   if (ucFromUrl?.[1]) {
     return { browseId: ucFromUrl[1] };
   }
 
   if (trimmed.startsWith('@')) {
-    return { resolveUrl: `https://www.youtube.com/${trimmed}` };
+    const handleOnly = trimmed.split(/[/?#]/)[0] ?? trimmed;
+    if (/^@[a-zA-Z0-9._-]{2,60}$/.test(handleOnly)) {
+      return { resolveUrl: `https://www.youtube.com/${handleOnly}` };
+    }
+    return null;
   }
 
-  if (/^https?:\/\/(?:www\.|m\.)?youtube\.com\//i.test(trimmed)) {
-    // Strip trailing /videos, /shorts, /about, /streams so resolve_url cleanly returns the channel browseId
-    const cleaned = trimmed.replace(/\/(?:videos|shorts|streams|playlists|community|about|featured)(?:\/.*)?$/i, '');
-    return { resolveUrl: cleaned };
+  if (/^(?:https?:\/\/)?(?:www\.|m\.)?youtube\.com\//i.test(trimmed)) {
+    try {
+      const u = new URL(/^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`);
+      u.search = '';
+      u.hash = '';
+      // Strip trailing /videos, /shorts, /about, /streams so resolve_url cleanly returns the channel browseId
+      const cleaned = u
+        .toString()
+        .replace(/\/(?:videos|shorts|streams|playlists|community|about|featured)(?:\/.*)?$/i, '');
+      return { resolveUrl: cleaned };
+    } catch {
+      return null;
+    }
   }
 
   if (/^[a-zA-Z0-9._-]{2,60}$/.test(trimmed)) {
@@ -317,7 +330,9 @@ export function parseChannelItemsFromGrid(
         durationText: textFromRuns(vr.lengthText) || null,
         publishedTimeText: textFromRuns(vr.publishedTimeText) || null,
         thumbnailUrl: vr.thumbnail?.thumbnails?.slice(-1)?.[0]?.url ?? `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
-        url: `https://www.youtube.com/watch?v=${videoId}`,
+        url: context.defaultShort
+          ? `https://www.youtube.com/shorts/${videoId}`
+          : `https://www.youtube.com/watch?v=${videoId}`,
         scrapedAt: nowIso,
       });
     }
@@ -355,10 +370,24 @@ export async function resolveChannelBrowseId(http: HttpEngine, rawInput: string)
   return typeof browseId === 'string' && browseId.startsWith('UC') ? browseId : null;
 }
 
-function extractSelectedTabGridItems(payload: any): any[] {
+export function extractSelectedTabGridItems(payload: any, expectedTab: 'videos' | 'shorts' = 'videos'): any[] {
   const tabs = payload?.contents?.twoColumnBrowseResultsRenderer?.tabs ?? [];
-  const selected = tabs.find((t: any) => t?.tabRenderer?.selected) ?? tabs[0];
-  return selected?.tabRenderer?.content?.richGridRenderer?.contents ?? [];
+  if (!Array.isArray(tabs) || tabs.length === 0) return [];
+  const selected = tabs.find((t: any) => t?.tabRenderer?.selected) ?? (expectedTab === 'videos' ? tabs[0] : undefined);
+  const tr = selected?.tabRenderer;
+  if (!tr) return [];
+
+  const tabUrl = String(tr?.endpoint?.commandMetadata?.webCommandMetadata?.url ?? '').trim();
+  const tabTitle = String(tr?.title ?? '').trim();
+  if (tabUrl || tabTitle) {
+    const matchesExpected =
+      expectedTab === 'shorts'
+        ? /\/shorts(?:\b|\/|$)/i.test(tabUrl) || /^shorts$/i.test(tabTitle)
+        : /\/videos(?:\b|\/|$)/i.test(tabUrl) || /^videos$/i.test(tabTitle);
+    if (!matchesExpected) return [];
+  }
+
+  return tr?.content?.richGridRenderer?.contents ?? [];
 }
 
 function extractContinuationItems(payload: any): any[] {
@@ -380,12 +409,14 @@ export async function scrapeYouTubeChannel(
     maxVideos: number;
     includeShorts: boolean;
     maxShorts: number;
+    shouldStop?: () => boolean;
   },
 ): Promise<{
   profile: YouTubeChannelProfileRecord | null;
   videos: YouTubeChannelVideoRecord[];
   shorts: YouTubeChannelVideoRecord[];
 }> {
+  if (params.shouldStop?.()) return { profile: null, videos: [], shorts: [] };
   const browseId = await resolveChannelBrowseId(http, params.channelInput);
   if (!browseId) {
     return { profile: null, videos: [], shorts: [] };
@@ -407,8 +438,8 @@ export async function scrapeYouTubeChannel(
   const videos: YouTubeChannelVideoRecord[] = [];
   const seenVideoIds = new Set<string>();
 
-  if (params.includeVideos && params.maxVideos > 0) {
-    let parsed = parseChannelItemsFromGrid(extractSelectedTabGridItems(firstPayload), {
+  if (params.includeVideos && params.maxVideos > 0 && !params.shouldStop?.()) {
+    let parsed = parseChannelItemsFromGrid(extractSelectedTabGridItems(firstPayload, 'videos'), {
       channelId: browseId,
       channelTitle,
       handle,
@@ -422,7 +453,10 @@ export async function scrapeYouTubeChannel(
     }
 
     let token = parsed.continuationToken;
+    const seenVideoTokens = new Set<string>();
     for (let page = 0; page < 15 && token && videos.length < params.maxVideos; page++) {
+      if (params.shouldStop?.() || seenVideoTokens.has(token)) break;
+      seenVideoTokens.add(token);
       const nextData = await innertubePost(http, 'browse', {
         context: YT_CONTEXT,
         continuation: token,
@@ -435,25 +469,28 @@ export async function scrapeYouTubeChannel(
         defaultShort: false,
       });
       if (parsed.videos.length === 0) break;
+      let addedOnPage = 0;
       for (const v of parsed.videos) {
         if (videos.length >= params.maxVideos) break;
         if (seenVideoIds.has(v.videoId)) continue;
         seenVideoIds.add(v.videoId);
+        addedOnPage += 1;
         videos.push(v);
       }
+      if (addedOnPage === 0) break;
       token = parsed.continuationToken;
     }
   }
 
   const shorts: YouTubeChannelVideoRecord[] = [];
-  if (params.includeShorts && params.maxShorts > 0) {
+  if (params.includeShorts && params.maxShorts > 0 && !params.shouldStop?.()) {
     const shortsPayload = await innertubePost(http, 'browse', {
       context: YT_CONTEXT,
       browseId,
       params: SHORTS_TAB_PARAMS,
     });
     if (shortsPayload) {
-      let parsed = parseChannelItemsFromGrid(extractSelectedTabGridItems(shortsPayload), {
+      let parsed = parseChannelItemsFromGrid(extractSelectedTabGridItems(shortsPayload, 'shorts'), {
         channelId: browseId,
         channelTitle,
         handle,
@@ -466,7 +503,10 @@ export async function scrapeYouTubeChannel(
         shorts.push(s);
       }
       let token = parsed.continuationToken;
+      const seenShortsTokens = new Set<string>();
       for (let page = 0; page < 10 && token && shorts.length < params.maxShorts; page++) {
+        if (params.shouldStop?.() || seenShortsTokens.has(token)) break;
+        seenShortsTokens.add(token);
         const nextData = await innertubePost(http, 'browse', {
           context: YT_CONTEXT,
           continuation: token,
@@ -479,12 +519,15 @@ export async function scrapeYouTubeChannel(
           defaultShort: true,
         });
         if (parsed.videos.length === 0) break;
+        let addedOnPage = 0;
         for (const s of parsed.videos) {
           if (shorts.length >= params.maxShorts) break;
           if (seenVideoIds.has(s.videoId)) continue;
           seenVideoIds.add(s.videoId);
+          addedOnPage += 1;
           shorts.push(s);
         }
+        if (addedOnPage === 0) break;
         token = parsed.continuationToken;
       }
     }

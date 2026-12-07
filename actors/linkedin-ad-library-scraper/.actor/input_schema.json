@@ -21,6 +21,7 @@
       "type": "string",
       "description": "2-letter ISO country filter (e.g., 'US', 'GB', 'DE') or 'ALL' for global ads.",
       "editor": "textfield",
+      "pattern": "^(ALL|[a-zA-Z]{2})$",
       "default": "ALL",
       "prefill": "ALL"
     },

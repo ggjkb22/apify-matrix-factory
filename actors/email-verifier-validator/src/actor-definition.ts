@@ -72,33 +72,48 @@ export const emailVerifierActorDefinition: DualModeActorDefinition<
     );
 
     const dnsCache = new Map<string, DomainDnsProfile>();
+    const inflightDns = new Map<string, Promise<DomainDnsProfile>>();
     let verifiedCount = 0;
     let validCount = 0;
     let dnsFailures = 0;
 
-    for (const email of uniqueEmails) {
+    // Process in concurrent waves of 6 while deduplicating in-flight DNS per domain
+    const waveSize = 6;
+    for (let i = 0; i < uniqueEmails.length; i += waveSize) {
       if (isAborting()) break;
-      let rec: EmailVerificationRecord;
-      try {
-        rec = await verifySingleEmail(http, email, {
-          checkSpfDmarc: input.checkSpfDmarc,
-          dnsCache,
-        });
-      } catch (error) {
-        if (!(error instanceof DnsLookupError)) throw error;
-        log.warning(error.message);
-        dnsFailures++;
-        continue;
-      }
+      const batch = uniqueEmails.slice(i, i + waveSize);
+      const settled = await Promise.all(
+        batch.map(async (email) => {
+          try {
+            const rec = await verifySingleEmail(http, email, {
+              checkSpfDmarc: input.checkSpfDmarc,
+              dnsCache,
+              inflightDns,
+            });
+            return { ok: true as const, rec };
+          } catch (error) {
+            if (!(error instanceof DnsLookupError)) throw error;
+            return { ok: false as const, error };
+          }
+        }),
+      );
 
-      if (input.onlyDeliverable && (rec.status === 'invalid' || rec.status === 'disposable')) {
-        continue;
-      }
-
-      const { pushed } = await billing.chargeAndPush(rec, { eventName: 'email-verified' });
-      if (pushed) {
-        verifiedCount += 1;
-        if (rec.status === 'valid') validCount += 1;
+      for (const item of settled) {
+        if (isAborting()) break;
+        if (!item.ok) {
+          log.warning(item.error.message);
+          dnsFailures += 1;
+          continue;
+        }
+        const rec = item.rec;
+        if (input.onlyDeliverable && (rec.status === 'invalid' || rec.status === 'disposable')) {
+          continue;
+        }
+        const { pushed } = await billing.chargeAndPush(rec, { eventName: 'email-verified' });
+        if (pushed) {
+          verifiedCount += 1;
+          if (rec.status === 'valid') validCount += 1;
+        }
       }
     }
 
@@ -130,26 +145,42 @@ export const emailVerifierActorDefinition: DualModeActorDefinition<
           .max(50)
           .describe('Array of email addresses to validate (e.g., ["hello@apify.com"])'),
         checkSpfDmarc: z.boolean().default(true),
+        onlyDeliverable: z.boolean().default(false),
       },
-      handler: async ({ args, http }) => {
+      handler: async ({ args, http, log }) => {
         const dnsCache = new Map<string, DomainDnsProfile>();
+        const inflightDns = new Map<string, Promise<DomainDnsProfile>>();
         const unique = Array.from(
           new Set((args.emails as string[]).map((e: string) => e.trim().toLowerCase()).filter(Boolean)),
         );
-        const items: EmailVerificationRecord[] = [];
-        for (const email of unique) {
-          items.push(
-            await verifySingleEmail(http, email, {
-              checkSpfDmarc: args.checkSpfDmarc,
-              dnsCache,
-            }),
-          );
+        const settled = await Promise.all(
+          unique.map(async (email) => {
+            try {
+              const rec = await verifySingleEmail(http, email, {
+                checkSpfDmarc: args.checkSpfDmarc,
+                dnsCache,
+                inflightDns,
+              });
+              return { ok: true as const, rec };
+            } catch (error) {
+              if (!(error instanceof DnsLookupError)) throw error;
+              log.warning(error.message);
+              return { ok: false as const, error };
+            }
+          }),
+        );
+        const dnsFailures = settled.filter((s) => !s.ok).length;
+        if (dnsFailures > 0 && dnsFailures === unique.length) {
+          throw new DnsLookupError('DNS verification unavailable for all requested addresses.');
         }
+        const items = settled
+          .flatMap((s) => (s.ok ? [s.rec] : []))
+          .filter((rec) => !args.onlyDeliverable || (rec.status !== 'invalid' && rec.status !== 'disposable'));
         const valid = items.filter((i) => i.status === 'valid').length;
         return {
           items,
           chargeEventName: 'email-verified',
-          summaryText: `Verified ${items.length} emails: ${valid} valid, ${items.length - valid} risky/disposable/invalid.`,
+          summaryText: `Verified ${items.length} emails: ${valid} valid, ${items.length - valid} risky/disposable/invalid${dnsFailures ? ` (${dnsFailures} skipped due to transient DNS error)` : ''}.`,
         };
       },
     }),

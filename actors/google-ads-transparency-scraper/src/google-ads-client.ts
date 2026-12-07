@@ -33,6 +33,26 @@ export const REGION_GEO_CODES: Record<string, number> = {
   IL: 2376,
   ZA: 2710,
   NZ: 2554,
+  IE: 2372,
+  AT: 2040,
+  BE: 2056,
+  DK: 2208,
+  FI: 2246,
+  NO: 2578,
+  PT: 2620,
+  GR: 2300,
+  CZ: 2203,
+  RO: 2642,
+  HU: 2348,
+  TR: 2792,
+  SA: 2682,
+  TH: 2764,
+  VN: 2704,
+  ID: 2360,
+  MY: 2458,
+  PH: 2608,
+  CL: 2152,
+  CO: 2170,
 };
 
 const GEO_CODE_TO_ISO: Record<number, string> = Object.entries(REGION_GEO_CODES).reduce(
@@ -137,11 +157,17 @@ function yyyymmddToIsoDate(numRaw: unknown): string | null {
 
 function decodeHtmlEntities(input: string): string {
   return input
-    .replace(/&amp;/g, '&')
     .replace(/&quot;/g, '"')
-    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&#39;|&apos;|&#x27;/gi, "'")
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
+    .replace(/&#(?:x([0-9a-f]+)|(\d+));/gi, (_, hex: string, dec: string) => {
+      const code = hex ? parseInt(hex, 16) : Number(dec);
+      return code > 0 && code <= 0x10ffff && (code < 0xd800 || code > 0xdfff)
+        ? String.fromCodePoint(code)
+        : '';
+    })
+    .replace(/&amp;/g, '&')
     .replace(/[\u2066\u2067\u2068\u2069\u200e\u200f]/g, '')
     .trim();
 }
@@ -288,11 +314,10 @@ export function parsePreviewJsContent(jsSource: string): {
     .replace(/\\x([0-9a-fA-F]{2})/g, (_, hex: string) => String.fromCharCode(parseInt(hex, 16)))
     .replace(/\\u([0-9a-fA-F]{4})/g, (_, hex: string) => String.fromCharCode(parseInt(hex, 16)));
 
-  const htmlStart =
-    unescaped.indexOf('<!doctype') >= 0
-      ? unescaped.indexOf('<!doctype')
-      : unescaped.indexOf('<html');
-  const htmlEnd = unescaped.lastIndexOf('</html>');
+  const startMatch = unescaped.match(/<!doctype|<html/i);
+  const endMatch = [...unescaped.matchAll(/<\/html>/gi)].at(-1);
+  const htmlStart = startMatch?.index ?? -1;
+  const htmlEnd = endMatch?.index ?? -1;
   const htmlBody = htmlStart >= 0 && htmlEnd > htmlStart ? unescaped.slice(htmlStart, htmlEnd + 7) : '';
 
   // Extract external destination URL if embedded in adurl= or href
@@ -300,7 +325,13 @@ export function parsePreviewJsContent(jsSource: string): {
   for (const match of unescaped.matchAll(/(?:adurl=|dest_url=)([^"&'\\\s<>]+)/gi)) {
     try {
       const candidate = decodeURIComponent(match[1]!);
-      if (/^https?:\/\//i.test(candidate) && !candidate.includes('google')) {
+      const parsed = new URL(candidate);
+      const host = parsed.hostname.toLowerCase();
+      const isAdServerHost =
+        /(?:^|\.)(?:googleadservices\.com|googlesyndication\.com|doubleclick\.net|googleusercontent\.com|adstransparency\.google\.com)$/i.test(
+          host,
+        ) || (/(?:^|\.)google\./i.test(host) && /^\/(?:aclk|pagead|url)\b/i.test(parsed.pathname));
+      if ((parsed.protocol === 'https:' || parsed.protocol === 'http:') && !isAdServerHost) {
         landingPageUrl = candidate;
         break;
       }
@@ -421,6 +452,7 @@ export interface ScrapeAdsOptions {
   adFormat?: AdFormatFilter;
   maxAds?: number;
   enrichDetails?: boolean;
+  excludeCreativeKeys?: Set<string>;
   isAborting?: () => boolean;
 }
 
@@ -478,14 +510,17 @@ export async function enrichCreativeRecord(
       ((rpcData as Record<string, any>)?.['1']?.['5']?.[0]?.['1']?.['4'] as string | undefined);
 
     if (scriptUrl && scriptUrl.startsWith('https://')) {
-      const jsRes = await http.request({
-        publicTarget: true,
-        url: scriptUrl,
-        method: 'GET',
-        maxRetries: 1,
-      });
-      if (jsRes.statusCode === 200) {
-        jsSource = jsRes.text;
+      const scriptHost = new URL(scriptUrl).hostname.toLowerCase();
+      if (/(?:^|\.)(?:googleusercontent\.com|googlesyndication\.com|2mdn\.net|doubleclick\.net)$/i.test(scriptHost)) {
+        const jsRes = await http.request({
+          url: scriptUrl,
+          method: 'GET',
+          http2: false,
+          maxRetries: 1,
+        });
+        if (jsRes.statusCode === 200) {
+          jsSource = jsRes.text;
+        }
       }
     }
 
@@ -512,8 +547,13 @@ export async function scrapeGoogleAdsForTarget(
     adFormat = 'ALL',
     maxAds = 20,
     enrichDetails = false,
+    excludeCreativeKeys,
     isAborting,
   } = options;
+
+  const affordableAds = billing ? billing.estimateMaxAffordableItems('ad-scraped') : Infinity;
+  const effectiveMaxAds = Math.min(maxAds, affordableAds);
+  if (effectiveMaxAds <= 0) return [];
 
   const normalizedRegion = region.trim().toUpperCase();
   const geoCode =
@@ -554,10 +594,10 @@ export async function scrapeGoogleAdsForTarget(
   const seenTokens = new Set<string>();
   let pageToken: string | null = null;
 
-  while (results.length < maxAds) {
+  while (results.length < effectiveMaxAds) {
     if (isAborting?.() || billing?.isBudgetExhausted()) break;
 
-    const remaining = maxAds - results.length;
+    const remaining = effectiveMaxAds - results.length;
     const pageSize = Math.min(40, Math.max(10, remaining));
 
     const filterSpec: Record<string, unknown> = {};
@@ -595,10 +635,11 @@ export async function scrapeGoogleAdsForTarget(
 
     const sizeBeforePage = seenCreatives.size;
     for (const creative of parsed.creatives) {
-      if (results.length >= maxAds || isAborting?.() || billing?.isBudgetExhausted()) break;
+      if (results.length >= effectiveMaxAds || isAborting?.() || billing?.isBudgetExhausted()) break;
       const id = `${creative.advertiserId}/${creative.creativeId}`;
       if (seenCreatives.has(id)) continue;
       seenCreatives.add(id);
+      if (excludeCreativeKeys?.has(id)) continue;
 
       if (enrichDetails) {
         const details = await enrichCreativeRecord(http, creative);

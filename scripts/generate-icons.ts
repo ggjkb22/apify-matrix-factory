@@ -410,7 +410,18 @@ async function main() {
     await fs.writeFile(targetPath, pngBuf);
     console.log(`[OK] ${spec.slug}.png (${(pngBuf.byteLength / 1024).toFixed(1)} KB)`);
   }
+  const actorDirs = (await fs.readdir(path.join(repoRoot, 'actors'), { withFileTypes: true }).catch(() => []))
+    .filter((d) => d.isDirectory())
+    .map((d) => d.name);
+  const iconSlugs = new Set(ICONS.map((s) => s.slug));
+  const missingIcons = actorDirs.filter((slug) => !iconSlugs.has(slug));
+  if (missingIcons.length > 0) {
+    console.warn(`[WARN] Actors missing custom icon spec in scripts/generate-icons.ts: ${missingIcons.join(', ')}`);
+  }
   console.log(`\nGenerated ${ICONS.length} icons in ${outDir}`);
 }
 
-void main();
+main().catch((err) => {
+  console.error(`[ERROR] Icon generation failed: ${err instanceof Error ? err.message : String(err)}`);
+  process.exitCode = 1;
+});

@@ -1,14 +1,12 @@
 FROM apify/actor-node:20
 
 COPY package*.json ./
-
 RUN npm --quiet set progress=false \
-    && npm --no-audit --no-fund install --omit=dev --omit=optional \
-    && echo "Installed NPM packages:" \
-    && (npm list --omit=dev --all || true) \
-    && echo "Node.js version:" \
-    && node --version
+    && npm install --omit=dev --omit=optional \
+    && rm -rf ~/.npm
 
-COPY . ./
+COPY .actor ./.actor
+COPY dist ./dist
+COPY README.md ./README.md
 
-CMD ["npm", "start", "--silent"]
+CMD ["node", "dist/main.js"]

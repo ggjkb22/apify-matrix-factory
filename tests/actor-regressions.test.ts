@@ -16,6 +16,12 @@ import { extractYoutubeVideoId } from '../actors/youtube-transcript-extractor/sr
 import { extractContactsForDomain, extractEmailsFromHtml } from '../actors/website-contact-email-scraper/src/contact-client.js';
 import { parseLinkedInAdSearchHtml } from '../actors/linkedin-ad-library-scraper/src/linkedin-ads-client.js';
 import { extractVideoId } from '../actors/youtube-search-comments-scraper/src/youtube-search-client.js';
+import { youtubeSearchCommentsActorDefinition } from '../actors/youtube-search-comments-scraper/src/actor-definition.js';
+import { parseCreativeDetailResponse } from '../actors/google-ads-transparency-scraper/src/google-ads-client.js';
+import { parseAtsBoardTarget, scrapeAtsCompanyJobs } from '../actors/ats-tech-jobs-scraper/src/ats-jobs-client.js';
+import { parseGoogleNewsRssXml } from '../actors/google-news-rss-scraper/src/google-news-client.js';
+import { GoogleAutocompleteInputSchema, googleAutocompleteActorDefinition } from '../actors/google-autocomplete-scraper/src/actor-definition.js';
+import { scrapeYouTubeChannel } from '../actors/youtube-channel-videos-scraper/src/youtube-channel-client.js';
 
 const log: ActorLogger = { info() {}, warning() {}, error() {}, debug() {} };
 const httpMock = (methods: Partial<Record<keyof HttpEngine, unknown>>) => methods as HttpEngine;
@@ -184,5 +190,148 @@ describe('page conversion and identity', () => {
     const unrelated = 'https://example.com/watch?v=dQw4w9WgXcQ';
     expect(extractVideoId(unrelated)).toBeNull();
     expect(extractYoutubeVideoId(unrelated).videoId).toBeNull();
+  });
+
+  it('preserves full LinkedIn Carousel Ad cards containing nested <li> slides', () => {
+    const carouselHtml = `
+      <ul>
+        <li class="search-result-item">
+          <div><a class="font-bold" aria-label="View organization page for Acme Corp" href="https://www.linkedin.com/company/acme">Acme Corp</a><span>Promoted</span></div>
+          <p class="commentary__content">Full B2B carousel copy before slides.</p>
+          <ul class="carousel-slides">
+            <li class="slide-1">Slide One</li>
+            <li class="slide-2">Slide Two</li>
+          </ul>
+          <a data-tracking-control-name="ad_library_ad_preview_cta" href="https://acme.com/demo">Book Demo</a>
+          <a href="/ad-library/detail/987654321">View details</a>
+        </li>
+      </ul>
+    `;
+    const parsed = parseLinkedInAdSearchHtml(carouselHtml, { query: 'Acme', queryType: 'advertiser' });
+    expect(parsed.ads).toHaveLength(1);
+    expect(parsed.ads[0]).toMatchObject({
+      adId: '987654321',
+      advertiserName: 'Acme Corp',
+      adCopy: 'Full B2B carousel copy before slides.',
+      ctaText: 'Book Demo',
+      landingUrl: 'https://acme.com/demo',
+    });
+  });
+
+  it('decodes Cloudflare data-cfemail, strips script bundles, and preserves GFM tables & nav SVGs', () => {
+    // 0x2a XOR key -> "hi@acme.io": 'h'(0x68)^0x2a=0x42, 'i'(0x69)^0x2a=0x43, '@'(0x40)^0x2a=0x6a, 'a'(0x61)^0x2a=0x4b, 'c'(0x63)^0x2a=0x49, 'm'(0x6d)^0x2a=0x47, 'e'(0x65)^0x2a=0x4f, '.'(0x2e)^0x2a=0x04, 'i'(0x69)^0x2a=0x43, 'o'(0x6f)^0x2a=0x45
+    const cfHtml = `
+      <script>const bundle = "fake@bundler.internal"; const img = "hero@2x.avif";</script>
+      <a class="__cf_email__" data-cfemail="2a42436a4b49474f044345">[email&#160;protected]</a>
+    `;
+    expect(extractEmailsFromHtml(cfHtml)).toEqual(['hi@acme.io']);
+
+    const docHtml = `
+      <html><body>
+        <nav><svg><path d="M0 0"/></svg><a href="/login">Hidden Nav Link</a></nav>
+        <main>
+          <h1>Pricing</h1>
+          <table>
+            <tr><th>Plan</th><th>Cost</th></tr>
+            <tr><td>Pro | Team</td><td>$29</td></tr>
+          </table>
+        </main>
+      </body></html>
+    `;
+    const md = htmlToCleanMarkdown(docHtml, 'https://example.com').markdown;
+    expect(md).not.toContain('Hidden Nav Link');
+    expect(md).toContain('| Plan | Cost |\n| --- | --- |\n| Pro \\| Team | $29 |');
+  });
+
+  it('keeps Google Ads landing URLs with utm_source=google and prevents XML double-unescaping in Google News', () => {
+    const detail = parseCreativeDetailResponse(
+      { '1': { '22': { '1': 'Shopify Inc.' } } },
+      'adurl=https%3A%2F%2Fwww.shopify.com%2Fplus%3Futm_source%3Dgoogle%26utm_medium%3Dcpc"',
+    );
+    expect(detail?.landingPageUrl).toBe('https://www.shopify.com/plus?utm_source=google&utm_medium=cpc');
+
+    const rss = `<rss><channel><item><title>AI &amp;lt;tag&amp;gt; News - TechPub</title><link>https://news.google.com/rss/articles/1</link><guid>g1</guid><source url="https://techpub.com">TechPub</source></item></channel></rss>`;
+    const articles = parseGoogleNewsRssXml(rss, { query: 'AI', country: 'TW', language: 'zh-TW', timeWindow: '7d' });
+    expect(articles[0]?.headline).toBe('AI &lt;tag&gt; News');
+  });
+
+  it('resolves Greenhouse /departments map & embed URLs, prevents Shorts-less tab mislabeling, and deduplicates YouTube/Autocomplete queries', async () => {
+    expect(parseAtsBoardTarget('https://boards.greenhouse.io/embed/job_board?for=anthropic')).toEqual({
+      provider: 'greenhouse',
+      slug: 'anthropic',
+    });
+    const ghGetJson = vi.fn(async (url: string) => ({
+      statusCode: 200,
+      data: url.endsWith('/departments')
+        ? { departments: [{ name: 'AI Research', jobs: [{ id: 101 }] }] }
+        : { jobs: [{ id: 101, title: 'Research Scientist', location: { name: 'Remote' }, absolute_url: 'https://boards.greenhouse.io/anthropic/jobs/101' }] },
+    }));
+    const ghJobs = await scrapeAtsCompanyJobs(httpMock({ getJson: ghGetJson }), { boardTarget: 'greenhouse:anthropic', maxJobs: 5 });
+    expect(ghJobs[0]?.department).toBe('AI Research');
+
+    // Channel without a Shorts tab returning Videos tab selected must NOT emit fake Shorts
+    const ytBrowse = vi.fn(async () => ({
+      statusCode: 200,
+      data: {
+        metadata: { channelMetadataRenderer: { externalId: 'UC1234567890123456789012', title: 'NoShortsChan' } },
+        contents: {
+          twoColumnBrowseResultsRenderer: {
+            tabs: [{
+              tabRenderer: {
+                title: 'Videos',
+                selected: true,
+                content: { richGridRenderer: { contents: [{ richItemRenderer: { content: { videoRenderer: { videoId: 'v1234567890', title: { simpleText: 'Long Video' } } } } }] } },
+              },
+            }],
+          },
+        },
+      },
+    }));
+    const chanRes = await scrapeYouTubeChannel(httpMock({ postJson: ytBrowse }), {
+      channelInput: 'UC1234567890123456789012',
+      includeChannelProfile: false,
+      includeVideos: false,
+      maxVideos: 0,
+      includeShorts: true,
+      maxShorts: 5,
+    });
+    expect(chanRes.shorts).toEqual([]);
+
+    // 11-char keyword like "claude-code" routes to YouTube search (not comments) in MCP
+    const ytSearchPost = vi.fn(async (url: string) => ({
+      statusCode: 200,
+      data: url.includes('/youtubei/v1/search')
+        ? { contents: { twoColumnSearchResultsRenderer: { primaryContents: { sectionListRenderer: { contents: [{ itemSectionRenderer: { contents: [{ videoRenderer: { videoId: 'abc123XYZ89', title: { runs: [{ text: 'Claude Code Guide' }] }, ownerText: { runs: [{ text: 'Dev' }] } } }] } }] } } } } }
+        : {},
+    }));
+    const ytMcp = youtubeSearchCommentsActorDefinition.mcpTools[0]!;
+    const mcpOut = await ytMcp.handler({
+      args: { queryOrVideoUrl: 'claude-code', mode: 'auto', maxResults: 5 },
+      http: httpMock({ postJson: ytSearchPost }),
+      billing: new BillingGuard({ actorName: 'yt-search', events: youtubeSearchCommentsActorDefinition.events, simulationMode: true }),
+      log,
+      requestHeaders: {},
+    });
+    expect(mcpOut.chargeEventName).toBe('video-scraped');
+    expect(mcpOut.items).toHaveLength(1);
+
+    // Autocomplete aliases ("AZ", "FULL") & cross-seed deduplication
+    expect(GoogleAutocompleteInputSchema.parse({ seedKeywords: ['seo'], expansionMode: 'AZ' }).expansionMode).toBe('ALPHABET_AZ');
+    expect(GoogleAutocompleteInputSchema.parse({ seedKeywords: ['seo'], expansionMode: 'FULL' }).expansionMode).toBe('BOTH');
+    const pushedSuggestions: string[] = [];
+    const acBilling = new BillingGuard({
+      actorName: 'ac',
+      events: googleAutocompleteActorDefinition.events,
+      simulationMode: true,
+      pushDataAdapter: async (item: any) => { pushedSuggestions.push(item.suggestion); },
+    });
+    await googleAutocompleteActorDefinition.runBatch({
+      input: GoogleAutocompleteInputSchema.parse({ seedKeywords: ['ai agent', 'best ai agent'], expansionMode: 'NONE', maxSuggestionsPerSeed: 5 }),
+      http: httpMock({ getJson: vi.fn(async () => ({ statusCode: 200, data: ['q', ['best ai agent framework']] })) }),
+      billing: acBilling,
+      log,
+      isAborting: () => false,
+    });
+    expect(pushedSuggestions).toEqual(['best ai agent framework']);
   });
 });

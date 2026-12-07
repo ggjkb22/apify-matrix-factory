@@ -42,8 +42,10 @@ function runBaselineSanityCheck(item, requiredFields) {
   for (const field of ["pageTitle", "html", "rawHtml", "errorMessage", "blockReason"]) {
     const val = record[field];
     if (typeof val === "string" && val.length > 0) {
+      const trimmedVal = val.trim();
       for (const pattern of ANTI_BOT_OR_ERROR_PATTERNS) {
-        if (pattern.test(val)) {
+        const matched = field === "pageTitle" ? trimmedVal.search(pattern) === 0 : pattern.test(trimmedVal);
+        if (matched) {
           return {
             valid: false,
             reason: `Detected anti-bot/error page signature in "${field}" (${pattern.source})`
@@ -171,6 +173,32 @@ var BillingGuard = class {
   }
   isBudgetExhausted() {
     return this.budgetExhausted;
+  }
+  estimateMaxAffordableItems(eventName, countsAsDatasetItem = true) {
+    if (!Object.hasOwn(this.events, eventName) || this.exhaustedEvents.has(eventName)) {
+      return 0;
+    }
+    let cap = Infinity;
+    if (countsAsDatasetItem && this.maxPaidDatasetItems !== void 0) {
+      cap = Math.min(cap, Math.max(0, Math.floor(this.maxPaidDatasetItems - this.totalDatasetItemsCharged)));
+    }
+    const spec = this.events[eventName];
+    if (this.maxTotalChargeUsd !== void 0) {
+      const remaining = this.maxTotalChargeUsd - this.getGrossRevenueUsd();
+      if (remaining < 0) return 0;
+      if (spec.priceUsd > 0) {
+        cap = Math.min(cap, Math.max(0, Math.floor((remaining + Number.EPSILON) / spec.priceUsd)));
+      } else if (this.maxTotalChargeUsd === 0) {
+        return 0;
+      }
+    }
+    if (!this.simulationMode && !this.chargeAdapter) {
+      const manager = Actor.getChargingManager();
+      if (!manager.isMultiTenant) {
+        cap = Math.min(cap, Math.max(0, manager.calculateMaxEventChargeCountWithinLimit(eventName)));
+      }
+    }
+    return cap;
   }
   getGrossRevenueUsd() {
     let total = 0;
@@ -689,6 +717,7 @@ var HttpEngine = class {
     });
   }
   async executeWithRetry(options) {
+    const initialUrl = new URL(options.url);
     const maxRetries = options.maxRetries ?? this.maxRetries;
     const timeoutMs = options.timeoutMs ?? this.timeoutMs;
     let currentTier = options.proxyTier ?? this.defaultProxyTier;
@@ -758,14 +787,16 @@ var HttpEngine = class {
         }
       }
       const isGoogleFrontEnd = /(?:^|\.)(?:google\.com|youtube\.com|googleusercontent\.com|googlesyndication\.com)$/i.test(
-        new URL(options.url).hostname
+        initialUrl.hostname
       );
       const enableHttp2 = !options.publicTarget && (options.http2 ?? (!isGoogleFrontEnd && attempt === 1));
       try {
-        let origin = new URL(options.url);
+        let origin = new URL(initialUrl.href);
         for (const [key, value] of Object.entries(cleanSearchParams)) origin.searchParams.set(key, String(value));
         const localProxyUrl = getEnvProxyUrl();
-        const target = options.publicTarget ? await pinPublicTarget(origin, localProxyUrl, this.publicDnsCache) : origin;
+        const useExternalProxy = currentTier !== "direct" && Boolean(proxyUrl);
+        const pinned = options.publicTarget ? await pinPublicTarget(origin, localProxyUrl, this.publicDnsCache) : origin;
+        const target = options.publicTarget && useExternalProxy ? origin : pinned;
         if (options.publicTarget) {
           for (const k of Object.keys(headers)) {
             if (k.toLowerCase() === "host") delete headers[k];
@@ -781,7 +812,10 @@ var HttpEngine = class {
           ...bodyPayload !== void 0 ? { body: bodyPayload } : {},
           ...proxyUrl ? { proxyUrl } : {},
           http2: enableHttp2,
-          https: { rejectUnauthorized: true, ...options.publicTarget ? { serverName: tlsName(origin) } : {} },
+          https: {
+            rejectUnauthorized: true,
+            ...options.publicTarget && !useExternalProxy ? { serverName: tlsName(origin) } : {}
+          },
           ...options.publicTarget ? { hooks: {
             beforeRedirect: [(async (redirect, response) => {
               const next = new URL(response.headers.location, origin);
@@ -789,9 +823,12 @@ var HttpEngine = class {
                 delete redirect.headers.authorization;
                 delete redirect.headers.cookie;
               }
-              redirect.url = await pinPublicTarget(next, localProxyUrl, this.publicDnsCache);
+              const nextPinned = await pinPublicTarget(next, localProxyUrl, this.publicDnsCache);
+              redirect.url = useExternalProxy ? next : nextPinned;
               redirect.headers.host = next.host;
-              redirect.https.serverName = tlsName(next);
+              if (!useExternalProxy) {
+                redirect.https.serverName = tlsName(next);
+              }
               origin = next;
             })]
           } } : {},
@@ -827,7 +864,9 @@ var HttpEngine = class {
           this.totalBytesDownloaded += chunk.length;
           this.estimatedProxyCostUsd += chunk.length / 1024 ** 3 * proxyRate;
           if (rawBytes > this.maxResponseBytes) {
-            throw new Error(`[CostGuard] Response exceeds ${this.maxResponseBytes} bytes`);
+            const limitErr = new Error(`[CostGuard] Response exceeds ${this.maxResponseBytes} bytes`);
+            stream.destroy(limitErr);
+            throw limitErr;
           }
           chunks.push(chunk);
         }
@@ -966,7 +1005,8 @@ function buildMcpServerInstance(definition, reqHeaders, toolCapacity, signal, op
         try {
           const httpEngine = new HttpEngine({ ...definition.httpOptions, signal });
           const headerBudgetRaw = reqHeaders["x-apify-max-total-charge-usd"];
-          const headerBudget = typeof headerBudgetRaw === "string" && Number.isFinite(Number(headerBudgetRaw)) ? Number(headerBudgetRaw) : void 0;
+          const parsedHeaderBudget = typeof headerBudgetRaw === "string" && headerBudgetRaw.trim() !== "" ? Number(headerBudgetRaw) : NaN;
+          const headerBudget = Number.isFinite(parsedHeaderBudget) && parsedHeaderBudget >= 0 ? parsedHeaderBudget : void 0;
           const requestIdRaw = reqHeaders["x-actor-request-id"];
           const requestId = typeof requestIdRaw === "string" && requestIdRaw.trim().length > 0 ? requestIdRaw.trim() : void 0;
           const billing = new BillingGuard({
@@ -1213,7 +1253,10 @@ async function runDualModeActor(definition) {
   const log = createDefaultLogger();
   if (isStandbyExecution()) {
     const handle = await startStandbyServer(definition);
+    let shuttingDown = false;
     const shutdown = async () => {
+      if (shuttingDown) return;
+      shuttingDown = true;
       log.info(`[DualModeRunner] Shutting down Standby MCP server for ${definition.name}...`);
       await handle.close().catch(() => void 0);
       await Actor3.exit();
@@ -1224,20 +1267,25 @@ async function runDualModeActor(definition) {
     return;
   }
   let aborting = false;
+  const abortController = new AbortController();
   Actor3.on("aborting", () => {
     aborting = true;
-    log.warning(`[DualModeRunner] Received aborting signal \u2014 finishing in-flight items cleanly.`);
+    abortController.abort();
+    log.warning(`[DualModeRunner] Received aborting signal \u2014 stopping in-flight requests cleanly.`);
   });
+  let httpEngine;
+  let billing;
   try {
     const rawInput = await Actor3.getInput() ?? {};
     const parsedInput = definition.inputSchema.parse(rawInput);
     const proxyConfiguration = definition.extractProxyConfig?.(parsedInput);
     const maxTotalChargeUsd = definition.extractMaxChargeUsd?.(parsedInput);
-    const httpEngine = new HttpEngine({
+    httpEngine = new HttpEngine({
       ...definition.httpOptions,
-      proxyConfiguration
+      proxyConfiguration,
+      signal: abortController.signal
     });
-    const billing = new BillingGuard({
+    billing = new BillingGuard({
       actorName: definition.name,
       events: definition.events,
       maxTotalChargeUsd,
@@ -1260,6 +1308,17 @@ async function runDualModeActor(definition) {
     });
     await Actor3.exit();
   } catch (err) {
+    if (aborting && billing && httpEngine) {
+      log.warning(`[DualModeRunner] Run aborted cleanly during execution.`);
+      const telemetry = billing.printMarginReport();
+      await Actor3.setValue("RUN_SUMMARY", {
+        ...telemetry,
+        aborted: true,
+        httpStats: httpEngine.getStats()
+      }).catch(() => void 0);
+      await Actor3.exit();
+      return;
+    }
     const message = err instanceof Error ? err.message : String(err);
     log.error(`[DualModeRunner] Batch run failed: ${message}`);
     await Actor3.fail(message);
@@ -1413,6 +1472,7 @@ function parseAppStoreReviewsFeed(feedJson, appId, country) {
     if (!reviewId || !content || !Number.isFinite(rating)) continue;
     const title = String(e?.title?.label ?? "").trim();
     const nlp = analyzeReviewSentiment(`${title} ${content}`, rating);
+    const linkNode = Array.isArray(e?.link) ? e.link[0] : e?.link;
     reviews.push({
       recordType: "review",
       appId,
@@ -1429,7 +1489,7 @@ function parseAppStoreReviewsFeed(feedJson, appId, country) {
       sentimentScore: nlp.sentimentScore,
       painPointTags: nlp.painPointTags,
       updatedAt: typeof e?.updated?.label === "string" ? e.updated.label : null,
-      reviewUrl: typeof e?.link?.attributes?.href === "string" ? e.link.attributes.href : null,
+      reviewUrl: typeof linkNode?.attributes?.href === "string" ? linkNode.attributes.href : null,
       scrapedAt: nowIso
     });
   }
@@ -1452,7 +1512,12 @@ async function searchAppStoreApps(http2, params) {
   if (res.statusCode !== 200 || !Array.isArray(res.data?.results)) {
     return [];
   }
-  return res.data.results.map((r) => normalizeAppStoreResult(r, params.country)).filter((x) => x !== null);
+  const seenApps = /* @__PURE__ */ new Set();
+  return res.data.results.map((r) => normalizeAppStoreResult(r, params.country)).filter((x) => {
+    if (!x || seenApps.has(x.appId)) return false;
+    seenApps.add(x.appId);
+    return true;
+  });
 }
 async function lookupAppStoreAppById(http2, appId, country) {
   const res = await http2.getJson(
@@ -1557,19 +1622,28 @@ function extractNextReviewsPageUrl(feedJson) {
   const next = links.find((l) => l?.attributes?.rel === "next");
   const href = typeof next?.attributes?.href === "string" ? next.attributes.href : null;
   if (!href) return null;
-  return href.replace(/\/xml(\?|$)/i, "/json$1");
+  const normalized = href.replace(/\/xml(\?|$)/i, "/json$1");
+  try {
+    const parsed = new URL(normalized);
+    if (parsed.protocol !== "https:" || !/(?:^|\.)apple\.com$/i.test(parsed.hostname)) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
 }
 async function fetchAppStoreReviews(http2, params) {
   const collected = [];
   const seenIds = /* @__PURE__ */ new Set();
-  const cc = params.country.toLowerCase();
+  const cc = params.country.trim().toLowerCase();
+  if (!/^[a-z]{2}$/.test(cc)) return [];
   const storefrontId = APPLE_STOREFRONT_IDS[cc];
+  let mzStoreResponded = false;
   if (storefrontId) {
     const sortCode = params.sortBy === "mosthelpful" ? 1 : 4;
     const pageSize = 100;
     const maxPages = Math.min(25, Math.ceil(params.maxReviews * 3 / pageSize) + 2);
     for (let page = 0; page < maxPages; page++) {
-      if (collected.length >= params.maxReviews) break;
+      if (collected.length >= params.maxReviews || params.shouldStop?.()) break;
       const startIndex = page * pageSize;
       const endIndex = startIndex + pageSize;
       const url = `https://itunes.apple.com/WebObjects/MZStore.woa/wa/userReviewsRow?id=${params.appId}&displayable-kind=11&startIndex=${startIndex}&endIndex=${endIndex}&sort=${sortCode}`;
@@ -1583,11 +1657,12 @@ async function fetchAppStoreReviews(http2, params) {
         maxRetries: 2
       });
       if (res.statusCode !== 200 || !res.data) break;
+      mzStoreResponded = true;
       const pageReviews = parseMzStoreReviewsResponse(res.data, params.appId, params.country);
       if (pageReviews.length === 0) break;
       const seenBeforePage = seenIds.size;
       for (const rev of pageReviews) {
-        if (collected.length >= params.maxReviews) break;
+        if (collected.length >= params.maxReviews || params.shouldStop?.()) break;
         if (seenIds.has(rev.reviewId)) continue;
         seenIds.add(rev.reviewId);
         if (params.minRating !== void 0 && rev.rating < params.minRating) continue;
@@ -1599,7 +1674,7 @@ async function fetchAppStoreReviews(http2, params) {
         break;
       }
     }
-    if (collected.length > 0) {
+    if (mzStoreResponded || collected.length > 0) {
       return collected;
     }
   }
@@ -1607,11 +1682,10 @@ async function fetchAppStoreReviews(http2, params) {
   const sortByParam = params.sortBy === "mosthelpful" ? "mostHelpful" : "mostRecent";
   let nextUrl = `https://itunes.apple.com/${cc}/rss/customerreviews/id=${params.appId}/sortBy=${sortByParam}/json`;
   for (let page = 1; page <= 10 && nextUrl; page++) {
-    if (collected.length >= params.maxReviews) break;
+    if (collected.length >= params.maxReviews || params.shouldStop?.()) break;
     if (visitedUrls.has(nextUrl)) break;
     visitedUrls.add(nextUrl);
     const res = await http2.getJson(nextUrl, {
-      publicTarget: true,
       http2: false,
       useBrowserHeaders: false,
       headers: {
@@ -1640,7 +1714,7 @@ async function fetchAppStoreReviews(http2, params) {
 var inputFields = z.object({
   appIdsOrUrls: z.array(z.string().min(1)).default([]).describe("Apple App Store URLs or numeric App IDs (e.g., 389801252)"),
   searchTerms: z.array(z.string().min(1)).default([]).describe('Optional App Store search keywords (e.g., "ai note taker", "habit tracker")'),
-  country: z.string().length(2).default("us").describe("2-letter ISO App Store storefront country code (us, gb, jp, de, ca, au, cn, fr...)"),
+  country: z.string().trim().regex(/^[a-zA-Z]{2}$/, "Must be a 2-letter ISO country code").default("us").describe("2-letter ISO App Store storefront country code (us, gb, jp, de, ca, au, cn, fr...)"),
   includeReviews: z.boolean().default(true).describe("Fetch verified customer reviews for each targeted App ID"),
   maxAppsPerSearch: z.number().int().min(1).max(200).default(10),
   maxReviewsPerApp: z.number().int().min(1).max(2e3).default(25),
@@ -1724,14 +1798,19 @@ var appleAppStoreActorDefinition = {
           minRating: input.minRating,
           maxRating: input.maxRating,
           onlyWithPainPoints: input.onlyWithPainPoints,
-          sortBy: input.reviewSortBy
+          sortBy: input.reviewSortBy,
+          shouldStop: isAborting
         });
+        let appReviewsPushed = 0;
         for (const rev of reviews) {
           if (isAborting()) break;
           const { pushed } = await billing.chargeAndPush(rev, { eventName: "review-scraped" });
-          if (pushed) reviewsEmitted += 1;
+          if (pushed) {
+            appReviewsPushed += 1;
+            reviewsEmitted += 1;
+          }
         }
-        log.info(`[AppStore] App ${appId} (${input.country.toUpperCase()}): pushed ${reviews.length} reviews.`);
+        log.info(`[AppStore] App ${appId} (${input.country.toUpperCase()}): pushed ${appReviewsPushed} reviews.`);
       }
     }
     for (const term of input.searchTerms) {
@@ -1760,23 +1839,37 @@ var appleAppStoreActorDefinition = {
       description: "Search Apple App Store apps by keyword or fetch app metadata + latest customer reviews (optionally filtered to 1\u20133 star pain points) for a given App Store URL or numeric App ID.",
       inputShape: {
         queryOrAppId: z.string().min(1).describe('App Store URL, numeric App ID (e.g. "389801252"), or search keyword (e.g. "ai calendar")'),
-        country: z.string().length(2).default("us").describe("2-letter ISO country code"),
+        country: z.string().trim().regex(/^[a-zA-Z]{2}$/, "Must be a 2-letter ISO country code").default("us").describe("2-letter ISO country code"),
         maxResults: z.number().int().min(1).max(100).default(15),
-        maxRating: z.number().int().min(1).max(5).optional().describe("Optional max star filter (e.g. 3 for negative reviews only)")
+        minRating: z.number().int().min(1).max(5).optional(),
+        maxRating: z.number().int().min(1).max(5).optional().describe("Optional max star filter (e.g. 3 for negative reviews only)"),
+        onlyWithPainPoints: z.boolean().default(false),
+        reviewSortBy: z.enum(["mostrecent", "mosthelpful"]).default("mostrecent"),
+        includeAppMetadata: z.boolean().default(false)
       },
       handler: async ({ args, http: http2 }) => {
         const appId = extractAppStoreId(args.queryOrAppId);
         if (appId) {
-          const reviews = await fetchAppStoreReviews(http2, {
-            appId,
-            country: args.country,
-            maxReviews: args.maxResults,
-            maxRating: args.maxRating
-          });
+          const [appMeta, reviews] = await Promise.all([
+            args.includeAppMetadata ? lookupAppStoreAppById(http2, appId, args.country) : Promise.resolve(null),
+            fetchAppStoreReviews(http2, {
+              appId,
+              country: args.country,
+              maxReviews: args.maxResults,
+              minRating: args.minRating,
+              maxRating: args.maxRating,
+              onlyWithPainPoints: args.onlyWithPainPoints,
+              sortBy: args.reviewSortBy
+            })
+          ]);
+          const items = [
+            ...appMeta ? [appMeta] : [],
+            ...reviews
+          ];
           return {
-            items: reviews,
-            chargeEventName: "review-scraped",
-            summaryText: `Extracted ${reviews.length} App Store reviews for app ID ${appId} (${args.country.toUpperCase()}).`
+            items,
+            getChargeEventName: (item) => item.recordType === "app" ? "app-scraped" : "review-scraped",
+            summaryText: `Extracted ${reviews.length} App Store reviews${appMeta ? ` + app metadata for "${appMeta.name}"` : ""} (app ID ${appId}, ${args.country.toUpperCase()}).`
           };
         }
         const apps = await searchAppStoreApps(http2, {

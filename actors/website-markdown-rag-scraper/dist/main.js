@@ -58,8 +58,10 @@ function runBaselineSanityCheck(item, requiredFields) {
   for (const field of ["pageTitle", "html", "rawHtml", "errorMessage", "blockReason"]) {
     const val = record[field];
     if (typeof val === "string" && val.length > 0) {
+      const trimmedVal = val.trim();
       for (const pattern of ANTI_BOT_OR_ERROR_PATTERNS) {
-        if (pattern.test(val)) {
+        const matched = field === "pageTitle" ? trimmedVal.search(pattern) === 0 : pattern.test(trimmedVal);
+        if (matched) {
           return {
             valid: false,
             reason: `Detected anti-bot/error page signature in "${field}" (${pattern.source})`
@@ -187,6 +189,32 @@ var BillingGuard = class {
   }
   isBudgetExhausted() {
     return this.budgetExhausted;
+  }
+  estimateMaxAffordableItems(eventName, countsAsDatasetItem = true) {
+    if (!Object.hasOwn(this.events, eventName) || this.exhaustedEvents.has(eventName)) {
+      return 0;
+    }
+    let cap = Infinity;
+    if (countsAsDatasetItem && this.maxPaidDatasetItems !== void 0) {
+      cap = Math.min(cap, Math.max(0, Math.floor(this.maxPaidDatasetItems - this.totalDatasetItemsCharged)));
+    }
+    const spec = this.events[eventName];
+    if (this.maxTotalChargeUsd !== void 0) {
+      const remaining = this.maxTotalChargeUsd - this.getGrossRevenueUsd();
+      if (remaining < 0) return 0;
+      if (spec.priceUsd > 0) {
+        cap = Math.min(cap, Math.max(0, Math.floor((remaining + Number.EPSILON) / spec.priceUsd)));
+      } else if (this.maxTotalChargeUsd === 0) {
+        return 0;
+      }
+    }
+    if (!this.simulationMode && !this.chargeAdapter) {
+      const manager = Actor.getChargingManager();
+      if (!manager.isMultiTenant) {
+        cap = Math.min(cap, Math.max(0, manager.calculateMaxEventChargeCountWithinLimit(eventName)));
+      }
+    }
+    return cap;
   }
   getGrossRevenueUsd() {
     let total = 0;
@@ -686,6 +714,7 @@ var HttpEngine = class {
     });
   }
   async executeWithRetry(options) {
+    const initialUrl = new URL(options.url);
     const maxRetries = options.maxRetries ?? this.maxRetries;
     const timeoutMs = options.timeoutMs ?? this.timeoutMs;
     let currentTier = options.proxyTier ?? this.defaultProxyTier;
@@ -755,14 +784,16 @@ var HttpEngine = class {
         }
       }
       const isGoogleFrontEnd = /(?:^|\.)(?:google\.com|youtube\.com|googleusercontent\.com|googlesyndication\.com)$/i.test(
-        new URL(options.url).hostname
+        initialUrl.hostname
       );
       const enableHttp2 = !options.publicTarget && (options.http2 ?? (!isGoogleFrontEnd && attempt === 1));
       try {
-        let origin = new URL(options.url);
+        let origin = new URL(initialUrl.href);
         for (const [key, value] of Object.entries(cleanSearchParams)) origin.searchParams.set(key, String(value));
         const localProxyUrl = getEnvProxyUrl();
-        const target = options.publicTarget ? await pinPublicTarget(origin, localProxyUrl, this.publicDnsCache) : origin;
+        const useExternalProxy = currentTier !== "direct" && Boolean(proxyUrl);
+        const pinned = options.publicTarget ? await pinPublicTarget(origin, localProxyUrl, this.publicDnsCache) : origin;
+        const target = options.publicTarget && useExternalProxy ? origin : pinned;
         if (options.publicTarget) {
           for (const k of Object.keys(headers)) {
             if (k.toLowerCase() === "host") delete headers[k];
@@ -778,7 +809,10 @@ var HttpEngine = class {
           ...bodyPayload !== void 0 ? { body: bodyPayload } : {},
           ...proxyUrl ? { proxyUrl } : {},
           http2: enableHttp2,
-          https: { rejectUnauthorized: true, ...options.publicTarget ? { serverName: tlsName(origin) } : {} },
+          https: {
+            rejectUnauthorized: true,
+            ...options.publicTarget && !useExternalProxy ? { serverName: tlsName(origin) } : {}
+          },
           ...options.publicTarget ? { hooks: {
             beforeRedirect: [(async (redirect, response) => {
               const next = new URL(response.headers.location, origin);
@@ -786,9 +820,12 @@ var HttpEngine = class {
                 delete redirect.headers.authorization;
                 delete redirect.headers.cookie;
               }
-              redirect.url = await pinPublicTarget(next, localProxyUrl, this.publicDnsCache);
+              const nextPinned = await pinPublicTarget(next, localProxyUrl, this.publicDnsCache);
+              redirect.url = useExternalProxy ? next : nextPinned;
               redirect.headers.host = next.host;
-              redirect.https.serverName = tlsName(next);
+              if (!useExternalProxy) {
+                redirect.https.serverName = tlsName(next);
+              }
               origin = next;
             })]
           } } : {},
@@ -824,7 +861,9 @@ var HttpEngine = class {
           this.totalBytesDownloaded += chunk.length;
           this.estimatedProxyCostUsd += chunk.length / 1024 ** 3 * proxyRate;
           if (rawBytes > this.maxResponseBytes) {
-            throw new Error(`[CostGuard] Response exceeds ${this.maxResponseBytes} bytes`);
+            const limitErr = new Error(`[CostGuard] Response exceeds ${this.maxResponseBytes} bytes`);
+            stream.destroy(limitErr);
+            throw limitErr;
           }
           chunks.push(chunk);
         }
@@ -961,7 +1000,8 @@ function buildMcpServerInstance(definition, reqHeaders, toolCapacity, signal, op
         try {
           const httpEngine = new HttpEngine({ ...definition.httpOptions, signal });
           const headerBudgetRaw = reqHeaders["x-apify-max-total-charge-usd"];
-          const headerBudget = typeof headerBudgetRaw === "string" && Number.isFinite(Number(headerBudgetRaw)) ? Number(headerBudgetRaw) : void 0;
+          const parsedHeaderBudget = typeof headerBudgetRaw === "string" && headerBudgetRaw.trim() !== "" ? Number(headerBudgetRaw) : NaN;
+          const headerBudget = Number.isFinite(parsedHeaderBudget) && parsedHeaderBudget >= 0 ? parsedHeaderBudget : void 0;
           const requestIdRaw = reqHeaders["x-actor-request-id"];
           const requestId = typeof requestIdRaw === "string" && requestIdRaw.trim().length > 0 ? requestIdRaw.trim() : void 0;
           const billing = new BillingGuard({
@@ -1208,7 +1248,10 @@ async function runDualModeActor(definition) {
   const log = createDefaultLogger();
   if (isStandbyExecution()) {
     const handle = await startStandbyServer(definition);
+    let shuttingDown = false;
     const shutdown = async () => {
+      if (shuttingDown) return;
+      shuttingDown = true;
       log.info(`[DualModeRunner] Shutting down Standby MCP server for ${definition.name}...`);
       await handle.close().catch(() => void 0);
       await Actor3.exit();
@@ -1219,20 +1262,25 @@ async function runDualModeActor(definition) {
     return;
   }
   let aborting = false;
+  const abortController = new AbortController();
   Actor3.on("aborting", () => {
     aborting = true;
-    log.warning(`[DualModeRunner] Received aborting signal \u2014 finishing in-flight items cleanly.`);
+    abortController.abort();
+    log.warning(`[DualModeRunner] Received aborting signal \u2014 stopping in-flight requests cleanly.`);
   });
+  let httpEngine;
+  let billing;
   try {
     const rawInput = await Actor3.getInput() ?? {};
     const parsedInput = definition.inputSchema.parse(rawInput);
     const proxyConfiguration = definition.extractProxyConfig?.(parsedInput);
     const maxTotalChargeUsd = definition.extractMaxChargeUsd?.(parsedInput);
-    const httpEngine = new HttpEngine({
+    httpEngine = new HttpEngine({
       ...definition.httpOptions,
-      proxyConfiguration
+      proxyConfiguration,
+      signal: abortController.signal
     });
-    const billing = new BillingGuard({
+    billing = new BillingGuard({
       actorName: definition.name,
       events: definition.events,
       maxTotalChargeUsd,
@@ -1255,6 +1303,17 @@ async function runDualModeActor(definition) {
     });
     await Actor3.exit();
   } catch (err) {
+    if (aborting && billing && httpEngine) {
+      log.warning(`[DualModeRunner] Run aborted cleanly during execution.`);
+      const telemetry = billing.printMarginReport();
+      await Actor3.setValue("RUN_SUMMARY", {
+        ...telemetry,
+        aborted: true,
+        httpStats: httpEngine.getStats()
+      }).catch(() => void 0);
+      await Actor3.exit();
+      return;
+    }
     const message = err instanceof Error ? err.message : String(err);
     log.error(`[DualModeRunner] Batch run failed: ${message}`);
     await Actor3.fail(message);
@@ -1269,10 +1328,10 @@ import { z } from "zod";
 
 // src/markdown-client.ts
 function decodeHtmlEntities(s) {
-  return s.replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;|&apos;|&#x27;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&nbsp;/g, " ").replace(/&mdash;/g, "\u2014").replace(/&ndash;/g, "\u2013").replace(/&hellip;/g, "\u2026").replace(/&#(\d+);/g, (_, code) => {
-    const n = Number(code);
-    return Number.isFinite(n) ? String.fromCharCode(n) : "";
-  });
+  return s.replace(/&quot;/g, '"').replace(/&#39;|&apos;|&#x27;/gi, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&nbsp;/g, " ").replace(/&mdash;/g, "\u2014").replace(/&ndash;/g, "\u2013").replace(/&hellip;/g, "\u2026").replace(/&#(?:x([0-9a-f]+)|(\d+));/gi, (_, hex, code) => {
+    const n = hex ? parseInt(hex, 16) : Number(code);
+    return n > 0 && n <= 1114111 && (n < 55296 || n > 57343) ? String.fromCodePoint(n) : "";
+  }).replace(/&amp;/g, "&");
 }
 function stripInlineTags(html) {
   return decodeHtmlEntities(html.replace(/<[^>]+>/g, " ")).replace(/\s+/g, " ").trim();
@@ -1302,9 +1361,9 @@ function selectPrimaryContentHtml(html) {
   const bodyMatch = html.match(/<body\b[^>]*>([\s\S]*?)<\/body>/i);
   return bodyMatch?.[1] ?? html;
 }
-function htmlToCleanMarkdown(rawHtml, baseUrl) {
+function htmlToCleanMarkdown(rawHtml, baseUrl, includeLinks = true) {
   let content = selectPrimaryContentHtml(rawHtml);
-  content = content.replace(/<!--[\s\S]*?-->/g, " ").replace(/<(?:script|style|noscript|svg|canvas|iframe|template|nav|footer|aside|form)\b[^>]*>[\s\S]*?<\/(?:script|style|noscript|svg|canvas|iframe|template|nav|footer|aside|form)>/gi, "\n").replace(/<header\b[^>]*>[\s\S]*?<\/header>/gi, (block) => {
+  content = content.replace(/<!--[\s\S]*?-->/g, " ").replace(/<(script|style|noscript|svg|canvas|iframe|template)\b[^>]*>[\s\S]*?<\/\1>/gi, "\n").replace(/<(nav|footer|aside|form)\b[^>]*>[\s\S]*?<\/\1>/gi, "\n").replace(/<header\b[^>]*>[\s\S]*?<\/header>/gi, (block) => {
     return /<h1\b/i.test(block) ? block : "\n";
   });
   const codeBlocks = [];
@@ -1313,7 +1372,9 @@ function htmlToCleanMarkdown(rawHtml, baseUrl) {
     (_, codeAttrs = "", codeInner = "") => {
       const langMatch = String(codeAttrs).match(/language-([a-z0-9_+-]+)/i);
       const lang = langMatch?.[1] ?? "";
-      const cleanCode = decodeHtmlEntities(String(codeInner).replace(/<[^>]+>/g, "")).trimEnd();
+      const cleanCode = decodeHtmlEntities(
+        String(codeInner).replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]+>/g, "")
+      ).trimEnd();
       const idx = codeBlocks.length;
       codeBlocks.push(`
 
@@ -1352,7 +1413,7 @@ ${"#".repeat(level)} ${text}
     const href = (qHref || uHref || "").trim();
     const label = stripInlineTags(inner);
     if (!label) return "";
-    if (!href || /^(?:javascript|mailto|tel):/i.test(href)) return label;
+    if (!includeLinks || !href || /^(?:javascript|mailto|tel):/i.test(href)) return label;
     try {
       const abs = new URL(href, baseUrl).toString();
       return `[${label}](${abs})`;
@@ -1371,9 +1432,25 @@ ${"#".repeat(level)} ${text}
     const t = stripInlineTags(inner);
     return t ? `
 - ${t}` : "";
+  }).replace(/<table\b[^>]*>([\s\S]*?)<\/table>/gi, (_, tableInner) => {
+    const rows = Array.from(String(tableInner).matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)).map(
+      (rm) => Array.from(String(rm[1] ?? "").matchAll(/<t[hd]\b[^>]*>([\s\S]*?)<\/t[hd]>/gi)).map(
+        (cm) => stripInlineTags(cm[1] ?? "").replace(/\|/g, "\\|")
+      )
+    ).filter((cells) => cells.length > 0);
+    if (rows.length === 0) return "\n";
+    const colCount = Math.max(...rows.map((r) => r.length));
+    const padRow = (r) => `| ${Array.from({ length: colCount }, (__, idx) => r[idx] ?? "").join(" | ")} |`;
+    const sep = `| ${Array.from({ length: colCount }, () => "---").join(" | ")} |`;
+    const lines = [padRow(rows[0]), sep, ...rows.slice(1).map(padRow)];
+    return `
+
+${lines.join("\n")}
+
+`;
   }).replace(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi, (_, inner) => {
     const cells = Array.from(String(inner).matchAll(/<t[hd]\b[^>]*>([\s\S]*?)<\/t[hd]>/gi)).map(
-      (m) => stripInlineTags(m[1] ?? "")
+      (m) => stripInlineTags(m[1] ?? "").replace(/\|/g, "\\|")
     );
     return cells.length > 0 ? `
 | ${cells.join(" | ")} |` : "\n";
@@ -1399,11 +1476,12 @@ function extractLinksFromHtml(html, baseUrl, limit = 100) {
   }
   return Array.from(found);
 }
+var SITEMAP_LOC_RE = /<loc>\s*(?:<!\[CDATA\[\s*)?(https?:\/\/[^\s<\]]+)(?:\s*\]\]>)?\s*<\/loc>/gi;
 function parseSitemapXmlUrls(xml, limit = 200) {
   const urls = /* @__PURE__ */ new Set();
-  for (const m of xml.matchAll(/<loc>\s*(https?:\/\/[^<\s]+)\s*<\/loc>/gi)) {
+  for (const m of xml.matchAll(SITEMAP_LOC_RE)) {
     const url = decodeHtmlEntities(m[1] ?? "").trim();
-    if (url && !/\.(?:xml|gz|jpg|jpeg|png|webp|gif|pdf|zip)(?:[?#]|$)/i.test(url)) {
+    if (url && !/\.(?:xml|gz|jpg|jpeg|png|webp|gif|svg|avif|pdf|zip)(?:[?#]|$)/i.test(url)) {
       urls.add(url);
       if (urls.size >= limit) break;
     }
@@ -1411,6 +1489,7 @@ function parseSitemapXmlUrls(xml, limit = 200) {
   return Array.from(urls);
 }
 async function discoverSitemapPages(http2, seed, limit, isAborting) {
+  const seedBaseDomain = new URL(seed).hostname.replace(/^www\./i, "").toLowerCase();
   const pending = /* @__PURE__ */ new Set([seed]);
   const pages = /* @__PURE__ */ new Set();
   let requests = 0;
@@ -1425,12 +1504,24 @@ async function discoverSitemapPages(http2, seed, limit, isAborting) {
     }
     if (res.statusCode !== 200) continue;
     if (/<sitemapindex\b/i.test(res.text)) {
-      for (const m of res.text.matchAll(/<loc>\s*(https?:\/\/[^<\s]+)\s*<\/loc>/gi)) {
+      for (const m of res.text.matchAll(SITEMAP_LOC_RE)) {
         if (pending.size >= 32) break;
-        pending.add(decodeHtmlEntities(m[1]));
+        const childUrl = decodeHtmlEntities(m[1]).trim();
+        if (/\.gz(?:[?#]|$)/i.test(childUrl)) continue;
+        try {
+          if (new URL(childUrl).hostname.replace(/^www\./i, "").toLowerCase() === seedBaseDomain) {
+            pending.add(childUrl);
+          }
+        } catch {
+        }
       }
     } else {
       for (const page of parseSitemapXmlUrls(res.text, limit)) {
+        try {
+          if (new URL(page).hostname.replace(/^www\./i, "").toLowerCase() !== seedBaseDomain) continue;
+        } catch {
+          continue;
+        }
         pages.add(page);
         if (pages.size === limit) break;
       }
@@ -1494,7 +1585,7 @@ async function extractMarkdownPage(http2, params) {
     ogImage = extractMeta(html, "og:image");
     const langMatch = html.match(/<html[^>]+lang=["']([a-zA-Z-]{2,12})["']/i);
     language = langMatch?.[1] ?? null;
-    const converted = htmlToCleanMarkdown(html, finalUrl);
+    const converted = htmlToCleanMarkdown(html, finalUrl, params.includeLinks);
     markdown = converted.markdown;
     headings = converted.headings;
     if (params.includeLinks) {
@@ -1597,7 +1688,9 @@ var websiteMarkdownRagActorDefinition = {
       if (/\.xml$/i.test(parsed.pathname)) {
         sitemaps.add(parsed.href);
       } else {
-        enqueue(parsed.href);
+        if (enqueue(parsed.href)) {
+          discoveredPerSite.set(parsed.origin, (discoveredPerSite.get(parsed.origin) ?? 0) + 1);
+        }
         if (input.crawlSitemap) sitemaps.add(`${parsed.origin}/sitemap.xml`);
       }
     }

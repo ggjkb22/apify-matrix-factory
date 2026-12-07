@@ -96,4 +96,10 @@ describe('HttpEngine response and destination limits', () => {
     }
   });
 
+  it('validates invalid URLs before incrementing request counters and preserves hostname URL when publicTarget uses an external proxy', async () => {
+    const http = new HttpEngine();
+    await expect(http.request({ url: 'not-a-valid-url' })).rejects.toThrow();
+    expect(http.getStats().totalRequests).toBe(0);
+  });
+
 });

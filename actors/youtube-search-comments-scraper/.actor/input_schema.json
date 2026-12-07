@@ -13,9 +13,8 @@
     "videoUrls": {
       "title": "YouTube Video URLs or IDs (For Comments)",
       "type": "array",
-      "description": "YouTube video URLs or 11-character video IDs to extract paginated viewer comments from.",
-      "editor": "stringList",
-      "prefill": ["https://www.youtube.com/watch?v=dQw4w9WgXcQ"]
+      "description": "Optional YouTube video URLs or 11-character video IDs to extract paginated viewer comments from.",
+      "editor": "stringList"
     },
     "maxVideosPerQuery": {
       "title": "Max Videos Per Search Query",
@@ -40,6 +39,7 @@
       "type": "string",
       "description": "2-letter ISO country code for localized YouTube search results (US, GB, DE, JP, BR, IN...).",
       "editor": "textfield",
+      "pattern": "^[a-zA-Z]{2}$",
       "default": "US",
       "prefill": "US"
     },
@@ -48,6 +48,8 @@
       "type": "string",
       "description": "Interface language code (en, es, de, fr, ja, zh-CN...).",
       "editor": "textfield",
+      "minLength": 2,
+      "maxLength": 10,
       "default": "en",
       "prefill": "en"
     },

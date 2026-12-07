@@ -8,6 +8,7 @@
       "type": "array",
       "description": "Enter one or more public Shopify stores (e.g., allbirds.com, gymshark.com). Pre-filled so clicking Start works immediately.",
       "editor": "stringList",
+      "minItems": 1,
       "default": ["https://www.allbirds.com"],
       "prefill": ["https://www.allbirds.com"]
     },

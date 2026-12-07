@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { defineMcpTool, withTargetDefaults, type DualModeActorDefinition, type McpToolResult } from '@factory/actor-core';
 import {
   extractVideoId,
+  extractVideoIdFromUrl,
   fetchYoutubeVideoComments,
   searchYoutubeVideos,
   type YoutubeCommentRecord,
@@ -19,8 +20,8 @@ const inputFields = z.object({
     .describe('YouTube video URLs or 11-char IDs to extract comments from'),
   maxVideosPerQuery: z.number().int().min(1).max(200).default(10),
   maxCommentsPerVideo: z.number().int().min(1).max(500).default(15),
-  country: z.string().length(2).default('US'),
-  language: z.string().min(2).max(10).default('en'),
+  country: z.string().trim().regex(/^[a-zA-Z]{2}$/, 'Must be a 2-letter ISO country code').default('US'),
+  language: z.string().trim().min(2).max(10).default('en'),
   maxTotalChargeUsd: z.number().positive().optional(),
   proxyConfiguration: z
     .object({
@@ -34,7 +35,6 @@ const inputFields = z.object({
 export const YoutubeSearchCommentsInputSchema = z.preprocess(
   (input) => withTargetDefaults(input, ['searchQueries', 'videoUrls'], {
     searchQueries: ['AI agents tutorial'],
-    videoUrls: ['https://www.youtube.com/watch?v=dQw4w9WgXcQ'],
   }),
   inputFields,
 );
@@ -80,7 +80,8 @@ export const youtubeSearchCommentsActorDefinition: DualModeActorDefinition<
     let videosEmitted = 0;
     let commentsEmitted = 0;
     const seenQueries = new Set(input.searchQueries.map((q) => q.trim()).filter(Boolean));
-    const seenVideos = new Set<string>();
+    const seenSearchVideos = new Set<string>();
+    const seenCommentVideos = new Set<string>();
 
     for (const q of seenQueries) {
       if (isAborting()) break;
@@ -89,20 +90,27 @@ export const youtubeSearchCommentsActorDefinition: DualModeActorDefinition<
         maxVideos: input.maxVideosPerQuery,
         country: input.country,
         language: input.language,
+        shouldStop: isAborting,
       });
+      let queryPushed = 0;
       for (const v of videos) {
         if (isAborting()) break;
+        if (seenSearchVideos.has(v.videoId)) continue;
+        seenSearchVideos.add(v.videoId);
         const { pushed } = await billing.chargeAndPush(v, { eventName: 'video-scraped' });
-        if (pushed) videosEmitted += 1;
+        if (pushed) {
+          queryPushed += 1;
+          videosEmitted += 1;
+        }
       }
-      log.info(`[YouTubeSearch] Query "${q}" -> pushed ${videos.length} videos.`);
+      log.info(`[YouTubeSearch] Query "${q}" -> pushed ${queryPushed} unique videos.`);
     }
 
     for (const rawUrl of input.videoUrls) {
       if (isAborting()) break;
       const vid = extractVideoId(rawUrl);
-      if (vid && seenVideos.has(vid)) continue;
-      if (vid) seenVideos.add(vid);
+      if (vid && seenCommentVideos.has(vid)) continue;
+      if (vid) seenCommentVideos.add(vid);
       if (!vid) {
         log.warning(`[YouTubeComments] Invalid video URL/ID "${rawUrl}" — skipped ($0.00).`);
         continue;
@@ -112,13 +120,18 @@ export const youtubeSearchCommentsActorDefinition: DualModeActorDefinition<
         maxComments: input.maxCommentsPerVideo,
         country: input.country,
         language: input.language,
+        shouldStop: isAborting,
       });
+      let videoCommentsPushed = 0;
       for (const c of comments) {
         if (isAborting()) break;
         const { pushed } = await billing.chargeAndPush(c, { eventName: 'comment-scraped' });
-        if (pushed) commentsEmitted += 1;
+        if (pushed) {
+          videoCommentsPushed += 1;
+          commentsEmitted += 1;
+        }
       }
-      log.info(`[YouTubeComments] Video ${vid} -> pushed ${comments.length} comments.`);
+      log.info(`[YouTubeComments] Video ${vid} -> pushed ${videoCommentsPushed} comments.`);
     }
 
     return { videosEmitted, commentsEmitted };
@@ -134,34 +147,55 @@ export const youtubeSearchCommentsActorDefinition: DualModeActorDefinition<
           .string()
           .min(1)
           .describe('Keyword query (e.g. "AI agents") OR YouTube video URL/ID for comments'),
+        mode: z
+          .enum(['auto', 'search', 'comments'])
+          .default('auto')
+          .describe('Optional routing override: "search" for keyword search, "comments" for video comments, or "auto"'),
         maxResults: z.number().int().min(1).max(100).default(15),
-        country: z.string().length(2).default('US'),
+        country: z.string().trim().regex(/^[a-zA-Z]{2}$/, 'Must be a 2-letter ISO country code').default('US'),
+        language: z.string().trim().min(2).max(10).default('en'),
       },
       handler: async ({ args, http }): Promise<McpToolResult<YoutubeSearchVideoRecord | YoutubeCommentRecord>> => {
-        const vid = extractVideoId(args.queryOrVideoUrl);
-        if (vid) {
+        const raw = args.queryOrVideoUrl.trim();
+        const urlVid = extractVideoIdFromUrl(raw);
+        const bareVid = /^[A-Za-z0-9_-]{11}$/.test(raw) ? raw : null;
+        // In "auto" mode, bare 11-char strings that look like lowercase/hyphenated English words (e.g. "claude-code", "open-source", "programming")
+        // are search keywords, whereas mixed-case/alphanumeric IDs (e.g. "dQw4w9WgXcQ") or explicit URLs target comments.
+        const looksLikeYoutubeId = Boolean(
+          urlVid || (bareVid && /[A-Z]/.test(bareVid) && /[a-z0-9]/.test(bareVid)),
+        );
+        const targetCommentVid =
+          args.mode === 'comments'
+            ? extractVideoId(raw)
+            : args.mode === 'auto' && looksLikeYoutubeId
+              ? (urlVid ?? bareVid)
+              : null;
+
+        if (targetCommentVid) {
           const comments = await fetchYoutubeVideoComments(http, {
-            videoId: vid,
+            videoId: targetCommentVid,
             maxComments: args.maxResults,
             country: args.country,
-            language: 'en',
+            language: args.language,
           });
-          return {
-            items: comments,
-            chargeEventName: 'comment-scraped',
-            summaryText: `Extracted ${comments.length} YouTube comments for video ${vid}.`,
-          };
+          if (comments.length > 0 || args.mode === 'comments' || Boolean(urlVid)) {
+            return {
+              items: comments,
+              chargeEventName: 'comment-scraped',
+              summaryText: `Extracted ${comments.length} YouTube comments for video ${targetCommentVid}.`,
+            };
+          }
         }
         const videos = await searchYoutubeVideos(http, {
-          query: args.queryOrVideoUrl,
+          query: raw,
           maxVideos: args.maxResults,
           country: args.country,
-          language: 'en',
+          language: args.language,
         });
         return {
           items: videos,
           chargeEventName: 'video-scraped',
-          summaryText: `Found ${videos.length} YouTube videos for "${args.queryOrVideoUrl}".`,
+          summaryText: `Found ${videos.length} YouTube videos for "${raw}".`,
         };
       },
     }),

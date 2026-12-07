@@ -11,7 +11,9 @@
     "packages/*/src/**/*.ts",
     "tools/*/src/**/*.ts",
     "actors/*/src/**/*.ts",
+    "actors/*/tsup.config.ts",
     "scripts/**/*.ts",
-    "tests/**/*.ts"
+    "tests/**/*.ts",
+    "vitest.config.ts"
   ]
 }
