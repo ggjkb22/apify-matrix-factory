@@ -10,11 +10,12 @@ async function main(): Promise<void> {
   const { values, positionals } = parseArgs({
     allowPositionals: true,
     options: {
+      title: { type: 'string' },
       price: { type: 'string' },
       'price-per-1k': { type: 'string' },
       event: { type: 'string' },
       force: { type: 'boolean' },
-      help: { type: 'boolean' },
+      help: { type: 'boolean', short: 'h' },
     },
   });
   const [slug] = positionals;
@@ -24,7 +25,7 @@ async function main(): Promise<void> {
 Apify Matrix Factory — Commercial PPE + MCP Actor Generator
 ===========================================================
 Usage:
-  npm run create-actor -- <actor-slug> [--price 3.0] [--event item-scraped] [--force]
+  npm run create-actor -- <actor-slug> [--title "Custom Title"] [--price 3.0] [--event item-scraped] [--force]
 
 Example:
   npm run create-actor -- shopify-store-leads-scraper
@@ -40,11 +41,15 @@ Example:
     throw new Error('Specify the price only once.');
   }
   const priceRaw = values.price ?? values['price-per-1k'];
+  if (priceRaw !== undefined && !priceRaw.trim()) {
+    throw new Error('Price flag cannot be empty.');
+  }
 
   const startedAt = Date.now();
   const { actorDir, filesCreated } = await scaffoldActor({
-    slug,
+    slug: slug.trim(),
     rootDir: repoRoot,
+    title: values.title?.trim() || undefined,
     eventName: values.event,
     pricePerThousandUsd: priceRaw === undefined ? undefined : Number(priceRaw),
     force: values.force,
@@ -63,5 +68,5 @@ Example:
 
 main().catch((err) => {
   console.error(`\n❌ [create-actor Error]: ${err instanceof Error ? err.message : String(err)}`);
-  process.exit(1);
+  process.exitCode = 1;
 });

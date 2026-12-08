@@ -33,11 +33,23 @@ const EXCLUDED_DIRS = new Set([
 
 const EXCLUDED_FILES = new Set([
   '.env',
+  '.envrc',
   '.npmrc',
   '.netrc',
   '.git-credentials',
+  'auth.json',
+  '.ds_store',
+  'thumbs.db',
   'tsconfig.tsbuildinfo',
 ]);
+
+let authFileQueue: Promise<void> = Promise.resolve();
+
+function withAuthFileLock<T>(work: () => Promise<T>): Promise<T> {
+  const next = authFileQueue.then(work, work);
+  authFileQueue = next.then(() => undefined, () => undefined);
+  return next;
+}
 
 async function apifyApiRequest<T = any>(options: {
   method: 'GET' | 'POST' | 'PUT' | 'DELETE';
@@ -87,6 +99,10 @@ async function apifyApiRequest<T = any>(options: {
  */
 async function readAuthFile(authPath: string): Promise<Record<string, any>> {
   try {
+    const stat = await fs.lstat(authPath);
+    if (stat.isSymbolicLink()) {
+      throw new Error('拒绝读取符号链接形式的 Apify 凭证文件');
+    }
     const data = JSON.parse(await fs.readFile(authPath, 'utf8'));
     if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('无效的 Apify 凭证文件');
     return data;
@@ -123,10 +139,19 @@ export async function loadSavedApifyToken(): Promise<string | null> {
  * Writes `~/.apify/auth.json` with `0600` permissions so both Web Workbench and `npx apify-cli` share login state.
  */
 async function writeAuthFile(authPath: string, payload: Record<string, unknown>): Promise<void> {
-  await fs.mkdir(path.dirname(authPath), { recursive: true, mode: 0o700 });
+  const dirPath = path.dirname(authPath);
+  await fs.mkdir(dirPath, { recursive: true, mode: 0o700 });
+  if (path.basename(dirPath) === '.apify') {
+    await fs.chmod(dirPath, 0o700).catch(() => undefined);
+  }
+  const existingStat = await fs.lstat(authPath).catch(() => null);
+  if (existingStat?.isSymbolicLink()) {
+    throw new Error('拒绝覆盖符号链接形式的 Apify 凭证文件');
+  }
   const tempPath = `${authPath}.${randomUUID()}.tmp`;
   try {
     await fs.writeFile(tempPath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
+    await fs.chmod(tempPath, 0o600).catch(() => undefined);
     await fs.rename(tempPath, authPath);
   } finally {
     await fs.rm(tempPath, { force: true });
@@ -134,31 +159,42 @@ async function writeAuthFile(authPath: string, payload: Record<string, unknown>)
 }
 
 export async function saveApifyAuthFile(token: string, profile: ApifyUserProfile, authPath = APIFY_AUTH_PATH): Promise<void> {
-  const existing = await readAuthFile(authPath);
-  const account = { token, id: profile.id, username: profile.username, email: profile.email ?? '' };
-  const current = existing.current ?? 'default';
-  if (existing.profiles && typeof existing.profiles === 'object') {
-    existing.profiles[current] = { ...existing.profiles[current], ...account };
-  }
-  if (existing.default?.token && current === 'default') Object.assign(existing.default, account);
-  await writeAuthFile(authPath, { ...existing, ...account });
+  return withAuthFileLock(async () => {
+    const existing = await readAuthFile(authPath);
+    const account = { token, id: profile.id, username: profile.username, email: profile.email ?? '' };
+    const current = existing.current ?? 'default';
+    if (existing.profiles && typeof existing.profiles === 'object' && !Array.isArray(existing.profiles)) {
+      existing.profiles[current] = { ...existing.profiles[current], ...account };
+    }
+    if (existing.default && typeof existing.default === 'object' && existing.default.token && current === 'default') {
+      Object.assign(existing.default, account);
+    }
+    await writeAuthFile(authPath, { ...existing, ...account });
+  });
 }
 
 export async function clearApifyAuthFile(token: string, authPath = APIFY_AUTH_PATH): Promise<void> {
-  const existing = await readAuthFile(authPath);
-  const current = existing.current ?? 'default';
-  const accounts = [existing, existing.profiles?.[current], ...(current === 'default' ? [existing.default] : [])];
-  const matches = accounts.filter((account) => account?.token === token);
-  if (!matches.length) return;
-  for (const account of matches) {
-    for (const key of ['token', 'id', 'username', 'email']) delete account[key];
-  }
-  if (Object.keys(existing).length) await writeAuthFile(authPath, existing);
-  else await fs.rm(authPath);
+  return withAuthFileLock(async () => {
+    const existing = await readAuthFile(authPath);
+    const profileValues =
+      existing.profiles && typeof existing.profiles === 'object' && !Array.isArray(existing.profiles)
+        ? Object.values(existing.profiles as Record<string, any>)
+        : [];
+    const accounts = [existing, existing.default, ...profileValues].filter(
+      (item): item is Record<string, any> => Boolean(item && typeof item === 'object' && !Array.isArray(item)),
+    );
+    const matches = accounts.filter((account) => account.token === token);
+    if (!matches.length) return;
+    for (const account of matches) {
+      for (const key of ['token', 'id', 'username', 'email']) delete account[key];
+    }
+    if (Object.keys(existing).length) await writeAuthFile(authPath, existing);
+    else await fs.rm(authPath, { force: true });
+  });
 }
 
 export function maskToken(token: string): string {
-  if (token.length <= 12) return '********';
+  if (token.length < 24) return '********';
   return `${token.slice(0, 10)}...${token.slice(-4)}`;
 }
 
@@ -169,6 +205,9 @@ export async function verifyApifyToken(
   const trimmed = token.trim();
   if (!trimmed) {
     throw new Error('请输入 Apify Personal API Token');
+  }
+  if (!/^[\x21-\x7e]+$/.test(trimmed)) {
+    throw new Error('API Token 格式无效（包含空格或非法控制字符）');
   }
 
   const res = await apifyApiRequest<{ data?: Record<string, any>; error?: { message?: string } }>({
@@ -237,7 +276,14 @@ export async function collectActorSourceFiles(actorDir: string): Promise<SourceF
 
       if (!entry.isFile()) continue;
       const name = entry.name.toLowerCase();
-      if (EXCLUDED_FILES.has(name) || name.startsWith('.env.') || /\.(?:pem|key|p12|pfx|log)$/.test(name)) continue;
+      if (
+        EXCLUDED_FILES.has(name) ||
+        name.startsWith('.env.') ||
+        name.startsWith('.npmrc.') ||
+        /\.(?:pem|key|crt|p12|pfx|jks|log)$/.test(name)
+      ) {
+        continue;
+      }
       // Skip large .map sourcemaps and unit tests to keep cloud upload fast (<80 KB)
       if (entry.name.endsWith('.map') || entry.name.endsWith('.test.ts')) continue;
 
@@ -354,13 +400,14 @@ export async function deployActorToApifyCloud(params: {
     actorId = createRes.data.data.id;
   } else if (lookup.statusCode === 200 && lookup.data?.data?.id) {
     actorId = lookup.data.data.id;
+    const encodedActorId = encodeURIComponent(actorId);
 
     // Preserve existing cloud Store metadata (pictureUrl, categories, pricingInfos, isPublic, custom SEO)
     // unless syncMetadata is explicitly requested.
     if (params.syncMetadata) {
       const update = await apifyApiRequest<{ error?: { message?: string } }>({
         method: 'PUT',
-        endpoint: `/acts/${actorId}`,
+        endpoint: `/acts/${encodedActorId}`,
         token,
         proxyUrl,
         json: {
@@ -378,7 +425,7 @@ export async function deployActorToApifyCloud(params: {
 
     const verCheck = await apifyApiRequest<{ data?: { envVars?: unknown[] } }>({
       method: 'GET',
-      endpoint: `/acts/${actorId}/versions/${encodeURIComponent(versionNumber)}`,
+      endpoint: `/acts/${encodedActorId}/versions/${encodeURIComponent(versionNumber)}`,
       token,
       proxyUrl,
     });
@@ -395,14 +442,14 @@ export async function deployActorToApifyCloud(params: {
       verCheck.statusCode === 200
         ? await apifyApiRequest<{ error?: { message?: string } }>({
             method: 'PUT',
-            endpoint: `/acts/${actorId}/versions/${encodeURIComponent(versionNumber)}`,
+            endpoint: `/acts/${encodedActorId}/versions/${encodeURIComponent(versionNumber)}`,
             token,
             proxyUrl,
             json: versionPayload,
           })
         : await apifyApiRequest<{ error?: { message?: string } }>({
             method: 'POST',
-            endpoint: `/acts/${actorId}/versions`,
+            endpoint: `/acts/${encodedActorId}/versions`,
             token,
             proxyUrl,
             json: versionPayload,
@@ -423,7 +470,7 @@ export async function deployActorToApifyCloud(params: {
     error?: { message?: string };
   }>({
     method: 'POST',
-    endpoint: `/acts/${actorId}/builds`,
+    endpoint: `/acts/${encodeURIComponent(actorId)}/builds`,
     token,
     proxyUrl,
     searchParams: {

@@ -47,6 +47,7 @@ async function callMcpToolJsonRpc(port: number, toolName: string, args: Record<s
     headers: {
       'content-type': 'application/json',
       accept: 'application/json, text/event-stream',
+      connection: 'close',
     },
     body: JSON.stringify({
       jsonrpc: '2.0',
@@ -54,6 +55,7 @@ async function callMcpToolJsonRpc(port: number, toolName: string, args: Record<s
       method: 'tools/call',
       params: { name: toolName, arguments: args },
     }),
+    signal: AbortSignal.timeout(30_000),
   });
   if (res.status !== 200) {
     throw new Error(`MCP HTTP status ${res.status}: ${await res.text()}`);
@@ -106,16 +108,39 @@ async function ensureLiveNetworkProxyIfNeeded(): Promise<void> {
     });
     if (probe.ok) return;
   } catch {
-    process.env.HTTPS_PROXY = 'http://127.0.0.1:7890';
-    process.env.HTTP_PROXY = 'http://127.0.0.1:7890';
-    console.log('[Live Canary] Direct Google network unreachable; auto-enabled http://127.0.0.1:7890');
+    // Fall through to enable detected local proxy
   }
+  process.env.HTTPS_PROXY = 'http://127.0.0.1:7890';
+  process.env.HTTP_PROXY = 'http://127.0.0.1:7890';
+  console.log('[Live Canary] Direct Google network unreachable; auto-enabled http://127.0.0.1:7890');
+}
+
+function parseSmokeArgs(argv: string[]): { actorFilter: string | null } {
+  let actorFilter: string | null = null;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (arg === '--') continue;
+    if (arg.startsWith('--actor=')) {
+      const val = arg.slice('--actor='.length).trim();
+      if (!val) throw new Error('Missing Actor slug in --actor=<slug>');
+      actorFilter = val;
+      continue;
+    }
+    if (arg === '--actor') {
+      const next = argv[i + 1]?.trim();
+      if (!next || next.startsWith('-')) throw new Error('Missing Actor slug after --actor <slug>');
+      actorFilter = next;
+      i += 1;
+      continue;
+    }
+    throw new Error(`Unknown smoke-live argument "${arg}". Supported: --actor=<slug> or --actor <slug>`);
+  }
+  return { actorFilter };
 }
 
 async function main(): Promise<void> {
+  const { actorFilter } = parseSmokeArgs(process.argv.slice(2));
   await ensureLiveNetworkProxyIfNeeded();
-  const actorFilterArg = process.argv.find((a) => a.startsWith('--actor='));
-  const actorFilter = actorFilterArg ? actorFilterArg.slice('--actor='.length).trim() : null;
 
   console.log(
     `\n🚀 [Apify Matrix Factory] Starting Full 14-Actor Real-Network Live Canary Verification${actorFilter ? ` (filter: ${actorFilter})` : ''}...\n`,
@@ -400,7 +425,11 @@ async function main(): Promise<void> {
     });
     try {
       const probe = await fetch(`http://127.0.0.1:${emailHandle.port}/`, {
-        headers: { 'x-apify-container-server-readiness-probe': '1' },
+        headers: {
+          'x-apify-container-server-readiness-probe': '1',
+          connection: 'close',
+        },
+        signal: AbortSignal.timeout(10_000),
       });
       if (probe.status !== 200) throw new Error(`MCP readiness probe failed: ${probe.status}`);
       const res = await callMcpToolJsonRpc(emailHandle.port, 'verify_emails', {
@@ -414,7 +443,8 @@ async function main(): Promise<void> {
     } catch (error) {
       failures.push(`Standby MCP: ${error instanceof Error ? error.message : String(error)}`);
     } finally {
-      await emailHandle.close();
+      emailHandle.server.closeAllConnections?.();
+      await emailHandle.close().catch(() => undefined);
     }
   }
 

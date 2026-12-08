@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { scaffoldActor } from '../tools/create-actor/src/generator.js';
+import { scaffoldActor, validateActorSlug } from '../tools/create-actor/src/generator.js';
 import { collectActorSourceFiles } from '../tools/web-console/src/apify-cloud.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -77,6 +77,12 @@ describe('Cloud Independent Packaging Iron Rule & create-actor Scaffolder', () =
         '{{links.apiDefaultDatasetUrl}}/items',
       );
 
+      const datasetSchema = JSON.parse(
+        await fs.readFile(path.join(actorDir, '.actor', 'dataset_schema.json'), 'utf8'),
+      );
+      expect(datasetSchema.actorSpecification).toBe(1);
+      expect(Object.keys(datasetSchema.fields?.properties ?? {}).length).toBeGreaterThan(0);
+
       // 5. .actor/input_schema.json MUST have pre-filled Start-ready defaults and Apify-required descriptions
       const inputSchema = JSON.parse(
         await fs.readFile(path.join(actorDir, '.actor', 'input_schema.json'), 'utf8'),
@@ -142,6 +148,9 @@ describe('Cloud Independent Packaging Iron Rule & create-actor Scaffolder', () =
       expect(main).toContain('priceUsd: 0.0025');
       for (const options of [{ pricePerThousandUsd: NaN }, { pricePerThousandUsd: -1 }, { eventName: 'apify-actor-start' }]) {
         await expect(scaffoldActor({ ...options, rootDir: tempRoot, slug: 'invalid-input' })).rejects.toThrow();
+      }
+      for (const badSlug of ['ab', 'a'.repeat(64), 'Bad-Upper', 'bad--slug']) {
+        expect(() => validateActorSlug(badSlug)).toThrow();
       }
       expect(await fs.readdir(path.join(tempRoot, 'actors'))).toEqual(['test-actor']);
     } finally {

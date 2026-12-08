@@ -132,10 +132,15 @@ export function normalizeDomain(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return '';
   try {
-    const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    const withProto = /^https?:\/\//i.test(trimmed)
+      ? trimmed
+      : trimmed.startsWith('//')
+        ? `https:${trimmed}`
+        : `https://${trimmed}`;
     const parsed = new URL(withProto);
-    if (parsed.username || parsed.password || !parsed.hostname.includes('.')) return '';
-    return parsed.hostname.replace(/^www\./i, '').toLowerCase();
+    const host = parsed.hostname.replace(/\.+$/, '').replace(/^www\./i, '').toLowerCase();
+    if (parsed.username || parsed.password || !host.includes('.')) return '';
+    return host;
   } catch {
     return '';
   }
@@ -155,20 +160,39 @@ function yyyymmddToIsoDate(numRaw: unknown): string | null {
   return `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}`;
 }
 
+const NAMED_HTML_ENTITIES: Record<string, string> = {
+  nbsp: ' ',
+  ndash: '–',
+  mdash: '—',
+  rsquo: '’',
+  lsquo: '‘',
+  rdquo: '”',
+  ldquo: '“',
+  hellip: '…',
+  bull: '•',
+  trade: '™',
+  reg: '®',
+  copy: '©',
+};
+
 function decodeHtmlEntities(input: string): string {
   return input
-    .replace(/&quot;/g, '"')
+    .replace(/&quot;/gi, '"')
     .replace(/&#39;|&apos;|&#x27;/gi, "'")
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&(nbsp|ndash|mdash|rsquo|lsquo|rdquo|ldquo|hellip|bull|trade|reg|copy);/gi, (_, name: string) => {
+      return NAMED_HTML_ENTITIES[name.toLowerCase()] ?? ' ';
+    })
     .replace(/&#(?:x([0-9a-f]+)|(\d+));/gi, (_, hex: string, dec: string) => {
       const code = hex ? parseInt(hex, 16) : Number(dec);
       return code > 0 && code <= 0x10ffff && (code < 0xd800 || code > 0xdfff)
         ? String.fromCodePoint(code)
         : '';
     })
-    .replace(/&amp;/g, '&')
+    .replace(/&amp;/gi, '&')
     .replace(/[\u2066\u2067\u2068\u2069\u200e\u200f]/g, '')
+    .replace(/\s+/g, ' ')
     .trim();
 }
 
@@ -241,23 +265,32 @@ export function parseSearchCreativesResponse(
     const format: AdFormatName | 'UNKNOWN' = FORMAT_CODE_TO_NAME[formatCode] ?? 'UNKNOWN';
     const advertiserName = typeof item['12'] === 'string' ? item['12'].trim() : '';
     if (!advertiserName) continue;
-    const domain =
+    const rawDomainCandidate =
       typeof item['14'] === 'string' && item['14'].trim()
         ? normalizeDomain(item['14'])
         : context.searchType === 'domain'
           ? normalizeDomain(context.searchQuery)
-          : null;
+          : '';
+    const domain = rawDomainCandidate || null;
 
     const previewNode = item['3'] ?? {};
     const inlineImgHtml =
       typeof previewNode?.['3']?.['2'] === 'string' ? previewNode['3']['2'] : '';
-    const imgMatch = inlineImgHtml.match(/src="([^"]+)"/i);
-    const previewImageUrl = imgMatch?.[1] ?? null;
+    const imgMatch = inlineImgHtml.match(/src=["']([^"']+)["']/i);
+    const previewImageUrl = imgMatch?.[1] ? imgMatch[1].replace(/&amp;/gi, '&') : null;
     const previewScriptUrl =
-      typeof previewNode?.['1']?.['4'] === 'string' ? previewNode['1']['4'] : null;
+      typeof previewNode?.['1']?.['4'] === 'string'
+        ? previewNode['1']['4'].replace(/&amp;/gi, '&')
+        : null;
 
-    const totalDaysShown =
-      typeof item['13'] === 'number' && Number.isFinite(item['13']) ? item['13'] : null;
+    const rawDays = item['13'];
+    const parsedDays =
+      typeof rawDays === 'number'
+        ? rawDays
+        : typeof rawDays === 'string' && /^\d+$/.test(rawDays.trim())
+          ? Number(rawDays.trim())
+          : NaN;
+    const totalDaysShown = Number.isFinite(parsedDays) ? Math.trunc(parsedDays) : null;
 
     creatives.push({
       searchQuery: context.searchQuery,
@@ -305,14 +338,28 @@ export function parsePreviewJsContent(jsSource: string): {
     };
   }
 
-  const ytMatch = jsSource.match(
-    /(?:youtube\.com\/watch\?v=|youtu\.be\/|ytimg\.com\/vi\/|"video_id":\s*"|videoId\\x22:\\x22)([A-Za-z0-9_-]{11})/,
+  const unescaped = jsSource.replace(
+    /((?:\\x[0-9a-fA-F]{2})+)|\\u([0-9a-fA-F]{4})|\\(\/)/g,
+    (_, hexSeq: string | undefined, unicodeHex: string | undefined, slash: string | undefined) => {
+      if (hexSeq) {
+        const rawHex = hexSeq.replace(/\\x/g, '');
+        return Buffer.from(rawHex, 'hex').toString('utf8');
+      }
+      if (unicodeHex) {
+        return String.fromCharCode(parseInt(unicodeHex, 16));
+      }
+      return slash ?? '';
+    },
   );
-  const youtubeVideoId = ytMatch?.[1] ?? null;
 
-  const unescaped = jsSource
-    .replace(/\\x([0-9a-fA-F]{2})/g, (_, hex: string) => String.fromCharCode(parseInt(hex, 16)))
-    .replace(/\\u([0-9a-fA-F]{4})/g, (_, hex: string) => String.fromCharCode(parseInt(hex, 16)));
+  const ytMatch =
+    unescaped.match(
+      /(?:youtube(?:-nocookie)?\.com\/(?:watch\?v=|embed\/|shorts\/)|youtu\.be\/|ytimg\.com\/vi(?:_webp)?\/|["']?video_?id["']?\s*:\s*["'])([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-])/i,
+    ) ??
+    jsSource.match(
+      /(?:youtube\.com\/watch\?v=|youtu\.be\/|ytimg\.com\/vi\/|"video_id":\s*"|videoId\\x22:\\x22)([A-Za-z0-9_-]{11})/,
+    );
+  const youtubeVideoId = ytMatch?.[1] ?? null;
 
   const startMatch = unescaped.match(/<!doctype|<html/i);
   const endMatch = [...unescaped.matchAll(/<\/html>/gi)].at(-1);
@@ -493,21 +540,35 @@ export async function lookupAdvertisersByQuery(
   return parseSearchSuggestionsResponse(data).advertisers;
 }
 
+export function hasMeaningfulEnrichment(details: CreativeEnrichmentDetails | null | undefined): boolean {
+  if (!details) return false;
+  return (
+    Boolean(details.legalEntityName) ||
+    Boolean(details.headline) ||
+    Boolean(details.adCopy) ||
+    Boolean(details.landingPageUrl) ||
+    Boolean(details.youtubeVideoId) ||
+    (Array.isArray(details.regionalBreakdown) && details.regionalBreakdown.length > 0)
+  );
+}
+
 export async function enrichCreativeRecord(
   http: HttpEngine,
   creative: GoogleAdCreativeRecord,
+  geoCode = 2840,
 ): Promise<CreativeEnrichmentDetails | null> {
   try {
     const rpcData = await postTransparencyRpc(http, 'LookupService/GetCreativeById', {
       '1': creative.advertiserId,
       '2': creative.creativeId,
-      '5': { '1': 1, '2': 0, '3': 2840 },
+      '5': { '1': 1, '2': 0, '3': geoCode },
     });
 
     let jsSource: string | undefined;
-    const scriptUrl =
+    const rawScriptUrl =
       creative.previewScriptUrl ??
       ((rpcData as Record<string, any>)?.['1']?.['5']?.[0]?.['1']?.['4'] as string | undefined);
+    const scriptUrl = rawScriptUrl ? rawScriptUrl.replace(/&amp;/gi, '&') : undefined;
 
     if (scriptUrl && scriptUrl.startsWith('https://')) {
       const scriptHost = new URL(scriptUrl).hostname.toLowerCase();
@@ -524,7 +585,8 @@ export async function enrichCreativeRecord(
       }
     }
 
-    return parseCreativeDetailResponse(rpcData, jsSource);
+    const parsed = parseCreativeDetailResponse(rpcData, jsSource);
+    return hasMeaningfulEnrichment(parsed) ? parsed : null;
   } catch {
     return null;
   }
@@ -641,12 +703,18 @@ export async function scrapeGoogleAdsForTarget(
       seenCreatives.add(id);
       if (excludeCreativeKeys?.has(id)) continue;
 
-      if (enrichDetails) {
-        const details = await enrichCreativeRecord(http, creative);
+      if (
+        enrichDetails &&
+        (!billing || billing.estimateMaxAffordableItems('ad-detail-enriched', false) > 0)
+      ) {
+        const details = await enrichCreativeRecord(http, creative, geoCode ?? 2840);
         if (details) {
           creative.enrichedDetails = details;
           if (details.landingPageUrl) {
             creative.landingPageUrl = details.landingPageUrl;
+            if (!creative.domain) {
+              creative.domain = normalizeDomain(details.landingPageUrl) || null;
+            }
           }
         }
       }

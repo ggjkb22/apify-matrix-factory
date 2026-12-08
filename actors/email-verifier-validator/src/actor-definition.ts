@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { defineMcpTool, withTargetDefaults, type DualModeActorDefinition } from '@factory/actor-core';
 import {
   DnsLookupError,
+  normalizeCandidateEmail,
   parseBulkEmailsText,
   verifySingleEmail,
   type DomainDnsProfile,
@@ -68,7 +69,7 @@ export const emailVerifierActorDefinition: DualModeActorDefinition<
     const bulkEmails = parseBulkEmailsText(input.bulkEmailsText);
     const rawList = bulkEmails.length > 0 ? [...bulkEmails, ...input.emails] : input.emails;
     const uniqueEmails = Array.from(
-      new Set(rawList.map((e) => e.trim().toLowerCase()).filter(Boolean)),
+      new Set(rawList.map((e) => normalizeCandidateEmail(e)).filter(Boolean)),
     );
 
     const dnsCache = new Map<string, DomainDnsProfile>();
@@ -76,12 +77,18 @@ export const emailVerifierActorDefinition: DualModeActorDefinition<
     let verifiedCount = 0;
     let validCount = 0;
     let dnsFailures = 0;
+    let attemptedCount = 0;
 
     // Process in concurrent waves of 6 while deduplicating in-flight DNS per domain
     const waveSize = 6;
-    for (let i = 0; i < uniqueEmails.length; i += waveSize) {
-      if (isAborting()) break;
-      const batch = uniqueEmails.slice(i, i + waveSize);
+    for (let i = 0; i < uniqueEmails.length; ) {
+      if (isAborting() || billing.estimateMaxAffordableItems('email-verified') <= 0) break;
+      const affordable = billing.estimateMaxAffordableItems('email-verified');
+      const step = input.onlyDeliverable ? waveSize : Math.min(waveSize, Math.max(1, affordable));
+      const batch = uniqueEmails.slice(i, i + step);
+      i += batch.length;
+      attemptedCount += batch.length;
+
       const settled = await Promise.all(
         batch.map(async (email) => {
           try {
@@ -99,7 +106,7 @@ export const emailVerifierActorDefinition: DualModeActorDefinition<
       );
 
       for (const item of settled) {
-        if (isAborting()) break;
+        if (isAborting() || billing.estimateMaxAffordableItems('email-verified') <= 0) break;
         if (!item.ok) {
           log.warning(item.error.message);
           dnsFailures += 1;
@@ -117,7 +124,7 @@ export const emailVerifierActorDefinition: DualModeActorDefinition<
       }
     }
 
-    if (dnsFailures > 0 && dnsFailures === uniqueEmails.length) {
+    if (dnsFailures > 0 && attemptedCount > 0 && dnsFailures === attemptedCount) {
       throw new DnsLookupError('DNS verification unavailable for all requested addresses.');
     }
     log.info(
@@ -147,35 +154,67 @@ export const emailVerifierActorDefinition: DualModeActorDefinition<
         checkSpfDmarc: z.boolean().default(true),
         onlyDeliverable: z.boolean().default(false),
       },
-      handler: async ({ args, http, log }) => {
+      handler: async ({ args, http, billing, log }) => {
         const dnsCache = new Map<string, DomainDnsProfile>();
         const inflightDns = new Map<string, Promise<DomainDnsProfile>>();
         const unique = Array.from(
-          new Set((args.emails as string[]).map((e: string) => e.trim().toLowerCase()).filter(Boolean)),
+          new Set((args.emails as string[]).map((e: string) => normalizeCandidateEmail(e)).filter(Boolean)),
         );
-        const settled = await Promise.all(
-          unique.map(async (email) => {
-            try {
-              const rec = await verifySingleEmail(http, email, {
-                checkSpfDmarc: args.checkSpfDmarc,
-                dnsCache,
-                inflightDns,
-              });
-              return { ok: true as const, rec };
-            } catch (error) {
-              if (!(error instanceof DnsLookupError)) throw error;
-              log.warning(error.message);
-              return { ok: false as const, error };
+        const affordable = billing.estimateMaxAffordableItems('email-verified');
+        if (affordable <= 0 || unique.length === 0) {
+          return {
+            items: [],
+            chargeEventName: 'email-verified',
+            summaryText: 'Verified 0 emails.',
+          };
+        }
+
+        const items: EmailVerificationRecord[] = [];
+        let dnsFailures = 0;
+        let attempted = 0;
+        const waveSize = 6;
+
+        for (let i = 0; i < unique.length && items.length < affordable; ) {
+          const remainingBudget = affordable - items.length;
+          const step = args.onlyDeliverable ? waveSize : Math.min(waveSize, remainingBudget);
+          const batch = unique.slice(i, i + step);
+          i += batch.length;
+          attempted += batch.length;
+
+          const settled = await Promise.all(
+            batch.map(async (email) => {
+              try {
+                const rec = await verifySingleEmail(http, email, {
+                  checkSpfDmarc: args.checkSpfDmarc,
+                  dnsCache,
+                  inflightDns,
+                });
+                return { ok: true as const, rec };
+              } catch (error) {
+                if (!(error instanceof DnsLookupError)) throw error;
+                log.warning(error.message);
+                return { ok: false as const, error };
+              }
+            }),
+          );
+
+          for (const s of settled) {
+            if (!s.ok) {
+              dnsFailures += 1;
+              continue;
             }
-          }),
-        );
-        const dnsFailures = settled.filter((s) => !s.ok).length;
-        if (dnsFailures > 0 && dnsFailures === unique.length) {
+            if (args.onlyDeliverable && (s.rec.status === 'invalid' || s.rec.status === 'disposable')) {
+              continue;
+            }
+            if (items.length < affordable) {
+              items.push(s.rec);
+            }
+          }
+        }
+
+        if (dnsFailures > 0 && attempted > 0 && dnsFailures === attempted) {
           throw new DnsLookupError('DNS verification unavailable for all requested addresses.');
         }
-        const items = settled
-          .flatMap((s) => (s.ok ? [s.rec] : []))
-          .filter((rec) => !args.onlyDeliverable || (rec.status !== 'invalid' && rec.status !== 'disposable'));
         const valid = items.filter((i) => i.status === 'valid').length;
         return {
           items,

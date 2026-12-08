@@ -17,7 +17,7 @@ describe('batch publication preflight', () => {
     expect(request.mock.calls).toEqual([['GET', 'id']]);
   });
 
-  it('refuses unconfirmed identity, incomplete data, and unavailable or future pricing', async () => {
+  it('refuses unconfirmed identity, incomplete data, oversized SEO, failed builds, and unavailable or future pricing', async () => {
     for (const response of [
       { ...actor, id: 'different' },
       { ...actor, username: 'another-account' },
@@ -27,14 +27,34 @@ describe('batch publication preflight', () => {
       { ...actor, categories: [] },
       { ...actor, pictureUrl: null },
       { ...actor, seoTitle: '   ' },
+      { ...actor, seoTitle: 'T'.repeat(61) },
       { ...actor, seoDescription: '' },
+      { ...actor, seoDescription: 'D'.repeat(161) },
+      { ...actor, taggedBuilds: {} },
+      { ...actor, taggedBuilds: { latest: { buildId: 'b1', status: 'FAILED' } } },
     ]) {
       const request = vi.fn(async () => response);
       await expect(publishTarget(target, 'owner', false, request)).rejects.toThrow();
       expect(request.mock.calls).toEqual([['GET', 'id']]);
     }
+    const emptyEventsRequest = vi.fn(async () => actor);
+    await expect(publishTarget({ ...target, events: [] }, 'owner', true, emptyEventsRequest)).rejects.toThrow();
     const request = vi.fn(async () => { throw new Error('HTTP 403'); });
     await expect(publishTarget(target, 'owner', true, request)).rejects.toThrow('HTTP 403');
+  });
+
+  it('accepts valid SEO limits and SUCCEEDED tagged build before confirming visibility', async () => {
+    const fullReady = {
+      ...actor,
+      categories: ['AI', 'AUTOMATION'],
+      pictureUrl: 'https://apify-image-uploads-prod.s3.amazonaws.com/icon.png',
+      seoTitle: 'T'.repeat(60),
+      seoDescription: 'D'.repeat(160),
+      defaultRunOptions: { build: 'latest' },
+      taggedBuilds: { latest: { buildId: 'b1', status: 'SUCCEEDED' } },
+    };
+    const request = vi.fn().mockResolvedValueOnce(fullReady).mockResolvedValue({ ...fullReady, isPublic: true });
+    expect(await publishTarget(target, 'owner', false, request)).toBe('published');
   });
 
   it('confirms the updated visibility and skips a repeated release', async () => {

@@ -66,16 +66,25 @@ class AsyncSemaphore {
 
   constructor(private readonly maxConcurrency: number) {}
 
-  public async acquire(): Promise<void> {
+  public async acquire(signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
     if (this.active < this.maxConcurrency) {
       this.active += 1;
       return;
     }
-    await new Promise<void>((resolve) => {
-      this.queue.push(() => {
+    await new Promise<void>((resolve, reject) => {
+      const onGrant = () => {
+        signal?.removeEventListener('abort', onAbort);
         this.active += 1;
         resolve();
-      });
+      };
+      const onAbort = () => {
+        const idx = this.queue.indexOf(onGrant);
+        if (idx !== -1) this.queue.splice(idx, 1);
+        reject(signal?.reason ?? new Error('The operation was aborted'));
+      };
+      this.queue.push(onGrant);
+      signal?.addEventListener('abort', onAbort, { once: true });
     });
   }
 
@@ -86,14 +95,78 @@ class AsyncSemaphore {
   }
 }
 
-function getEnvProxyUrl(): string | undefined {
-  const raw =
-    process.env.HTTPS_PROXY ||
-    process.env.https_proxy ||
-    process.env.HTTP_PROXY ||
-    process.env.http_proxy ||
-    process.env.ALL_PROXY;
+function isBypassedByNoProxy(targetUrl: URL): boolean {
+  const raw = process.env.NO_PROXY || process.env.no_proxy;
+  if (!raw || !raw.trim()) return false;
+  const host = targetUrl.hostname.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.$/, '');
+  const port = targetUrl.port || (targetUrl.protocol === 'https:' ? '443' : '80');
+  for (const entry of raw.split(',')) {
+    const token = entry.trim().toLowerCase();
+    if (!token) continue;
+    if (token === '*') return true;
+    let patternHost = token;
+    let patternPort: string | undefined;
+    if (token.startsWith('[')) {
+      const closeIdx = token.indexOf(']');
+      if (closeIdx !== -1) {
+        patternHost = token.slice(1, closeIdx);
+        if (token[closeIdx + 1] === ':') patternPort = token.slice(closeIdx + 2);
+      }
+    } else {
+      const colonIdx = token.lastIndexOf(':');
+      if (colonIdx !== -1 && token.indexOf(':') === colonIdx) {
+        patternHost = token.slice(0, colonIdx);
+        patternPort = token.slice(colonIdx + 1);
+      }
+    }
+    patternHost = patternHost.replace(/\.$/, '');
+    if (patternPort && patternPort !== port) continue;
+    if (patternHost.startsWith('.')) {
+      const suffix = patternHost.slice(1);
+      if (host === suffix || host.endsWith(`.${suffix}`)) return true;
+    } else if (host === patternHost || host.endsWith(`.${patternHost}`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function getEnvProxyUrl(targetUrl?: URL): string | undefined {
+  if (targetUrl && isBypassedByNoProxy(targetUrl)) {
+    return undefined;
+  }
+  const isHttp = targetUrl?.protocol === 'http:';
+  const raw = isHttp
+    ? process.env.HTTP_PROXY ||
+      process.env.http_proxy ||
+      process.env.HTTPS_PROXY ||
+      process.env.https_proxy ||
+      process.env.ALL_PROXY ||
+      process.env.all_proxy
+    : process.env.HTTPS_PROXY ||
+      process.env.https_proxy ||
+      process.env.HTTP_PROXY ||
+      process.env.http_proxy ||
+      process.env.ALL_PROXY ||
+      process.env.all_proxy;
   return raw && raw.trim().length > 0 ? raw.trim() : undefined;
+}
+
+function parseRetryAfterMs(header: string | string[] | undefined): number | undefined {
+  const raw = (Array.isArray(header) ? header[0] : header)?.trim();
+  if (!raw) return undefined;
+  if (/^\d+(?:\.\d+)?$/.test(raw)) {
+    const seconds = Number(raw);
+    if (Number.isFinite(seconds) && seconds >= 0) {
+      return Math.min(15_000, Math.round(seconds * 1000));
+    }
+    return undefined;
+  }
+  const dateMs = Date.parse(raw);
+  if (Number.isFinite(dateMs)) {
+    return Math.min(15_000, Math.max(0, dateMs - Date.now()));
+  }
+  return undefined;
 }
 
 /**
@@ -130,7 +203,10 @@ export class HttpEngine {
     datacenter: 0,
     custom: 0,
   };
-  private cachedApifyProxy?: { newUrl: (sessionId?: string) => Promise<string | undefined> } | null;
+  private readonly apifyProxyCache = new Map<
+    string,
+    Promise<{ newUrl: (sessionId?: string) => Promise<string | undefined> } | null>
+  >();
 
   constructor(options: HttpEngineOptions = {}) {
     this.signal = options.signal;
@@ -203,13 +279,13 @@ export class HttpEngine {
     return profile;
   }
 
-  private async resolveProxyUrl(tier: ProxyTier): Promise<string | undefined> {
+  private async resolveProxyUrl(tier: ProxyTier, targetUrl: URL): Promise<string | undefined> {
     if (tier === 'direct') {
-      return getEnvProxyUrl();
+      return getEnvProxyUrl(targetUrl);
     }
 
     if (tier === 'custom' && this.proxyConfigInput?.proxyUrls?.length) {
-      const idx = this.totalRequests % this.proxyConfigInput.proxyUrls.length;
+      const idx = (Math.max(1, this.totalRequests) - 1) % this.proxyConfigInput.proxyUrls.length;
       return this.proxyConfigInput.proxyUrls[idx];
     }
 
@@ -220,39 +296,50 @@ export class HttpEngine {
 
     // Resolve Apify Proxy only when running on Apify or APIFY_PROXY_PASSWORD is present
     if (Actor.isAtHome() || Boolean(process.env.APIFY_PROXY_PASSWORD)) {
-      if (this.cachedApifyProxy === undefined) {
-        try {
-          const customGroups =
-            tier === 'custom' && this.proxyConfigInput?.apifyProxyGroups?.length
-              ? this.proxyConfigInput.apifyProxyGroups
-              : undefined;
-          // Default to Apify's universal AUTO datacenter pool (available on all plans including Free)
-          const cfg = customGroups
-            ? await Actor.createProxyConfiguration({ groups: customGroups })
-            : await Actor.createProxyConfiguration();
-          this.cachedApifyProxy = cfg ?? null;
-        } catch (err) {
-          crawleeLog.warning(
-            `[HttpEngine] Could not initialize Apify Proxy (${err instanceof Error ? err.message : String(err)}); continuing without Apify Proxy.`,
-          );
-          this.cachedApifyProxy = null;
-        }
+      const configuredGroups = this.proxyConfigInput?.apifyProxyGroups?.filter(Boolean);
+      const selectedGroups =
+        tier === 'custom'
+          ? configuredGroups
+          : configuredGroups?.filter((group) => !/residential/i.test(group));
+      const groups = selectedGroups && selectedGroups.length > 0 ? selectedGroups : undefined;
+      const cacheKey = groups ? groups.join(',') : '__AUTO__';
+
+      let pending = this.apifyProxyCache.get(cacheKey);
+      if (!pending) {
+        pending = (async () => {
+          try {
+            // Default to Apify's universal AUTO datacenter pool (available on all plans including Free)
+            const cfg = groups
+              ? await Actor.createProxyConfiguration({ groups })
+              : await Actor.createProxyConfiguration();
+            return cfg ?? null;
+          } catch (err) {
+            crawleeLog.warning(
+              `[HttpEngine] Could not initialize Apify Proxy (${err instanceof Error ? err.message : String(err)}); continuing without Apify Proxy.`,
+            );
+            return null;
+          }
+        })();
+        this.apifyProxyCache.set(cacheKey, pending);
       }
-      if (this.cachedApifyProxy) {
-        return await this.cachedApifyProxy.newUrl(`sess_${this.totalRequests % 32}`);
+
+      const proxyCfg = await pending;
+      if (proxyCfg) {
+        return await proxyCfg.newUrl(`sess_${(Math.max(1, this.totalRequests) - 1) % 32}`);
       }
     }
 
-    return getEnvProxyUrl();
+    return getEnvProxyUrl(targetUrl);
   }
 
   public async request<T = unknown>(
     options: HttpRequestOptions & { parseJson?: boolean },
   ): Promise<HttpResponseResult<T>> {
     this.signal?.throwIfAborted();
-    await this.semaphore.acquire();
+    const initialUrl = new URL(options.url);
+    await this.semaphore.acquire(this.signal);
     try {
-      return await this.executeWithRetry<T>(options);
+      return await this.executeWithRetry<T>(options, initialUrl);
     } finally {
       this.semaphore.release();
     }
@@ -295,8 +382,8 @@ export class HttpEngine {
 
   private async executeWithRetry<T>(
     options: HttpRequestOptions & { parseJson?: boolean },
+    initialUrl: URL,
   ): Promise<HttpResponseResult<T>> {
-    const initialUrl = new URL(options.url);
     const maxRetries = options.maxRetries ?? this.maxRetries;
     const timeoutMs = options.timeoutMs ?? this.timeoutMs;
     let currentTier: ProxyTier = options.proxyTier ?? this.defaultProxyTier;
@@ -311,7 +398,7 @@ export class HttpEngine {
       }
 
       const profile = this.nextBrowserProfile();
-      const proxyUrl = await this.resolveProxyUrl(currentTier);
+      const proxyUrl = await this.resolveProxyUrl(currentTier, initialUrl);
       this.proxyTierCounts[currentTier] += 1;
 
       const customHeaderKeys = new Set(
@@ -387,19 +474,30 @@ export class HttpEngine {
       try {
         let origin = new URL(initialUrl.href);
         for (const [key, value] of Object.entries(cleanSearchParams)) origin.searchParams.set(key, String(value));
-        const localProxyUrl = getEnvProxyUrl();
+        let localProxyUrl = getEnvProxyUrl(origin);
         const useExternalProxy = currentTier !== 'direct' && Boolean(proxyUrl);
         const pinned = options.publicTarget
           ? await pinPublicTarget(origin, localProxyUrl, this.publicDnsCache)
           : origin;
         const target = options.publicTarget && useExternalProxy ? origin : pinned;
+        let initialCookie: string | undefined;
+        let initialAuthorization: string | undefined;
+        for (const [k, v] of Object.entries(headers)) {
+          const lower = k.toLowerCase();
+          if (lower === 'cookie') initialCookie = v;
+          else if (lower === 'authorization') initialAuthorization = v;
+        }
+        let sameOriginChain = true;
         if (options.publicTarget) {
           for (const k of Object.keys(headers)) {
             if (k.toLowerCase() === 'host') delete headers[k];
           }
           headers.host = origin.host;
         }
-        const tlsName = (url: URL) => isIP(url.hostname.replace(/^\[|\]$/g, '')) ? undefined : url.hostname;
+        const tlsName = (url: URL) => {
+          const clean = url.hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '');
+          return !clean || isIP(clean) ? undefined : clean;
+        };
         const stream = gotScraping.stream({
           url: target,
           signal: this.signal,
@@ -414,11 +512,31 @@ export class HttpEngine {
           },
           ...(options.publicTarget ? { hooks: {
             beforeRedirect: [(async (redirect, response) => {
-              const next = new URL(response.headers.location!, origin);
+              const rawLocation = response.headers.location;
+              const locationStr = Buffer.from(
+                Array.isArray(rawLocation) ? rawLocation[0] ?? '' : rawLocation ?? '',
+                'latin1',
+              ).toString('utf8');
+              let next: URL;
+              try {
+                next = new URL(locationStr, origin);
+              } catch {
+                throw new Error('[TargetGuard] Invalid redirect location URL');
+              }
               if (next.origin !== origin.origin) {
+                sameOriginChain = false;
                 delete redirect.headers.authorization;
                 delete redirect.headers.cookie;
+                delete redirect.headers['proxy-authorization'];
+              } else if (sameOriginChain) {
+                if (initialCookie !== undefined && redirect.headers.cookie === undefined) {
+                  redirect.headers.cookie = initialCookie;
+                }
+                if (initialAuthorization !== undefined && redirect.headers.authorization === undefined) {
+                  redirect.headers.authorization = initialAuthorization;
+                }
               }
+              localProxyUrl = getEnvProxyUrl(next);
               const nextPinned = await pinPublicTarget(next, localProxyUrl, this.publicDnsCache);
               redirect.url = useExternalProxy ? next : nextPinned;
               redirect.headers.host = next.host;
@@ -448,9 +566,11 @@ export class HttpEngine {
         const chunks: Buffer[] = [];
         stream.once('response', (res) => {
           const type = String(res.headers['content-type'] ?? '').trim().toLowerCase();
+          const clHeader = res.headers['content-length'];
+          const contentLength = Number(Array.isArray(clHeader) ? clHeader[0] : clHeader);
           if (this.rejectMediaStreams && /^(video|audio)\//.test(type)) {
             stream.destroy(new Error(`[CostGuard] Blocked media content type ${type}`));
-          } else if (Number(res.headers['content-length']) > this.maxResponseBytes) {
+          } else if (contentLength > this.maxResponseBytes) {
             stream.destroy(new Error(`[CostGuard] Response exceeds ${this.maxResponseBytes} bytes`));
           }
         });
@@ -481,13 +601,10 @@ export class HttpEngine {
             crawleeLog.info(`[HttpEngine] Escalating proxy tier direct -> datacenter after HTTP ${res.statusCode} on ${options.url}`);
           }
 
-          const retryAfterHeader = res.headers['retry-after'];
-          const retryAfterSec = retryAfterHeader ? Number(retryAfterHeader) : NaN;
+          const retryAfterMs = parseRetryAfterMs(res.headers['retry-after']);
           const backoffMs = canEscalate
             ? 300
-            : Number.isFinite(retryAfterSec)
-              ? Math.min(15_000, retryAfterSec * 1000)
-              : this.computeBackoffMs(attempt);
+            : retryAfterMs ?? this.computeBackoffMs(attempt);
 
           await delay(backoffMs, undefined, { signal: this.signal });
           continue;

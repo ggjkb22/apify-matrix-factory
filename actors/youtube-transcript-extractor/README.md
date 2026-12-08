@@ -10,7 +10,7 @@ Click **Start** right away using the pre-filled YouTube URLs, or paste hundreds 
 
 | Input Field | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `videoUrls` | `string[]` | `["https://www.youtube.com/watch?v=jNQXAC9IVRw", ...]` | Watch URLs, `/shorts/` links, `youtu.be` links, or 11-char video IDs |
+| `videoUrls` | `string[]` | `["https://www.youtube.com/watch?v=dQw4w9WgXcQ"]` | Watch URLs, `/shorts/` links, `youtu.be` links, or 11-char video IDs |
 | `preferredLanguage` | `string` | `"en"` | Preferred language (`en`, `es`, `zh-Hans`, `ja`, `de`, `fr`, `auto`); prioritizes manual subtitles over ASR |
 | `fallbackToAnyLanguage` | `boolean` | `true` | Automatically fall back to primary track if `preferredLanguage` is absent |
 | `translateToLanguage` | `string` | *(optional)* | Auto-translate translatable subtitle tracks into target ISO code |

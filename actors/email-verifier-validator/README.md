@@ -54,7 +54,7 @@ Click **Start** right away using the pre-filled sample emails, or paste raw CSV/
   "hasSpf": true,
   "hasDmarc": true,
   "suggestedFix": null,
-  "reason": "Valid syntax with verified MX mail servers",
+  "reason": "Business domain with verified MX records",
   "verifiedAt": "2026-12-01T10:00:00.000Z"
 }
 ```

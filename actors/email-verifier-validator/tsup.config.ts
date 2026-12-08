@@ -10,5 +10,13 @@ export default defineConfig({
   clean: true,
   bundle: true,
   noExternal: [/^@factory\//],
-  external: ['apify', 'crawlee', 'got-scraping', 'zod', /^@modelcontextprotocol\//],
+  external: [
+    'apify',
+    'crawlee',
+    'got-scraping',
+    '@modelcontextprotocol/sdk',
+    /^@modelcontextprotocol\//,
+    'zod',
+    /^zod\//,
+  ],
 });

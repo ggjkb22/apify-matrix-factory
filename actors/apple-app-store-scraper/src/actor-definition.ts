@@ -115,29 +115,36 @@ export const appleAppStoreActorDefinition: DualModeActorDefinition<typeof AppSto
 
       if (directIds.has(appId)) continue;
       directIds.add(appId);
-      const appMeta = await lookupAppStoreAppById(http, appId, input.country);
-      if (appMeta) {
-        const { pushed } = await billing.chargeAndPush(appMeta, { eventName: 'app-scraped' });
-        if (pushed) {
-          emittedApps.add(appId);
-          appsEmitted += 1;
+      if (billing.estimateMaxAffordableItems('app-scraped') > 0) {
+        const appMeta = await lookupAppStoreAppById(http, appId, input.country);
+        if (appMeta) {
+          const { pushed } = await billing.chargeAndPush(appMeta, { eventName: 'app-scraped' });
+          if (pushed) {
+            emittedApps.add(appId);
+            appsEmitted += 1;
+          }
         }
       }
 
       if (input.includeReviews && !isAborting()) {
+        const affordableReviews = Math.min(
+          input.maxReviewsPerApp,
+          billing.estimateMaxAffordableItems('review-scraped'),
+        );
+        if (affordableReviews <= 0) continue;
         const reviews = await fetchAppStoreReviews(http, {
           appId,
           country: input.country,
-          maxReviews: input.maxReviewsPerApp,
+          maxReviews: affordableReviews,
           minRating: input.minRating,
           maxRating: input.maxRating,
           onlyWithPainPoints: input.onlyWithPainPoints,
           sortBy: input.reviewSortBy,
-          shouldStop: isAborting,
+          shouldStop: () => isAborting() || billing.estimateMaxAffordableItems('review-scraped') <= 0,
         });
         let appReviewsPushed = 0;
         for (const rev of reviews) {
-          if (isAborting()) break;
+          if (isAborting() || billing.estimateMaxAffordableItems('review-scraped') <= 0) break;
           const { pushed } = await billing.chargeAndPush(rev, { eventName: 'review-scraped' });
           if (pushed) {
             appReviewsPushed += 1;
@@ -149,20 +156,38 @@ export const appleAppStoreActorDefinition: DualModeActorDefinition<typeof AppSto
     }
 
     // 2. ASO Keyword Searches
-    for (const term of input.searchTerms) {
-      if (isAborting()) break;
+    const seenTerms = new Set<string>();
+    for (const rawTerm of input.searchTerms) {
+      if (isAborting() || billing.estimateMaxAffordableItems('app-scraped') <= 0) break;
+      const term = rawTerm.trim();
+      if (!term) continue;
+      const termKey = term.toLowerCase();
+      if (seenTerms.has(termKey)) continue;
+      seenTerms.add(termKey);
+
+      const affordableApps = billing.estimateMaxAffordableItems('app-scraped');
+      if (affordableApps <= 0) break;
+      const fetchLimit = Math.min(200, Math.min(input.maxAppsPerSearch, affordableApps) + emittedApps.size);
       const foundApps = await searchAppStoreApps(http, {
         term,
         country: input.country,
-        limit: input.maxAppsPerSearch,
+        limit: fetchLimit,
       });
+      let pushedForTerm = 0;
       for (const app of foundApps) {
-        if (isAborting()) break;
+        if (
+          isAborting() ||
+          pushedForTerm >= input.maxAppsPerSearch ||
+          billing.estimateMaxAffordableItems('app-scraped') <= 0
+        ) {
+          break;
+        }
         if (emittedApps.has(app.appId)) continue;
         const { pushed } = await billing.chargeAndPush(app, { eventName: 'app-scraped' });
         if (pushed) {
           emittedApps.add(app.appId);
           appsEmitted += 1;
+          pushedForTerm += 1;
         }
       }
     }
@@ -199,20 +224,27 @@ export const appleAppStoreActorDefinition: DualModeActorDefinition<typeof AppSto
         reviewSortBy: z.enum(['mostrecent', 'mosthelpful']).default('mostrecent'),
         includeAppMetadata: z.boolean().default(false),
       },
-      handler: async ({ args, http }): Promise<McpToolResult<AppStoreAppRecord | AppStoreReviewRecord>> => {
+      handler: async ({ args, http, billing }): Promise<McpToolResult<AppStoreAppRecord | AppStoreReviewRecord>> => {
+        if (args.minRating !== undefined && args.maxRating !== undefined && args.minRating > args.maxRating) {
+          throw new Error('maxRating must be at least minRating');
+        }
         const appId = extractAppStoreId(args.queryOrAppId);
         if (appId) {
+          const canAffordApp = args.includeAppMetadata && billing.estimateMaxAffordableItems('app-scraped') > 0;
+          const maxReviews = Math.min(args.maxResults, billing.estimateMaxAffordableItems('review-scraped'));
           const [appMeta, reviews] = await Promise.all([
-            args.includeAppMetadata ? lookupAppStoreAppById(http, appId, args.country) : Promise.resolve(null),
-            fetchAppStoreReviews(http, {
-              appId,
-              country: args.country,
-              maxReviews: args.maxResults,
-              minRating: args.minRating,
-              maxRating: args.maxRating,
-              onlyWithPainPoints: args.onlyWithPainPoints,
-              sortBy: args.reviewSortBy,
-            }),
+            canAffordApp ? lookupAppStoreAppById(http, appId, args.country) : Promise.resolve(null),
+            maxReviews > 0
+              ? fetchAppStoreReviews(http, {
+                  appId,
+                  country: args.country,
+                  maxReviews,
+                  minRating: args.minRating,
+                  maxRating: args.maxRating,
+                  onlyWithPainPoints: args.onlyWithPainPoints,
+                  sortBy: args.reviewSortBy,
+                })
+              : Promise.resolve([]),
           ]);
           const items: Array<AppStoreAppRecord | AppStoreReviewRecord> = [
             ...(appMeta ? [appMeta] : []),
@@ -224,10 +256,18 @@ export const appleAppStoreActorDefinition: DualModeActorDefinition<typeof AppSto
             summaryText: `Extracted ${reviews.length} App Store reviews${appMeta ? ` + app metadata for "${appMeta.name}"` : ''} (app ID ${appId}, ${args.country.toUpperCase()}).`,
           };
         }
+        const maxApps = Math.min(args.maxResults, billing.estimateMaxAffordableItems('app-scraped'));
+        if (maxApps <= 0) {
+          return {
+            items: [],
+            chargeEventName: 'app-scraped',
+            summaryText: `Budget insufficient for App Store search "${args.queryOrAppId}".`,
+          };
+        }
         const apps = await searchAppStoreApps(http, {
           term: args.queryOrAppId,
           country: args.country,
-          limit: args.maxResults,
+          limit: maxApps,
         });
         return {
           items: apps,

@@ -5,9 +5,19 @@ import {
   type GoogleNewsArticleRecord,
 } from './google-news-client.js';
 
+const TimeWindowSchema = z.preprocess((val) => {
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (/^any$/i.test(trimmed)) return 'ANY';
+    if (/^24h$/i.test(trimmed)) return '1d';
+    return trimmed.toLowerCase();
+  }
+  return val;
+}, z.enum(['ANY', '1h', '1d', '7d', '30d']));
+
 export const GoogleNewsInputSchema = z.object({
   queries: z
-    .array(z.string().min(1))
+    .array(z.string().trim().min(1))
     .min(1)
     .default(['artificial intelligence', 'Shopify'])
     .describe('Keywords, brand names, stock tickers, or boolean queries (e.g. "OpenAI OR Anthropic")'),
@@ -22,10 +32,7 @@ export const GoogleNewsInputSchema = z.object({
     .trim()
     .optional()
     .describe('Optional BCP-47 language override (e.g. en-US, zh-CN, ja, de). Defaults automatically from country.'),
-  timeWindow: z
-    .enum(['ANY', '1h', '1d', '7d', '30d'])
-    .default('7d')
-    .describe('Recency window for breaking news monitoring'),
+  timeWindow: TimeWindowSchema.default('7d').describe('Recency window for breaking news monitoring'),
   maxArticlesPerQuery: z.number().int().min(1).max(100).default(15),
   maxTotalChargeUsd: z.number().positive().optional(),
   proxyConfiguration: z
@@ -64,12 +71,28 @@ export const googleNewsActorDefinition: DualModeActorDefinition<typeof GoogleNew
   extractMaxChargeUsd: (input) => input.maxTotalChargeUsd,
   runBatch: async ({ input, http, billing, log, isAborting }) => {
     const seenGuids = new Set<string>();
+    const seenQueries = new Set<string>();
+    const uniqueQueries: string[] = [];
+    for (const rawQ of input.queries) {
+      const clean = rawQ.trim().replace(/\s+/g, ' ');
+      const lower = clean.toLowerCase();
+      if (!clean || seenQueries.has(lower)) continue;
+      seenQueries.add(lower);
+      uniqueQueries.push(clean);
+    }
+
     let totalEmitted = 0;
     let queriesProcessed = 0;
     let queriesFailed = 0;
 
-    for (const q of input.queries) {
-      if (isAborting()) break;
+    for (const q of uniqueQueries) {
+      if (isAborting() || billing.isBudgetExhausted()) break;
+      const effectiveMax = Math.min(
+        input.maxArticlesPerQuery,
+        billing.estimateMaxAffordableItems('article-scraped'),
+      );
+      if (effectiveMax <= 0) break;
+
       let articles: GoogleNewsArticleRecord[];
       try {
         articles = await searchGoogleNewsArticles(http, {
@@ -77,7 +100,7 @@ export const googleNewsActorDefinition: DualModeActorDefinition<typeof GoogleNew
           country: input.country,
           language: input.language,
           timeWindow: input.timeWindow,
-          maxArticles: input.maxArticlesPerQuery,
+          maxArticles: effectiveMax,
           excludeGuids: seenGuids,
         });
       } catch (err) {
@@ -91,12 +114,12 @@ export const googleNewsActorDefinition: DualModeActorDefinition<typeof GoogleNew
 
       let queryPushed = 0;
       for (const art of articles) {
-        if (isAborting()) break;
+        if (isAborting() || billing.isBudgetExhausted()) break;
         if (seenGuids.has(art.guid)) continue;
-        seenGuids.add(art.guid);
 
         const { pushed } = await billing.chargeAndPush(art, { eventName: 'article-scraped' });
         if (pushed) {
+          seenGuids.add(art.guid);
           queryPushed += 1;
           totalEmitted += 1;
         }
@@ -117,7 +140,7 @@ export const googleNewsActorDefinition: DualModeActorDefinition<typeof GoogleNew
       description:
         'Fetch real-time Google News headlines, publishers, timestamps, and links for any brand, topic, stock ticker, or competitor within a chosen time window (1h/1d/7d/30d).',
       inputShape: {
-        query: z.string().min(1).describe('Topic, brand, or boolean news search query'),
+        query: z.string().trim().min(1).describe('Topic, brand, or boolean news search query'),
         country: z
           .string()
           .trim()
@@ -125,17 +148,24 @@ export const googleNewsActorDefinition: DualModeActorDefinition<typeof GoogleNew
           .default('US')
           .describe('2-letter ISO country edition'),
         language: z.string().trim().optional().describe('Optional BCP-47 language override (e.g. en-US, zh-CN, ja)'),
-        timeWindow: z.enum(['ANY', '1h', '1d', '7d', '30d']).default('7d'),
+        timeWindow: TimeWindowSchema.default('7d'),
         maxArticles: z.number().int().min(1).max(50).default(10),
       },
-      handler: async ({ args, http }) => {
-        const articles = await searchGoogleNewsArticles(http, {
-          query: args.query,
-          country: args.country,
-          language: args.language,
-          timeWindow: args.timeWindow,
-          maxArticles: args.maxArticles,
-        });
+      handler: async ({ args, http, billing }) => {
+        const effectiveMax = Math.min(
+          args.maxArticles,
+          billing.estimateMaxAffordableItems('article-scraped'),
+        );
+        const articles =
+          effectiveMax > 0
+            ? await searchGoogleNewsArticles(http, {
+                query: args.query,
+                country: args.country,
+                language: args.language,
+                timeWindow: args.timeWindow,
+                maxArticles: effectiveMax,
+              })
+            : [];
         return {
           items: articles,
           chargeEventName: 'article-scraped',

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { Actor } from 'apify';
 import {
+  runDualModeActor,
   startStandbyServer,
   type DualModeActorDefinition,
   type StandbyServerHandle,
@@ -269,6 +270,119 @@ describe('DualModeRunner Standby Server — Readiness Probe & Streamable HTTP /m
       const parsed = JSON.parse(((await res.json()) as any).result.content[0].text);
       expect(parsed.count).toBe(1);
     }
+  });
+
+  it('enforces the strictest cap on duplicate budget headers and supports standard JSON Accept, /mcp/, HEAD /health, and idempotent close', async () => {
+    const chargeAdapter = vi.fn(async ({ count }) => ({ chargedCount: count }));
+    const inputSchema = z.object({});
+    const definition: DualModeActorDefinition<typeof inputSchema> = {
+      name: 'header-hardening',
+      description: 'Hardened Standby server test',
+      version: '1.0.0',
+      inputSchema,
+      events: { item: { priceUsd: 0.002, title: 'Item' } },
+      runBatch: async () => undefined,
+      mcpTools: [
+        {
+          name: 'multi_items',
+          requiresBudget: true,
+          description: 'Returns three paid items',
+          inputShape: {},
+          handler: async () => ({
+            items: [{ id: 1 }, { id: 2 }, { id: 3 }],
+            chargeEventName: 'item',
+          }),
+        },
+      ],
+    };
+
+    vi.stubEnv('ACTOR_STANDBY_URL', '   ');
+    activeHandle = await startStandbyServer(definition, {
+      host: '127.0.0.1',
+      port: 0,
+      simulationMode: false,
+      chargeAdapter,
+    });
+    const base = `http://127.0.0.1:${activeHandle.port}`;
+
+    // HEAD /health and Origin checks
+    expect((await fetch(`${base}/health`, { method: 'HEAD' })).status).toBe(200);
+    expect(
+      (await fetch(`${base}/health`, { headers: { origin: `HTTP://127.0.0.1:${activeHandle.port}` } })).status,
+    ).toBe(200);
+    expect((await fetch(`${base}/health`, { headers: { origin: 'null' } })).status).toBe(403);
+
+    // POST /mcp/ with curl-style Accept: */* and duplicate smuggled budget/request-id headers
+    const res = await fetch(`${base}/mcp/`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: '*/*',
+        'x-apify-max-total-charge-usd': '999, 0.002',
+        'x-actor-request-id': 'spoofed-id, gateway-req-99',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 10,
+        method: 'tools/call',
+        params: { name: 'multi_items', arguments: {} },
+      }),
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as any;
+    const payload = JSON.parse(body.result.content[0].text);
+    expect(payload.count).toBe(1);
+    expect(chargeAdapter).toHaveBeenCalledTimes(1);
+    expect(chargeAdapter.mock.calls[0]?.[0]).toMatchObject({ requestId: 'gateway-req-99', count: 1 });
+
+    // Incompatible Accept: text/html still receives 406 Not Acceptable
+    const htmlAccept = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'text/html' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 11, method: 'tools/list', params: {} }),
+    });
+    expect(htmlAccept.status).toBe(406);
+
+    // Idempotent double close()
+    await activeHandle.close();
+    await expect(activeHandle.close()).resolves.toBeUndefined();
+    activeHandle = undefined;
+  });
+
+  it('exits cleanly without Actor.fail and detaches aborting listener when a Batch run is aborted', async () => {
+    let capturedAbortHandler: (() => void) | undefined;
+    vi.spyOn(Actor, 'init').mockResolvedValue(undefined);
+    vi.spyOn(Actor, 'getInput').mockResolvedValue({});
+    const onSpy = vi.spyOn(Actor, 'on').mockImplementation(((event: string, listener: () => void) => {
+      if (event === 'aborting') capturedAbortHandler = listener;
+    }) as any);
+    const offSpy = vi.spyOn(Actor, 'off').mockImplementation((() => undefined) as any);
+    const setValueSpy = vi.spyOn(Actor, 'setValue').mockResolvedValue(undefined);
+    const exitSpy = vi.spyOn(Actor, 'exit').mockResolvedValue(undefined as never);
+    const failSpy = vi.spyOn(Actor, 'fail').mockResolvedValue(undefined as never);
+
+    const inputSchema = z.object({});
+    const definition: DualModeActorDefinition<typeof inputSchema> = {
+      name: 'batch-abort-test',
+      version: '1.0.0',
+      description: 'Batch abort test',
+      inputSchema,
+      events: { item: { priceUsd: 0.001, title: 'Item' } },
+      runBatch: async ({ isAborting }) => {
+        expect(isAborting()).toBe(false);
+        capturedAbortHandler?.();
+        expect(isAborting()).toBe(true);
+      },
+      mcpTools: [],
+    };
+
+    await runDualModeActor(definition);
+
+    expect(onSpy).toHaveBeenCalledWith('aborting', expect.any(Function));
+    expect(offSpy).toHaveBeenCalledWith('aborting', capturedAbortHandler);
+    expect(setValueSpy).toHaveBeenCalledWith('RUN_SUMMARY', expect.objectContaining({ aborted: true }));
+    expect(exitSpy).toHaveBeenCalledTimes(1);
+    expect(failSpy).not.toHaveBeenCalled();
   });
 
 });

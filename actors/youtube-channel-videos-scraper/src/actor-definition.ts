@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { defineMcpTool, type DualModeActorDefinition } from '@factory/actor-core';
 import {
+  normalizeChannelInput,
   scrapeYouTubeChannel,
   type YouTubeChannelProfileRecord,
   type YouTubeChannelVideoRecord,
@@ -8,7 +9,7 @@ import {
 
 export const YouTubeChannelInputSchema = z.object({
   channels: z
-    .array(z.string().min(1))
+    .array(z.string().trim().min(1))
     .min(1)
     .default(['@Apify'])
     .describe('YouTube channel handles (@Apify), full channel URLs, or UC... channel IDs'),
@@ -68,19 +69,37 @@ export const youtubeChannelVideosActorDefinition: DualModeActorDefinition<
   runBatch: async ({ input, http, billing, log, isAborting }) => {
     let channelsEmitted = 0;
     let videosEmitted = 0;
+    const seenInputs = new Set<string>();
     const seenChannels = new Set<string>();
     const seenVideos = new Set<string>();
 
     for (const ch of input.channels) {
-      if (isAborting()) break;
+      if (isAborting() || billing.isBudgetExhausted()) break;
+      const norm = normalizeChannelInput(ch);
+      if (!norm) {
+        log.warning(`[YouTubeChannel] Invalid channel input "${ch}" — $0.00 charged.`);
+        continue;
+      }
+      const inputKey = norm.browseId ?? norm.resolveUrl!.toLowerCase();
+      if (seenInputs.has(inputKey)) continue;
+      seenInputs.add(inputKey);
+
+      const wantProfile =
+        input.includeChannelProfile && billing.estimateMaxAffordableItems('channel-scraped') > 0;
+      const affordableMedia = billing.estimateMaxAffordableItems('video-scraped');
+      const wantVideos = input.includeVideos && affordableMedia > 0;
+      const wantShorts = input.includeShorts && affordableMedia > 0;
+      if (!wantProfile && !wantVideos && !wantShorts) break;
+
       const res = await scrapeYouTubeChannel(http, {
         channelInput: ch,
-        includeChannelProfile: input.includeChannelProfile,
-        includeVideos: input.includeVideos,
+        includeChannelProfile: wantProfile,
+        includeVideos: wantVideos,
         maxVideos: input.maxVideosPerChannel,
-        includeShorts: input.includeShorts,
+        includeShorts: wantShorts,
         maxShorts: input.maxShortsPerChannel,
-        shouldStop: isAborting,
+        maxCombinedMedia: affordableMedia,
+        shouldStop: () => isAborting() || billing.isBudgetExhausted(),
       });
 
       if (!res.profile && res.videos.length === 0 && res.shorts.length === 0) {
@@ -89,7 +108,12 @@ export const youtubeChannelVideosActorDefinition: DualModeActorDefinition<
       }
 
       let profilePushed = false;
-      if (res.profile && !seenChannels.has(res.profile.channelId) && !isAborting()) {
+      if (
+        res.profile &&
+        !seenChannels.has(res.profile.channelId) &&
+        !isAborting() &&
+        !billing.isBudgetExhausted()
+      ) {
         const { pushed } = await billing.chargeAndPush(res.profile, {
           eventName: 'channel-scraped',
         });
@@ -102,11 +126,11 @@ export const youtubeChannelVideosActorDefinition: DualModeActorDefinition<
 
       let chVideosPushed = 0;
       for (const v of [...res.videos, ...res.shorts]) {
-        if (isAborting()) break;
+        if (isAborting() || billing.isBudgetExhausted()) break;
         if (seenVideos.has(v.videoId)) continue;
-        seenVideos.add(v.videoId);
         const { pushed } = await billing.chargeAndPush(v, { eventName: 'video-scraped' });
         if (pushed) {
+          seenVideos.add(v.videoId);
           chVideosPushed += 1;
           videosEmitted += 1;
         }
@@ -126,19 +150,23 @@ export const youtubeChannelVideosActorDefinition: DualModeActorDefinition<
       description:
         'Fetch YouTube channel profile stats (subscribers, bio, business emails) plus latest long-form Videos and Shorts for any @handle, URL, or UC channel ID.',
       inputShape: {
-        channel: z.string().min(1).describe('YouTube @handle, channel URL, or UC... channel ID (e.g., "@Apify")'),
+        channel: z.string().trim().min(1).describe('YouTube @handle, channel URL, or UC... channel ID (e.g., "@Apify")'),
         maxVideos: z.number().int().min(1).max(60).default(10),
         includeShorts: z.boolean().default(true),
         maxShorts: z.number().int().min(0).max(40).default(5),
       },
-      handler: async ({ args, http }) => {
+      handler: async ({ args, http, billing }) => {
+        const wantProfile = billing.estimateMaxAffordableItems('channel-scraped') > 0;
+        const affordableMedia = billing.estimateMaxAffordableItems('video-scraped');
         const res = await scrapeYouTubeChannel(http, {
           channelInput: args.channel,
-          includeChannelProfile: true,
-          includeVideos: true,
+          includeChannelProfile: wantProfile,
+          includeVideos: affordableMedia > 0,
           maxVideos: args.maxVideos,
-          includeShorts: args.includeShorts && args.maxShorts > 0,
+          includeShorts: args.includeShorts && args.maxShorts > 0 && affordableMedia > 0,
           maxShorts: args.maxShorts,
+          maxCombinedMedia: affordableMedia,
+          shouldStop: () => billing.isBudgetExhausted(),
         });
         const items = [...(res.profile ? [res.profile] : []), ...res.videos, ...res.shorts];
         return {

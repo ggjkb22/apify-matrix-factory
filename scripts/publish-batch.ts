@@ -23,6 +23,8 @@ interface CloudActor {
   pictureUrl?: string | null;
   seoTitle?: string | null;
   seoDescription?: string | null;
+  defaultRunOptions?: { build?: string };
+  taggedBuilds?: Record<string, { buildId?: string; status?: string } | null | undefined>;
   pricingInfos?: {
     pricingModel: string;
     startedAt: string;
@@ -33,11 +35,15 @@ interface CloudActor {
 type Request = (method: 'GET' | 'PUT', id: string) => Promise<CloudActor>;
 
 async function findProxy(): Promise<string | undefined> {
-  const configured = process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy;
+  const configured = (process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy)?.trim();
   if (configured) return configured;
   return new Promise((resolve) => {
     const socket = net.createConnection({ host: '127.0.0.1', port: 7890 });
-    const finish = (url?: string) => { socket.destroy(); resolve(url); };
+    const finish = (url?: string) => {
+      socket.removeAllListeners();
+      socket.destroy();
+      resolve(url);
+    };
     socket.setTimeout(400);
     socket.once('connect', () => finish('http://127.0.0.1:7890'));
     socket.once('timeout', () => finish());
@@ -61,7 +67,12 @@ export async function publishTarget(target: Target, username: string, dryRun: bo
   const events = current?.pricingPerEvent?.actorChargeEvents ?? {};
   const isPaid = (name: string) =>
     (events[name]?.eventTieredPricingUsd?.FREE?.tieredEventPriceUsd ?? events[name]?.eventPriceUsd ?? 0) > 0;
-  if (current?.pricingModel !== 'PAY_PER_EVENT' || !target.events.every(isPaid) || 'apify-default-dataset-item' in events) {
+  if (
+    current?.pricingModel !== 'PAY_PER_EVENT' ||
+    target.events.length === 0 ||
+    !target.events.every(isPaid) ||
+    'apify-default-dataset-item' in events
+  ) {
     throw new Error('Active pay-per-event configuration does not match the release');
   }
   if ('categories' in actor && (!Array.isArray(actor.categories) || actor.categories.length === 0)) {
@@ -70,11 +81,18 @@ export async function publishTarget(target: Target, username: string, dryRun: bo
   if ('pictureUrl' in actor && !actor.pictureUrl) {
     throw new Error('Store readiness check failed: pictureUrl icon is missing');
   }
-  if ('seoTitle' in actor && !actor.seoTitle?.trim()) {
-    throw new Error('Store readiness check failed: seoTitle is missing');
+  if ('seoTitle' in actor && (!actor.seoTitle?.trim() || actor.seoTitle.trim().length > 60)) {
+    throw new Error('Store readiness check failed: seoTitle is missing or exceeds 60 chars');
   }
-  if ('seoDescription' in actor && !actor.seoDescription?.trim()) {
-    throw new Error('Store readiness check failed: seoDescription is missing');
+  if ('seoDescription' in actor && (!actor.seoDescription?.trim() || actor.seoDescription.trim().length > 160)) {
+    throw new Error('Store readiness check failed: seoDescription is missing or exceeds 160 chars');
+  }
+  if ('taggedBuilds' in actor) {
+    const buildTag = actor.defaultRunOptions?.build || 'latest';
+    const tagged = actor.taggedBuilds?.[buildTag];
+    if (!tagged || (tagged.status && tagged.status !== 'SUCCEEDED')) {
+      throw new Error(`Store readiness check failed: default build "${buildTag}" is missing or not SUCCEEDED`);
+    }
   }
   if (dryRun) return 'ready';
   const updated = await request('PUT', target.id);
@@ -92,7 +110,7 @@ export async function publishBatch(targets: Target[]): Promise<void> {
   const { username } = await verifyApifyToken(token, proxyUrl);
   const request: Request = async (method, id) => {
     const res = await gotScraping({
-      url: `https://api.apify.com/v2/acts/${id}`,
+      url: `https://api.apify.com/v2/acts/${encodeURIComponent(id)}`,
       method,
       headers: { authorization: `Bearer ${token}` },
       ...(method === 'PUT' ? { json: { isPublic: true } } : {}),
@@ -102,6 +120,7 @@ export async function publishBatch(targets: Target[]): Promise<void> {
       followRedirect: false,
       throwHttpErrors: false,
       timeout: { request: 20_000 },
+      retry: { limit: method === 'GET' ? 1 : 0 },
     });
     if (res.statusCode !== 200) {
       let apiDetail = '';
@@ -136,6 +155,10 @@ export async function publishBatch(targets: Target[]): Promise<void> {
       console.error(`[ERROR] ${target.slug}: ${msg}`);
       if (msg.includes('more-public-actors-require-verified-owner')) {
         console.error('[STOP] Apify requires owner verification before publishing more Actors.');
+        break;
+      }
+      if (msg.includes('HTTP 429') || /24\s*hours|daily.*limit/i.test(msg)) {
+        console.error('[STOP] Account hit Apify 24-hour public Actor publication limit (5/24h). Retry after cooldown.');
         break;
       }
     }

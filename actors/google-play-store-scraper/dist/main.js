@@ -15,7 +15,9 @@ var ANTI_BOT_OR_ERROR_PATTERNS = [
 ];
 function isEmptyValue(val) {
   if (val === null || val === void 0) return true;
+  if (typeof val === "number") return Number.isNaN(val);
   if (typeof val === "string") return val.trim().length === 0;
+  if (val instanceof Date) return Number.isNaN(val.getTime());
   if (Array.isArray(val)) return val.length === 0;
   if (typeof val === "object") return Object.keys(val).length === 0;
   return false;
@@ -42,7 +44,7 @@ function runBaselineSanityCheck(item, requiredFields) {
   for (const field of ["pageTitle", "html", "rawHtml", "errorMessage", "blockReason"]) {
     const val = record[field];
     if (typeof val === "string" && val.length > 0) {
-      const trimmedVal = val.trim();
+      const trimmedVal = field === "pageTitle" ? val.replace(/\s+/g, " ").trim() : val.trim();
       for (const pattern of ANTI_BOT_OR_ERROR_PATTERNS) {
         const matched = field === "pageTitle" ? trimmedVal.search(pattern) === 0 : pattern.test(trimmedVal);
         if (matched) {
@@ -74,6 +76,15 @@ function normalizeValidatorResult(res) {
   }
   return res.valid ? { valid: true } : { valid: false, reason: res.reason || "Custom sanity validation failed" };
 }
+function normalizeNonnegativeCap(val) {
+  return typeof val === "number" && Number.isFinite(val) && val >= 0 ? val : void 0;
+}
+var NANO_USD = 1e9;
+var MAX_SAFE_NANO_USD = Math.floor(Number.MAX_SAFE_INTEGER / 2);
+function toSafeNanoUsd(usd) {
+  const scaled = Math.round(usd * NANO_USD);
+  return Number.isSafeInteger(scaled) && Math.abs(scaled) <= MAX_SAFE_NANO_USD ? scaled : void 0;
+}
 function parseNonnegativeEnvNumber(names) {
   for (const name of names) {
     const raw = process.env[name];
@@ -97,6 +108,7 @@ var BillingGuard = class {
   pushDataAdapter;
   getBytesDownloadedFn;
   simulationMode;
+  isMultiTenantCloud;
   grossRevenueEstimated;
   getEstimatedProxyCostUsd;
   exhaustedEvents = /* @__PURE__ */ new Set();
@@ -120,10 +132,12 @@ var BillingGuard = class {
     this.estimatedProxyCostPerGbUsd = options.estimatedProxyCostPerGbUsd ?? 0;
     let platformPpeEnabled = false;
     let usesRunPrices = false;
+    let isMultiTenantCloud = false;
     if (!options.chargeAdapter && Actor.isAtHome() && options.simulationMode !== true) {
       const manager = Actor.getChargingManager();
       const pricing = manager.getPricingInfo();
       platformPpeEnabled = pricing.isPayPerEvent;
+      isMultiTenantCloud = Boolean(manager.isMultiTenant);
       if (platformPpeEnabled) {
         for (const [name, spec] of Object.entries(this.events)) {
           if (!Object.hasOwn(pricing.perEventPrices, name)) {
@@ -140,22 +154,25 @@ var BillingGuard = class {
         usesRunPrices = !manager.isMultiTenant;
       }
     }
+    this.isMultiTenantCloud = isMultiTenantCloud;
     this.grossRevenueEstimated = !usesRunPrices;
     this.simulationMode = options.simulationMode ?? !(options.chargeAdapter || platformPpeEnabled);
+    const optMaxUsd = normalizeNonnegativeCap(options.maxTotalChargeUsd);
     const envMaxUsd = parseNonnegativeEnvNumber([
       "ACTOR_MAX_TOTAL_CHARGE_USD",
       "APIFY_MAX_TOTAL_CHARGE_USD"
     ]);
-    if (options.maxTotalChargeUsd !== void 0 && envMaxUsd !== void 0) {
-      this.maxTotalChargeUsd = Math.min(options.maxTotalChargeUsd, envMaxUsd);
+    if (optMaxUsd !== void 0 && envMaxUsd !== void 0) {
+      this.maxTotalChargeUsd = Math.min(optMaxUsd, envMaxUsd);
     } else {
-      this.maxTotalChargeUsd = options.maxTotalChargeUsd ?? envMaxUsd;
+      this.maxTotalChargeUsd = optMaxUsd ?? envMaxUsd;
     }
+    const optMaxItems = normalizeNonnegativeCap(options.maxPaidDatasetItems);
     const envMaxItems = parseNonnegativeEnvNumber(["ACTOR_MAX_PAID_DATASET_ITEMS"]);
-    if (options.maxPaidDatasetItems !== void 0 && envMaxItems !== void 0) {
-      this.maxPaidDatasetItems = Math.min(options.maxPaidDatasetItems, envMaxItems);
+    if (optMaxItems !== void 0 && envMaxItems !== void 0) {
+      this.maxPaidDatasetItems = Math.min(optMaxItems, envMaxItems);
     } else {
-      this.maxPaidDatasetItems = options.maxPaidDatasetItems ?? envMaxItems;
+      this.maxPaidDatasetItems = optMaxItems ?? envMaxItems;
     }
     for (const [eventName, spec] of Object.entries(this.events)) {
       if (!Number.isFinite(spec.priceUsd) || spec.priceUsd < 0) throw new Error(`Invalid price for "${eventName}"`);
@@ -174,8 +191,52 @@ var BillingGuard = class {
   isBudgetExhausted() {
     return this.budgetExhausted;
   }
+  getSpentNanoUsd() {
+    let totalNano = 0;
+    for (const [eventName, count] of Object.entries(this.chargedCounts)) {
+      if (count <= 0) continue;
+      const spec = this.events[eventName];
+      if (!spec) continue;
+      const priceNano = toSafeNanoUsd(spec.priceUsd);
+      if (priceNano === void 0 || spec.priceUsd > 0 && priceNano === 0) return void 0;
+      const eventNano = count * priceNano;
+      if (!Number.isSafeInteger(eventNano) || totalNano + eventNano > MAX_SAFE_NANO_USD) return void 0;
+      totalNano += eventNano;
+    }
+    return totalNano;
+  }
+  maxAffordableWithinUsdBudget(priceUsd) {
+    if (this.maxTotalChargeUsd === void 0) return Infinity;
+    const capNano = toSafeNanoUsd(this.maxTotalChargeUsd);
+    const spentNano = this.getSpentNanoUsd();
+    const priceNano = toSafeNanoUsd(priceUsd);
+    if (capNano !== void 0 && spentNano !== void 0 && priceNano !== void 0 && (priceUsd === 0 || priceNano > 0)) {
+      const remainingNano = capNano - spentNano;
+      if (remainingNano < 0) return 0;
+      if (priceNano > 0) return Math.floor(remainingNano / priceNano);
+      return capNano === 0 ? 0 : Infinity;
+    }
+    const spentUsd = this.getExactGrossRevenueUsd();
+    const remaining = this.maxTotalChargeUsd - spentUsd;
+    const scaleEps = Math.max(Number.EPSILON, Math.abs(this.maxTotalChargeUsd) * Number.EPSILON * 4);
+    if (remaining < -scaleEps) return 0;
+    if (priceUsd > 0) return Math.max(0, Math.floor((remaining + scaleEps) / priceUsd));
+    return this.maxTotalChargeUsd === 0 ? 0 : Infinity;
+  }
+  getExactGrossRevenueUsd() {
+    const spentNano = this.getSpentNanoUsd();
+    if (spentNano !== void 0) {
+      return spentNano / NANO_USD;
+    }
+    let total = 0;
+    for (const [eventName, count] of Object.entries(this.chargedCounts)) {
+      const spec = this.events[eventName];
+      if (spec) total += count * spec.priceUsd;
+    }
+    return total;
+  }
   estimateMaxAffordableItems(eventName, countsAsDatasetItem = true) {
-    if (!Object.hasOwn(this.events, eventName) || this.exhaustedEvents.has(eventName)) {
+    if (!Object.hasOwn(this.events, eventName) || this.exhaustedEvents.has(eventName) || countsAsDatasetItem && this.budgetExhausted) {
       return 0;
     }
     let cap = Infinity;
@@ -184,13 +245,7 @@ var BillingGuard = class {
     }
     const spec = this.events[eventName];
     if (this.maxTotalChargeUsd !== void 0) {
-      const remaining = this.maxTotalChargeUsd - this.getGrossRevenueUsd();
-      if (remaining < 0) return 0;
-      if (spec.priceUsd > 0) {
-        cap = Math.min(cap, Math.max(0, Math.floor((remaining + Number.EPSILON) / spec.priceUsd)));
-      } else if (this.maxTotalChargeUsd === 0) {
-        return 0;
-      }
+      cap = Math.min(cap, this.maxAffordableWithinUsdBudget(spec.priceUsd));
     }
     if (!this.simulationMode && !this.chargeAdapter) {
       const manager = Actor.getChargingManager();
@@ -201,14 +256,7 @@ var BillingGuard = class {
     return cap;
   }
   getGrossRevenueUsd() {
-    let total = 0;
-    for (const [eventName, count] of Object.entries(this.chargedCounts)) {
-      const spec = this.events[eventName];
-      if (spec) {
-        total += count * spec.priceUsd;
-      }
-    }
-    return Math.round(total * 1e6) / 1e6;
+    return Math.round(this.getExactGrossRevenueUsd() * 1e6) / 1e6;
   }
   sampleMemory() {
     const rssMb = Math.round(process.memoryUsage().rss / (1024 * 1024) * 100) / 100;
@@ -244,8 +292,9 @@ var BillingGuard = class {
     return { valid: true };
   }
   refreshBudget() {
-    const remaining = (this.maxTotalChargeUsd ?? Infinity) - this.getGrossRevenueUsd();
-    this.budgetExhausted = this.maxPaidDatasetItems !== void 0 && this.totalDatasetItemsCharged >= Math.floor(this.maxPaidDatasetItems) || Object.entries(this.events).every(([name, spec]) => this.exhaustedEvents.has(name) || spec.priceUsd > remaining + Number.EPSILON);
+    this.budgetExhausted = this.maxPaidDatasetItems !== void 0 && this.totalDatasetItemsCharged >= Math.floor(this.maxPaidDatasetItems) || Object.keys(this.events).length > 0 && Object.entries(this.events).every(
+      ([name, spec]) => this.exhaustedEvents.has(name) || (spec.priceUsd > 0 ? this.maxAffordableWithinUsdBudget(spec.priceUsd) <= 0 : this.maxTotalChargeUsd !== void 0 && this.maxAffordableWithinUsdBudget(0) <= 0)
+    );
   }
   enqueue(operation) {
     const next = this.pendingCharge.then(operation);
@@ -285,8 +334,9 @@ var BillingGuard = class {
       allowed = Math.min(allowed, Math.floor(this.maxPaidDatasetItems - this.totalDatasetItemsCharged));
     }
     if (this.maxTotalChargeUsd !== void 0 && spec.priceUsd > 0) {
-      const remaining = this.maxTotalChargeUsd - this.getGrossRevenueUsd();
-      allowed = Math.min(allowed, Math.floor((remaining + Number.EPSILON) / spec.priceUsd));
+      allowed = Math.min(allowed, this.maxAffordableWithinUsdBudget(spec.priceUsd));
+    } else if (this.maxTotalChargeUsd === 0 && spec.priceUsd === 0) {
+      allowed = 0;
     }
     if (!this.simulationMode && !this.chargeAdapter) {
       const manager = Actor.getChargingManager();
@@ -300,7 +350,7 @@ var BillingGuard = class {
       return result(0, "BUDGET_LIMIT_REACHED");
     }
     let receipt;
-    if (!this.simulationMode && persist && !this.chargeAdapter && !this.pushDataAdapter) {
+    if (!this.simulationMode && persist && !this.chargeAdapter && !this.pushDataAdapter && !this.isMultiTenantCloud && !this.requestId) {
       const combined = await Actor.pushData(persist, eventName);
       receipt = { ...combined, chargedCount: Math.min(1, combined.chargedCount) };
     } else {
@@ -322,8 +372,10 @@ var BillingGuard = class {
     if (countsAsDatasetItem) this.totalDatasetItemsCharged += actual;
     if (receipt?.eventChargeLimitReached || actual < allowed) {
       this.exhaustedEvents.add(eventName);
-      for (const [name, remaining] of Object.entries(receipt?.chargeableWithinLimit ?? {})) {
-        if (remaining <= 0) this.exhaustedEvents.add(name);
+      if (!this.isMultiTenantCloud) {
+        for (const [name, remaining] of Object.entries(receipt?.chargeableWithinLimit ?? {})) {
+          if (remaining <= 0) this.exhaustedEvents.add(name);
+        }
       }
     }
     this.refreshBudget();
@@ -444,49 +496,88 @@ reserved.addSubnet("2002::", 16, "ipv6");
 reserved.addSubnet("3fff::", 20, "ipv6");
 var globalV6 = new BlockList();
 globalV6.addSubnet("2000::", 3, "ipv6");
+var RESERVED_DNS_SUFFIX = /(?:^|\.)(localhost|local|localdomain|internal|intranet|private|lan|home|corp|arpa|invalid|test|example|onion|alt)$/;
 function publicAddress(address) {
   if (isIP(address) === 4) return !reserved.check(address, "ipv4");
   return isIP(address) === 6 && globalV6.check(address, "ipv6") && !reserved.check(address, "ipv6");
 }
+function isValidPublicDnsName(name) {
+  if (!name || name.length > 253 || RESERVED_DNS_SUFFIX.test(name)) return false;
+  const labels = name.split(".");
+  if (labels.length < 2) return false;
+  const tld = labels[labels.length - 1];
+  if (!/^(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})$/i.test(tld)) return false;
+  return labels.every(
+    (label) => label.length >= 1 && label.length <= 63 && /^[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?$/i.test(label)
+  );
+}
 async function resolvePublicDns(host, proxyUrl, resolver, cache) {
   const key = resolver.href + "|" + host;
   const cached = cache?.get(key);
-  if (cached && cached.expiresAt > Date.now()) return cached.addresses;
-  for (const type of [1, 28]) {
-    const data = await gotScraping({
-      url: resolver,
-      searchParams: { name: host, type },
-      headers: { accept: "application/dns-json" },
-      proxyUrl,
-      http2: false,
-      useHeaderGenerator: false,
-      followRedirect: false,
-      https: { rejectUnauthorized: true },
-      retry: { limit: 0 },
-      timeout: { request: 5e3 }
-    }).json();
-    if (data.Status !== 0) break;
-    const addresses = (data.Answer ?? []).filter((record) => record.type === type).map((record) => ({ address: record.data, family: isIP(record.data) }));
-    if (addresses.length) {
-      const ttl = Math.min(60, ...(data.Answer ?? []).map((record) => record.TTL ?? 0));
-      if (cache && ttl > 0 && addresses.every(({ address }) => publicAddress(address))) {
-        if (cache.size >= 128) cache.delete(cache.keys().next().value);
-        cache.set(key, { addresses, expiresAt: Date.now() + ttl * 1e3 });
+  if (cached) {
+    if (cached.expiresAt > Date.now()) return cached.addresses;
+    cache?.delete(key);
+  }
+  const responses = await Promise.all(
+    [1, 28].map(async (type) => {
+      const data = await gotScraping({
+        url: resolver,
+        searchParams: { name: host, type },
+        headers: { accept: "application/dns-json" },
+        proxyUrl,
+        http2: false,
+        useHeaderGenerator: false,
+        followRedirect: false,
+        https: { rejectUnauthorized: true },
+        retry: { limit: 0 },
+        timeout: { request: 5e3 }
+      }).json();
+      return { type, data };
+    })
+  );
+  if (responses.every(({ data }) => data.Status !== 0 && data.Status !== 3)) {
+    throw new Error(`Public DNS resolver returned transient status ${responses[0].data.Status}`);
+  }
+  const addresses = [];
+  const ttls = [];
+  for (const { type, data } of responses) {
+    if (data.Status !== 0) continue;
+    const matched = (data.Answer ?? []).filter((record) => record.type === type);
+    if (matched.length > 0) {
+      for (const record of data.Answer ?? []) {
+        if (typeof record.TTL === "number" && Number.isFinite(record.TTL)) {
+          ttls.push(Math.max(0, record.TTL));
+        }
       }
-      return addresses;
+      for (const record of matched) {
+        addresses.push({ address: record.data, family: isIP(record.data) });
+      }
     }
   }
-  return [];
+  if (addresses.length > 0) {
+    const ttl = ttls.length > 0 ? Math.min(60, ...ttls) : 0;
+    if (cache && ttl > 0 && addresses.every(({ address }) => publicAddress(address))) {
+      if (cache.size >= 128) cache.delete(cache.keys().next().value);
+      cache.set(key, { addresses, expiresAt: Date.now() + ttl * 1e3 });
+    }
+  }
+  return addresses;
 }
 async function pinPublicTarget(origin, localProxyUrl, cache) {
   if (!["https:", "http:"].includes(origin.protocol) || origin.username || origin.password) {
     throw new Error("[TargetGuard] Expected a public HTTP(S) URL without credentials");
   }
+  if (origin.port !== "") {
+    const portNum = Number(origin.port);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      throw new Error("[TargetGuard] Invalid destination port");
+    }
+  }
   const host = origin.hostname.replace(/^\[|\]$/g, "");
   const family = isIP(host);
   const resolverUrl = process.env.ACTOR_PUBLIC_DNS_RESOLVER_URL;
   const name = host.toLowerCase().replace(/\.$/, "");
-  if (!family && (!name.includes(".") || /(?:^|\.)(localhost|local|localdomain|internal|lan|home|corp|arpa|invalid|test|example|onion)$/.test(name))) {
+  if (!family && !isValidPublicDnsName(name)) {
     throw new Error("[TargetGuard] A public DNS name is required");
   }
   let addresses;
@@ -497,7 +588,7 @@ async function pinPublicTarget(origin, localProxyUrl, cache) {
     if (resolver.protocol !== "https:") throw new Error("[TargetGuard] Public DNS resolver must use HTTPS");
     addresses = await resolvePublicDns(name, localProxyUrl, resolver, cache);
   } else {
-    addresses = await lookup(host, { all: true });
+    addresses = await lookup(name, { all: true });
   }
   if (!addresses.length || addresses.some(({ address: address2 }) => !publicAddress(address2))) {
     throw new Error("[TargetGuard] Destination did not resolve exclusively to public IP addresses");
@@ -552,16 +643,25 @@ var AsyncSemaphore = class {
   maxConcurrency;
   active = 0;
   queue = [];
-  async acquire() {
+  async acquire(signal) {
+    signal?.throwIfAborted();
     if (this.active < this.maxConcurrency) {
       this.active += 1;
       return;
     }
-    await new Promise((resolve) => {
-      this.queue.push(() => {
+    await new Promise((resolve, reject) => {
+      const onGrant = () => {
+        signal?.removeEventListener("abort", onAbort);
         this.active += 1;
         resolve();
-      });
+      };
+      const onAbort = () => {
+        const idx = this.queue.indexOf(onGrant);
+        if (idx !== -1) this.queue.splice(idx, 1);
+        reject(signal?.reason ?? new Error("The operation was aborted"));
+      };
+      this.queue.push(onGrant);
+      signal?.addEventListener("abort", onAbort, { once: true });
     });
   }
   release() {
@@ -570,9 +670,64 @@ var AsyncSemaphore = class {
     if (next) next();
   }
 };
-function getEnvProxyUrl() {
-  const raw = process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy || process.env.ALL_PROXY;
+function isBypassedByNoProxy(targetUrl) {
+  const raw = process.env.NO_PROXY || process.env.no_proxy;
+  if (!raw || !raw.trim()) return false;
+  const host = targetUrl.hostname.replace(/^\[|\]$/g, "").toLowerCase().replace(/\.$/, "");
+  const port = targetUrl.port || (targetUrl.protocol === "https:" ? "443" : "80");
+  for (const entry of raw.split(",")) {
+    const token = entry.trim().toLowerCase();
+    if (!token) continue;
+    if (token === "*") return true;
+    let patternHost = token;
+    let patternPort;
+    if (token.startsWith("[")) {
+      const closeIdx = token.indexOf("]");
+      if (closeIdx !== -1) {
+        patternHost = token.slice(1, closeIdx);
+        if (token[closeIdx + 1] === ":") patternPort = token.slice(closeIdx + 2);
+      }
+    } else {
+      const colonIdx = token.lastIndexOf(":");
+      if (colonIdx !== -1 && token.indexOf(":") === colonIdx) {
+        patternHost = token.slice(0, colonIdx);
+        patternPort = token.slice(colonIdx + 1);
+      }
+    }
+    patternHost = patternHost.replace(/\.$/, "");
+    if (patternPort && patternPort !== port) continue;
+    if (patternHost.startsWith(".")) {
+      const suffix = patternHost.slice(1);
+      if (host === suffix || host.endsWith(`.${suffix}`)) return true;
+    } else if (host === patternHost || host.endsWith(`.${patternHost}`)) {
+      return true;
+    }
+  }
+  return false;
+}
+function getEnvProxyUrl(targetUrl) {
+  if (targetUrl && isBypassedByNoProxy(targetUrl)) {
+    return void 0;
+  }
+  const isHttp = targetUrl?.protocol === "http:";
+  const raw = isHttp ? process.env.HTTP_PROXY || process.env.http_proxy || process.env.HTTPS_PROXY || process.env.https_proxy || process.env.ALL_PROXY || process.env.all_proxy : process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy || process.env.ALL_PROXY || process.env.all_proxy;
   return raw && raw.trim().length > 0 ? raw.trim() : void 0;
+}
+function parseRetryAfterMs(header) {
+  const raw = (Array.isArray(header) ? header[0] : header)?.trim();
+  if (!raw) return void 0;
+  if (/^\d+(?:\.\d+)?$/.test(raw)) {
+    const seconds = Number(raw);
+    if (Number.isFinite(seconds) && seconds >= 0) {
+      return Math.min(15e3, Math.round(seconds * 1e3));
+    }
+    return void 0;
+  }
+  const dateMs = Date.parse(raw);
+  if (Number.isFinite(dateMs)) {
+    return Math.min(15e3, Math.max(0, dateMs - Date.now()));
+  }
+  return void 0;
 }
 var HttpEngine = class {
   signal;
@@ -598,7 +753,7 @@ var HttpEngine = class {
     datacenter: 0,
     custom: 0
   };
-  cachedApifyProxy;
+  apifyProxyCache = /* @__PURE__ */ new Map();
   constructor(options = {}) {
     this.signal = options.signal;
     this.maxConcurrency = Math.max(1, options.maxConcurrency ?? 8);
@@ -655,12 +810,12 @@ var HttpEngine = class {
     this.profileCursor += 1;
     return profile;
   }
-  async resolveProxyUrl(tier) {
+  async resolveProxyUrl(tier, targetUrl) {
     if (tier === "direct") {
-      return getEnvProxyUrl();
+      return getEnvProxyUrl(targetUrl);
     }
     if (tier === "custom" && this.proxyConfigInput?.proxyUrls?.length) {
-      const idx = this.totalRequests % this.proxyConfigInput.proxyUrls.length;
+      const idx = (Math.max(1, this.totalRequests) - 1) % this.proxyConfigInput.proxyUrls.length;
       return this.proxyConfigInput.proxyUrls[idx];
     }
     if (this.customDatacenterResolver) {
@@ -668,29 +823,38 @@ var HttpEngine = class {
       if (resolved) return resolved;
     }
     if (Actor2.isAtHome() || Boolean(process.env.APIFY_PROXY_PASSWORD)) {
-      if (this.cachedApifyProxy === void 0) {
-        try {
-          const customGroups = tier === "custom" && this.proxyConfigInput?.apifyProxyGroups?.length ? this.proxyConfigInput.apifyProxyGroups : void 0;
-          const cfg = customGroups ? await Actor2.createProxyConfiguration({ groups: customGroups }) : await Actor2.createProxyConfiguration();
-          this.cachedApifyProxy = cfg ?? null;
-        } catch (err) {
-          crawleeLog2.warning(
-            `[HttpEngine] Could not initialize Apify Proxy (${err instanceof Error ? err.message : String(err)}); continuing without Apify Proxy.`
-          );
-          this.cachedApifyProxy = null;
-        }
+      const configuredGroups = this.proxyConfigInput?.apifyProxyGroups?.filter(Boolean);
+      const selectedGroups = tier === "custom" ? configuredGroups : configuredGroups?.filter((group) => !/residential/i.test(group));
+      const groups = selectedGroups && selectedGroups.length > 0 ? selectedGroups : void 0;
+      const cacheKey = groups ? groups.join(",") : "__AUTO__";
+      let pending = this.apifyProxyCache.get(cacheKey);
+      if (!pending) {
+        pending = (async () => {
+          try {
+            const cfg = groups ? await Actor2.createProxyConfiguration({ groups }) : await Actor2.createProxyConfiguration();
+            return cfg ?? null;
+          } catch (err) {
+            crawleeLog2.warning(
+              `[HttpEngine] Could not initialize Apify Proxy (${err instanceof Error ? err.message : String(err)}); continuing without Apify Proxy.`
+            );
+            return null;
+          }
+        })();
+        this.apifyProxyCache.set(cacheKey, pending);
       }
-      if (this.cachedApifyProxy) {
-        return await this.cachedApifyProxy.newUrl(`sess_${this.totalRequests % 32}`);
+      const proxyCfg = await pending;
+      if (proxyCfg) {
+        return await proxyCfg.newUrl(`sess_${(Math.max(1, this.totalRequests) - 1) % 32}`);
       }
     }
-    return getEnvProxyUrl();
+    return getEnvProxyUrl(targetUrl);
   }
   async request(options) {
     this.signal?.throwIfAborted();
-    await this.semaphore.acquire();
+    const initialUrl = new URL(options.url);
+    await this.semaphore.acquire(this.signal);
     try {
-      return await this.executeWithRetry(options);
+      return await this.executeWithRetry(options, initialUrl);
     } finally {
       this.semaphore.release();
     }
@@ -716,8 +880,7 @@ var HttpEngine = class {
       parseJson: true
     });
   }
-  async executeWithRetry(options) {
-    const initialUrl = new URL(options.url);
+  async executeWithRetry(options, initialUrl) {
     const maxRetries = options.maxRetries ?? this.maxRetries;
     const timeoutMs = options.timeoutMs ?? this.timeoutMs;
     let currentTier = options.proxyTier ?? this.defaultProxyTier;
@@ -730,7 +893,7 @@ var HttpEngine = class {
         this.retriedRequests += 1;
       }
       const profile = this.nextBrowserProfile();
-      const proxyUrl = await this.resolveProxyUrl(currentTier);
+      const proxyUrl = await this.resolveProxyUrl(currentTier, initialUrl);
       this.proxyTierCounts[currentTier] += 1;
       const customHeaderKeys = new Set(
         Object.keys(options.headers ?? {}).map((h) => h.toLowerCase())
@@ -793,17 +956,28 @@ var HttpEngine = class {
       try {
         let origin = new URL(initialUrl.href);
         for (const [key, value] of Object.entries(cleanSearchParams)) origin.searchParams.set(key, String(value));
-        const localProxyUrl = getEnvProxyUrl();
+        let localProxyUrl = getEnvProxyUrl(origin);
         const useExternalProxy = currentTier !== "direct" && Boolean(proxyUrl);
         const pinned = options.publicTarget ? await pinPublicTarget(origin, localProxyUrl, this.publicDnsCache) : origin;
         const target = options.publicTarget && useExternalProxy ? origin : pinned;
+        let initialCookie;
+        let initialAuthorization;
+        for (const [k, v] of Object.entries(headers)) {
+          const lower = k.toLowerCase();
+          if (lower === "cookie") initialCookie = v;
+          else if (lower === "authorization") initialAuthorization = v;
+        }
+        let sameOriginChain = true;
         if (options.publicTarget) {
           for (const k of Object.keys(headers)) {
             if (k.toLowerCase() === "host") delete headers[k];
           }
           headers.host = origin.host;
         }
-        const tlsName = (url) => isIP2(url.hostname.replace(/^\[|\]$/g, "")) ? void 0 : url.hostname;
+        const tlsName = (url) => {
+          const clean = url.hostname.replace(/^\[|\]$/g, "").replace(/\.$/, "");
+          return !clean || isIP2(clean) ? void 0 : clean;
+        };
         const stream = gotScraping2.stream({
           url: target,
           signal: this.signal,
@@ -818,11 +992,31 @@ var HttpEngine = class {
           },
           ...options.publicTarget ? { hooks: {
             beforeRedirect: [(async (redirect, response) => {
-              const next = new URL(response.headers.location, origin);
+              const rawLocation = response.headers.location;
+              const locationStr = Buffer.from(
+                Array.isArray(rawLocation) ? rawLocation[0] ?? "" : rawLocation ?? "",
+                "latin1"
+              ).toString("utf8");
+              let next;
+              try {
+                next = new URL(locationStr, origin);
+              } catch {
+                throw new Error("[TargetGuard] Invalid redirect location URL");
+              }
               if (next.origin !== origin.origin) {
+                sameOriginChain = false;
                 delete redirect.headers.authorization;
                 delete redirect.headers.cookie;
+                delete redirect.headers["proxy-authorization"];
+              } else if (sameOriginChain) {
+                if (initialCookie !== void 0 && redirect.headers.cookie === void 0) {
+                  redirect.headers.cookie = initialCookie;
+                }
+                if (initialAuthorization !== void 0 && redirect.headers.authorization === void 0) {
+                  redirect.headers.authorization = initialAuthorization;
+                }
               }
+              localProxyUrl = getEnvProxyUrl(next);
               const nextPinned = await pinPublicTarget(next, localProxyUrl, this.publicDnsCache);
               redirect.url = useExternalProxy ? next : nextPinned;
               redirect.headers.host = next.host;
@@ -850,9 +1044,11 @@ var HttpEngine = class {
         const chunks = [];
         stream.once("response", (res2) => {
           const type = String(res2.headers["content-type"] ?? "").trim().toLowerCase();
+          const clHeader = res2.headers["content-length"];
+          const contentLength = Number(Array.isArray(clHeader) ? clHeader[0] : clHeader);
           if (this.rejectMediaStreams && /^(video|audio)\//.test(type)) {
             stream.destroy(new Error(`[CostGuard] Blocked media content type ${type}`));
-          } else if (Number(res2.headers["content-length"]) > this.maxResponseBytes) {
+          } else if (contentLength > this.maxResponseBytes) {
             stream.destroy(new Error(`[CostGuard] Response exceeds ${this.maxResponseBytes} bytes`));
           }
         });
@@ -878,9 +1074,8 @@ var HttpEngine = class {
             currentTier = "datacenter";
             crawleeLog2.info(`[HttpEngine] Escalating proxy tier direct -> datacenter after HTTP ${res.statusCode} on ${options.url}`);
           }
-          const retryAfterHeader = res.headers["retry-after"];
-          const retryAfterSec = retryAfterHeader ? Number(retryAfterHeader) : NaN;
-          const backoffMs = canEscalate ? 300 : Number.isFinite(retryAfterSec) ? Math.min(15e3, retryAfterSec * 1e3) : this.computeBackoffMs(attempt);
+          const retryAfterMs = parseRetryAfterMs(res.headers["retry-after"]);
+          const backoffMs = canEscalate ? 300 : retryAfterMs ?? this.computeBackoffMs(attempt);
           await delay(backoffMs, void 0, { signal: this.signal });
           continue;
         }
@@ -984,9 +1179,50 @@ var Capacity = class {
     return true;
   }
   release() {
-    this.active--;
+    this.active = Math.max(0, this.active - 1);
   }
 };
+function parseMinimumHeaderBudget(raw) {
+  if (raw === void 0) return void 0;
+  const parts = (Array.isArray(raw) ? raw : [raw]).flatMap((entry) => entry.split(","));
+  const valid = [];
+  for (const part of parts) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const num = Number(trimmed);
+    if (Number.isFinite(num) && num >= 0) {
+      valid.push(num);
+    }
+  }
+  return valid.length > 0 ? Math.min(...valid) : void 0;
+}
+function parseHeaderRequestId(raw) {
+  if (raw === void 0) return void 0;
+  const parts = (Array.isArray(raw) ? raw : [raw]).flatMap((entry) => entry.split(",")).map((entry) => entry.trim()).filter(Boolean);
+  return parts.length > 0 ? parts[parts.length - 1] : void 0;
+}
+function normalizeMcpAcceptHeader(req) {
+  const current = req.headers.accept;
+  const acceptStr = Array.isArray(current) ? current.join(", ") : current;
+  const lower = acceptStr?.toLowerCase();
+  if (lower && lower.includes("application/json") && lower.includes("text/event-stream")) {
+    return;
+  }
+  if (!lower || lower.includes("*/*") || lower.includes("application/*") || lower.includes("application/json")) {
+    const upgraded = "application/json, text/event-stream";
+    req.headers.accept = upgraded;
+    let replaced = false;
+    for (let i = 0; i < req.rawHeaders.length; i += 2) {
+      if (req.rawHeaders[i]?.toLowerCase() === "accept") {
+        req.rawHeaders[i + 1] = upgraded;
+        replaced = true;
+      }
+    }
+    if (!replaced) {
+      req.rawHeaders.push("Accept", upgraded);
+    }
+  }
+}
 function buildMcpServerInstance(definition, reqHeaders, toolCapacity, signal, options) {
   const mcpServer = new McpServer({
     name: definition.name,
@@ -1004,11 +1240,8 @@ function buildMcpServerInstance(definition, reqHeaders, toolCapacity, signal, op
         }
         try {
           const httpEngine = new HttpEngine({ ...definition.httpOptions, signal });
-          const headerBudgetRaw = reqHeaders["x-apify-max-total-charge-usd"];
-          const parsedHeaderBudget = typeof headerBudgetRaw === "string" && headerBudgetRaw.trim() !== "" ? Number(headerBudgetRaw) : NaN;
-          const headerBudget = Number.isFinite(parsedHeaderBudget) && parsedHeaderBudget >= 0 ? parsedHeaderBudget : void 0;
-          const requestIdRaw = reqHeaders["x-actor-request-id"];
-          const requestId = typeof requestIdRaw === "string" && requestIdRaw.trim().length > 0 ? requestIdRaw.trim() : void 0;
+          const headerBudget = parseMinimumHeaderBudget(reqHeaders["x-apify-max-total-charge-usd"]);
+          const requestId = parseHeaderRequestId(reqHeaders["x-actor-request-id"]);
           const billing = new BillingGuard({
             actorName: definition.name,
             events: definition.events,
@@ -1029,8 +1262,13 @@ function buildMcpServerInstance(definition, reqHeaders, toolCapacity, signal, op
           const billableItems = [];
           let partial = false;
           if (result.chargeEventName || result.getChargeEventName) {
-            for (const item of result.items) {
-              if (signal.aborted || billing.isBudgetExhausted()) break;
+            for (let idx = 0; idx < result.items.length; idx++) {
+              const item = result.items[idx];
+              if (signal.aborted) {
+                if (billableItems.length > 0 && idx < result.items.length) partial = true;
+                break;
+              }
+              if (billing.isBudgetExhausted()) break;
               try {
                 const chargeRes = await billing.charge({
                   eventName: result.getChargeEventName?.(item) ?? result.chargeEventName,
@@ -1106,7 +1344,7 @@ async function startStandbyServer(definition, options = {}) {
     process.env.ACTOR_STANDBY_URL,
     process.env.ACTOR_WEB_SERVER_URL,
     process.env.APIFY_CONTAINER_URL
-  ].filter((value) => Boolean(value)).map((value) => new URL(value).origin);
+  ].map((value) => value?.trim()).filter((value) => Boolean(value)).map((value) => new URL(value).origin);
   const configuredOrigins = options.allowedOrigins ?? (process.env.ACTOR_STANDBY_ALLOWED_ORIGINS ?? "").split(",").map((value) => value.trim()).filter(Boolean);
   const trustedOrigins = /* @__PURE__ */ new Set([...serverOrigins, ...configuredOrigins.map((value) => {
     const url = new URL(value);
@@ -1115,8 +1353,10 @@ async function startStandbyServer(definition, options = {}) {
     }
     return url.origin;
   })]);
-  const serverAuthorities = new Set(serverOrigins.map((origin) => new URL(origin).host));
-  const localNames = ["localhost", "127.0.0.1", "[::1]", host.includes(":") ? `[${host}]` : host];
+  const serverAuthorities = new Set(serverOrigins.map((origin) => new URL(origin).host.toLowerCase()));
+  const cleanHost = host.replace(/^\[|\]$/g, "").toLowerCase();
+  const formattedHost = cleanHost.includes(":") ? `[${cleanHost}]` : cleanHost;
+  const localNames = Array.from(/* @__PURE__ */ new Set(["localhost", "127.0.0.1", "[::1]", formattedHost]));
   const server = http.createServer({
     headersTimeout: 15e3,
     requestTimeout: 3e4,
@@ -1125,17 +1365,31 @@ async function startStandbyServer(definition, options = {}) {
     try {
       const urlObj = new URL(req.url ?? "/", "http://localhost");
       const pathname = urlObj.pathname;
-      const authority = req.headers.host?.toLowerCase();
-      const localHosts = localNames.map((name) => req.socket.localPort === 80 ? name : `${name}:${req.socket.localPort}`);
+      const authority = req.headers.host?.trim().toLowerCase();
+      const localPort = req.socket.localPort;
+      const localHosts = localNames.flatMap(
+        (name) => localPort === 80 ? [name, `${name}:80`] : [`${name}:${localPort}`]
+      );
       if (!cloud && (!authority || !localHosts.includes(authority) && !serverAuthorities.has(authority))) {
         sendJson(res, 403, { error: "Unrecognized Standby host" });
         return;
       }
-      const origin = req.headers.origin;
-      const sameOrigin = origin === `http://${authority}` || cloud && origin === `https://${authority}`;
-      if (origin !== void 0 && !sameOrigin && !trustedOrigins.has(origin)) {
-        sendJson(res, 403, { error: "Unrecognized Standby origin" });
-        return;
+      const rawOrigin = req.headers.origin;
+      if (rawOrigin !== void 0) {
+        let normalizedOrigin;
+        try {
+          const parsedOrigin = new URL(rawOrigin);
+          if (["http:", "https:"].includes(parsedOrigin.protocol) && parsedOrigin.origin.toLowerCase() === rawOrigin.trim().toLowerCase()) {
+            normalizedOrigin = parsedOrigin.origin;
+          }
+        } catch {
+          normalizedOrigin = void 0;
+        }
+        const sameOrigin = normalizedOrigin === `http://${authority}` || cloud && normalizedOrigin === `https://${authority}`;
+        if (!normalizedOrigin || !sameOrigin && !trustedOrigins.has(normalizedOrigin)) {
+          sendJson(res, 403, { error: "Unrecognized Standby origin" });
+          return;
+        }
       }
       if ("x-apify-container-server-readiness-probe" in req.headers) {
         sendJson(res, 200, {
@@ -1147,7 +1401,7 @@ async function startStandbyServer(definition, options = {}) {
         });
         return;
       }
-      if ((pathname === "/" || pathname === "/health") && req.method === "GET") {
+      if ((pathname === "/" || pathname === "/health") && (req.method === "GET" || req.method === "HEAD")) {
         sendJson(res, 200, {
           status: "ok",
           actor: definition.name,
@@ -1162,7 +1416,7 @@ async function startStandbyServer(definition, options = {}) {
         });
         return;
       }
-      if (pathname === "/mcp") {
+      if (pathname === "/mcp" || pathname === "/mcp/") {
         if (req.method === "POST") {
           if (req.headers["content-type"]?.split(";")[0]?.trim().toLowerCase() !== "application/json") {
             req.resume();
@@ -1175,26 +1429,49 @@ async function startStandbyServer(definition, options = {}) {
             sendJson(res, 503, { jsonrpc: "2.0", id: null, error: { code: -32e3, message: "Standby capacity reached" } });
             return;
           }
+          let capacityReleased = false;
+          const releaseRequestCapacity = () => {
+            if (!capacityReleased) {
+              capacityReleased = true;
+              requestCapacity.release();
+            }
+          };
           const controller = new AbortController();
+          res.once("finish", releaseRequestCapacity);
           res.once("close", () => {
-            requestCapacity.release();
+            releaseRequestCapacity();
             if (!res.writableFinished) controller.abort();
           });
-          const parsedBody = await readJsonBody(req);
-          const mcpServer = buildMcpServerInstance(definition, req.headers, toolCapacity, controller.signal, {
-            chargeAdapter: options.chargeAdapter,
-            simulationMode: options.simulationMode
-          });
-          const transport = new StreamableHTTPServerTransport({
-            sessionIdGenerator: void 0,
-            enableJsonResponse: true
-          });
-          res.on("close", () => {
-            void transport.close().catch(() => void 0);
-            void mcpServer.close().catch(() => void 0);
-          });
-          await mcpServer.connect(transport);
-          await transport.handleRequest(req, res, parsedBody);
+          try {
+            const parsedBody = await readJsonBody(req);
+            const originalHeaders = { ...req.headers };
+            normalizeMcpAcceptHeader(req);
+            const mcpServer = buildMcpServerInstance(definition, originalHeaders, toolCapacity, controller.signal, {
+              chargeAdapter: options.chargeAdapter,
+              simulationMode: options.simulationMode
+            });
+            const transport = new StreamableHTTPServerTransport({
+              sessionIdGenerator: void 0,
+              enableJsonResponse: true
+            });
+            let mcpClosed = false;
+            const closeMcpResources = () => {
+              if (mcpClosed) return;
+              mcpClosed = true;
+              void transport.close().catch(() => void 0);
+              void mcpServer.close().catch(() => void 0);
+            };
+            res.once("close", closeMcpResources);
+            await mcpServer.connect(transport);
+            await transport.handleRequest(req, res, parsedBody);
+            if (res.writableEnded) {
+              releaseRequestCapacity();
+              closeMcpResources();
+            }
+          } catch (innerErr) {
+            releaseRequestCapacity();
+            throw innerErr;
+          }
           return;
         }
         res.setHeader("Allow", "POST");
@@ -1232,20 +1509,31 @@ async function startStandbyServer(definition, options = {}) {
   });
   server.maxConnections = 4 * limit + 16;
   await new Promise((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(desiredPort, host, () => resolve());
+    const onListenError = (err) => reject(err);
+    server.once("error", onListenError);
+    server.listen(desiredPort, host, () => {
+      server.off("error", onListenError);
+      resolve();
+    });
   });
   const addr = server.address();
   const boundPort = typeof addr === "object" && addr ? addr.port : desiredPort;
   crawleeLog3.info(
     `[DualModeRunner] Standby MCP server for "${definition.name}" listening on http://${host}:${boundPort}/mcp`
   );
+  let closePromise;
   return {
     server,
     port: boundPort,
-    close: () => new Promise((resolve, reject) => {
-      server.close((err) => err ? reject(err) : resolve());
-    })
+    close: () => {
+      if (closePromise) return closePromise;
+      if (!server.listening) return Promise.resolve();
+      server.closeIdleConnections?.();
+      closePromise = new Promise((resolve, reject) => {
+        server.close((err) => err ? reject(err) : resolve());
+      });
+      return closePromise;
+    }
   };
 }
 async function runDualModeActor(definition) {
@@ -1268,11 +1556,12 @@ async function runDualModeActor(definition) {
   }
   let aborting = false;
   const abortController = new AbortController();
-  Actor3.on("aborting", () => {
+  const onBatchAborting = () => {
     aborting = true;
     abortController.abort();
     log.warning(`[DualModeRunner] Received aborting signal \u2014 stopping in-flight requests cleanly.`);
-  });
+  };
+  Actor3.on("aborting", onBatchAborting);
   let httpEngine;
   let billing;
   try {
@@ -1303,31 +1592,40 @@ async function runDualModeActor(definition) {
     const telemetry = billing.printMarginReport();
     await Actor3.setValue("RUN_SUMMARY", {
       ...telemetry,
+      ...aborting ? { aborted: true } : {},
       httpStats: httpEngine.getStats(),
       ...customSummary ?? {}
     });
     await Actor3.exit();
   } catch (err) {
-    if (aborting && billing && httpEngine) {
+    if (aborting) {
       log.warning(`[DualModeRunner] Run aborted cleanly during execution.`);
-      const telemetry = billing.printMarginReport();
-      await Actor3.setValue("RUN_SUMMARY", {
-        ...telemetry,
-        aborted: true,
-        httpStats: httpEngine.getStats()
-      }).catch(() => void 0);
+      if (billing && httpEngine) {
+        const telemetry = billing.printMarginReport();
+        await Actor3.setValue("RUN_SUMMARY", {
+          ...telemetry,
+          aborted: true,
+          httpStats: httpEngine.getStats()
+        }).catch(() => void 0);
+      }
       await Actor3.exit();
       return;
     }
     const message = err instanceof Error ? err.message : String(err);
     log.error(`[DualModeRunner] Batch run failed: ${message}`);
     await Actor3.fail(message);
+  } finally {
+    Actor3.off("aborting", onBatchAborting);
   }
 }
 
 // ../../packages/actor-core/src/review-nlp.ts
-var POSITIVE_WORDS = /\b(?:love|loved|loving|great|awesome|amazing|excellent|fantastic|perfect|best|helpful|smooth|clean|fast|intuitive|reliable|wonderful|useful|recommend|recommended|brilliant|superb|easy|enjoy|enjoying)\b/gi;
-var NEGATIVE_WORDS = /\b(?:hate|hated|terrible|horrible|awful|worst|trash|garbage|useless|broken|crash|crashes|crashing|crashed|freeze|freezes|freezing|bug|bugs|buggy|slow|lag|laggy|scam|ripoff|spam|annoying|frustrating|disappointed|disappointing|sucks|unusable|glitch|glitches|error|errors|fail|failed|failing|won't\s+work|doesn't\s+work|cant\s+login|can't\s+login|waste)\b/gi;
+var POSITIVE_WORDS = /\b(?:love|loved|loving|great|awesome|amazing|excellent|fantastic|perfect|best|helpful|smooth|smoothly|clean|fast|intuitive|reliable|wonderful|useful|recommend|recommended|brilliant|superb|easy|enjoy|enjoyed|enjoying)\b/gi;
+var NEGATIVE_WORDS = /\b(?:hate|hated|terrible|horrible|awful|worst|trash|garbage|useless|broken|crash|crashes|crashing|crashed|freeze|freezes|freezing|bug|bugs|buggy|slow|lag|laggy|scam|ripoff|spam|annoying|frustrating|disappointed|disappointing|sucks|unusable|glitch|glitches|error|errors|fail|failed|failing|won't\s+work|doesn't\s+work|not\s+working|stopped\s+working|cant\s+log\s*in|can't\s+log\s*in|cannot\s+log\s*in|waste)\b/gi;
+var NEGATION_BEFORE_POSITIVE = /(?:^|[\s,;:!?.()-])(?:not|no|never|neither|hardly|barely|isn't|aren't|wasn't|weren't|don't|doesn't|didn't|won't|wouldn't|can't|cannot|couldn't|shouldn't)\s+(?:very\s+|really\s+|too\s+|so\s+|at\s+all\s+|even\s+)?$/i;
+var NEGATION_BEFORE_NEGATIVE = /(?:^|[\s,;:!?.()-])(?:not|no|zero|without|never|neither|free\s+(?:of|from))\s+(?:any\s+|more\s+|a\s+single\s+)?$/i;
+var SELF_NEGATED_PHRASE = /^(?:won't|doesn't|not|cant|can't|cannot)\b/i;
+var NEGATED_PAIN_CLAUSE = /\b(?:no|zero|without(?:\s+any)?|never(?:\s+any|\s+had|\s+experienced)?|free\s+(?:of|from))\s+(?:more\s+|any\s+|annoying\s+|constant\s+)?(?:crash(?:es|ed|ing)?|freez(?:e|es|ing)|bugs?|buggy|glitch(?:es|y)?|lags?|laggy|slow(?:ness)?|ads?|pop-?up\s+ads?|commercials|spam(?:my)?|paywalls?|subscriptions?|hidden\s+fees?|issues?|errors?|problems?|battery\s+drain|data\s+loss)\b/gi;
 var PAIN_POINT_RULES = [
   {
     tag: "crash_bug",
@@ -1343,7 +1641,7 @@ var PAIN_POINT_RULES = [
   },
   {
     tag: "login_account",
-    pattern: /\b(?:can't\s+log\s*in|cannot\s+log\s*in|login\s+(?:issue|bug|error|failed)|sign\s*in|locked\s+out|account\s+(?:banned|suspended|disabled|deleted)|verification\s+code|2fa|password\s+reset)\b/i
+    pattern: /\b(?:(?:can't|cannot|cant|won't|unable\s+to|failed\s+to|trouble|problem)\s+(?:log\s*in|logging\s+in|sign\s*in|signing\s+in)|(?:login|log-in|sign-in|signin)\s+(?:issue|bug|error|failed|failure|problem|loop)s?|locked\s+out|account\s+(?:banned|suspended|disabled|deleted|locked)|verification\s+code|2fa|password\s+reset)\b/i
   },
   {
     tag: "performance_battery",
@@ -1355,15 +1653,15 @@ var PAIN_POINT_RULES = [
   },
   {
     tag: "ui_ux",
-    pattern: /\b(?:confusing\s+(?:ui|interface|layout)|hard\s+to\s+use|clunky|ugly\s+(?:ui|design)|terrible\s+update|ruined\s+the\s+(?:ui|layout|app)|bring\s+back\s+the\s+old|unintuitive|navigation)\b/i
+    pattern: /\b(?:confusing\s+(?:ui|interface|layout|design)|hard\s+to\s+use|clunky|ugly\s+(?:ui|design|interface|layout)|terrible\s+update|ruined\s+the\s+(?:ui|layout|app|design|interface)|bring\s+back\s+the\s+old|unintuitive|(?:bad|poor|confusing|clunky|broken|awful|terrible|horrible|hard)\s+navigation|navigation\s+(?:is\s+)?(?:confusing|clunky|broken|awful|terrible|horrible|bad|poor))\b/i
   },
   {
     tag: "privacy_security",
-    pattern: /\b(?:privacy|tracking|data\s+collect(?:ion|ing)|spyware|permissions?|creepy|security|hacked|breach|sell(?:s|ing)?\s+(?:my|our|user)\s+data)\b/i
+    pattern: /\b(?:(?:no|bad|poor|zero|lack\s+of|invades?|violates?|sketchy|questionable|concerning)\s+(?:privacy|security)|(?:privacy|security)\s+(?:issue|concern|risk|flaw|hole|nightmare|violation|problem|warning)s?|tracking|data\s+collect(?:ion|ing)|spyware|(?:too\s+many|excessive|unnecessary|invasive|creepy)\s+permissions?|creepy|hacked|breach|sell(?:s|ing)?\s+(?:my|our|user)\s+data)\b/i
   },
   {
     tag: "sync_data_loss",
-    pattern: /\b(?:lost\s+(?:all\s+)?(?:my\s+)?data|deleted\s+my|won't\s+sync|sync(?:ing)?\s+(?:issue|bug|failed|broken)|backup|disappeared|missing\s+(?:files|notes|messages|history))\b/i
+    pattern: /\b(?:lost\s+(?:all\s+)?(?:my\s+)?data|deleted\s+my|(?:won't|doesn't|can't|cannot|failed\s+to)\s+sync|sync(?:ing)?\s+(?:issue|bug|error|failed|broken|problem)s?|(?:backup\s+(?:failed|broken|issue|error|lost|missing|corrupt(?:ed)?)|(?:no|failed|broken)\s+backup)|disappeared|missing\s+(?:files|notes|messages|history))\b/i
   },
   {
     tag: "feature_request",
@@ -1371,9 +1669,32 @@ var PAIN_POINT_RULES = [
   }
 ];
 function analyzeReviewSentiment(text, rating) {
-  const normalized = (text || "").trim();
-  const posMatches = normalized.match(POSITIVE_WORDS)?.length ?? 0;
-  const negMatches = normalized.match(NEGATIVE_WORDS)?.length ?? 0;
+  const normalized = (text || "").replace(/[\u2018\u2019\u201B`]/g, "'").trim();
+  let posMatches = 0;
+  let negMatches = 0;
+  if (normalized.length > 0) {
+    POSITIVE_WORDS.lastIndex = 0;
+    let match;
+    while ((match = POSITIVE_WORDS.exec(normalized)) !== null) {
+      const prefix = normalized.slice(Math.max(0, match.index - 36), match.index);
+      if (NEGATION_BEFORE_POSITIVE.test(prefix)) {
+        negMatches += 1;
+      } else {
+        posMatches += 1;
+      }
+    }
+    NEGATIVE_WORDS.lastIndex = 0;
+    while ((match = NEGATIVE_WORDS.exec(normalized)) !== null) {
+      if (SELF_NEGATED_PHRASE.test(match[0])) {
+        negMatches += 1;
+        continue;
+      }
+      const prefix = normalized.slice(Math.max(0, match.index - 36), match.index);
+      if (!NEGATION_BEFORE_NEGATIVE.test(prefix)) {
+        negMatches += 1;
+      }
+    }
+  }
   let prior = 0;
   if (typeof rating === "number" && Number.isFinite(rating)) {
     const clamped = Math.min(5, Math.max(1, rating));
@@ -1390,9 +1711,12 @@ function analyzeReviewSentiment(text, rating) {
     sentiment = "negative";
   }
   const painPointTags = [];
-  for (const rule of PAIN_POINT_RULES) {
-    if (rule.pattern.test(normalized)) {
-      painPointTags.push(rule.tag);
+  if (normalized.length > 0) {
+    const complaintText = normalized.replace(NEGATED_PAIN_CLAUSE, " ");
+    for (const rule of PAIN_POINT_RULES) {
+      if (rule.pattern.test(complaintText)) {
+        painPointTags.push(rule.tag);
+      }
     }
   }
   return {
@@ -1418,17 +1742,28 @@ function withTargetDefaults(input, targetKeys, defaults) {
 import { z } from "zod";
 
 // src/google-play-client.ts
+var ANDROID_PACKAGE_ID_RE = /^[a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z0-9_]+)+$/;
 function extractGooglePlayAppId(raw) {
   const trimmed = raw.trim();
-  if (/^[a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z0-9_]+)+$/.test(trimmed)) {
+  if (!trimmed) return null;
+  if (ANDROID_PACKAGE_ID_RE.test(trimmed) && !/^(?:www\.)?play\.google\.com$/i.test(trimmed)) {
     return trimmed;
+  }
+  if (/^market:\/\//i.test(trimmed)) {
+    try {
+      const u = new URL(trimmed);
+      const id = u.searchParams.get("id")?.trim();
+      if (id && ANDROID_PACKAGE_ID_RE.test(id)) return id;
+    } catch {
+      return null;
+    }
   }
   try {
     const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
     const u = new URL(withProto);
     if (/(?:^|\.)play\.google\.com$/i.test(u.hostname)) {
       const id = u.searchParams.get("id")?.trim();
-      if (id && /^[a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z0-9_]+)+$/.test(id)) {
+      if (id && ANDROID_PACKAGE_ID_RE.test(id)) {
         return id;
       }
     }
@@ -1449,7 +1784,9 @@ function unixSecondsToIso(sec) {
   return Number.isFinite(date.getTime()) ? date.toISOString() : null;
 }
 function parseGooglePlayDetailHtml(html, appId, country, language) {
-  const m = html.match(/AF_initDataCallback\(\{key:\s*'ds:5'[\s\S]*?data:([\s\S]*?),\s*sideChannel:/) ?? html.match(/AF_initDataCallback\(\{key:\s*'ds:5'[\s\S]*?sideChannel:\s*\{[^}]*\},\s*data:([\s\S]*?)\}\);/);
+  const blockMatch = html.match(/AF_initDataCallback\(\{key:\s*['"]ds:5['"][\s\S]*?\}\);\s*(?:<\/script>|$)/);
+  const scope = blockMatch ? blockMatch[0] : html;
+  const m = scope.match(/AF_initDataCallback\(\{key:\s*['"]ds:5['"][\s\S]*?data:([\s\S]*?),\s*sideChannel:/) ?? scope.match(/AF_initDataCallback\(\{key:\s*['"]ds:5['"][\s\S]*?sideChannel:\s*\{[\s\S]*?\},\s*data:([\s\S]*?)\}\);/);
   if (!m?.[1]) return null;
   let arr;
   try {
@@ -1463,12 +1800,12 @@ function parseGooglePlayDetailHtml(html, appId, country, language) {
   if (!title) return null;
   const rawScore = Number(a?.[51]?.[0]?.[1]);
   const rating = Number.isFinite(rawScore) && rawScore > 0 ? Math.round(rawScore * 100) / 100 : null;
-  const ratingCount = Number(a?.[51]?.[2]?.[1] ?? 0) || 0;
-  const reviewCount = Number(a?.[51]?.[3]?.[1] ?? 0) || 0;
+  const ratingCount = Math.max(0, Math.trunc(Number(a?.[51]?.[2]?.[1] ?? 0) || 0));
+  const reviewCount = Math.max(0, Math.trunc(Number(a?.[51]?.[3]?.[1] ?? 0) || 0));
   const developer = typeof a?.[68]?.[0] === "string" ? a[68][0].trim() : "";
   const genre = typeof a?.[79]?.[0]?.[0]?.[0] === "string" ? a[79][0][0][0].trim() : "";
-  const installs = typeof a?.[12]?.[9]?.[0] === "string" ? a[12][9][0].trim() : null;
-  const updatedAt = typeof a?.[145]?.[0]?.[0] === "string" ? a[145][0][0].trim() : null;
+  const installs = typeof a?.[12]?.[9]?.[0] === "string" && a[12][9][0].trim() ? a[12][9][0].trim() : typeof a?.[13]?.[0] === "string" && a[13][0].trim() ? a[13][0].trim() : null;
+  const updatedAt = typeof a?.[145]?.[0]?.[0] === "string" && a[145][0][0].trim() ? a[145][0][0].trim() : unixSecondsToIso(a?.[145]?.[0]?.[1]?.[0]);
   const iconUrl = typeof a?.[95]?.[0]?.[3]?.[2] === "string" ? a[95][0][3][2] : null;
   const descRaw = typeof a?.[72]?.[0]?.[1] === "string" ? a[72][0][1] : "";
   const description = decodePlayHtml(descRaw).slice(0, 1500);
@@ -1504,20 +1841,20 @@ function parseGooglePlayReviewsBatchResponse(rawText, appId, country, language) 
       if (!rpcEntry) continue;
       const inner = JSON.parse(rpcEntry[2]);
       const rawReviews = Array.isArray(inner?.[0]) ? inner[0] : [];
-      const nextToken = typeof inner?.[1]?.[1] === "string" ? inner[1][1] : null;
+      const nextToken = typeof inner?.[1]?.[1] === "string" && inner[1][1].length > 0 ? inner[1][1] : null;
       const nowIso = (/* @__PURE__ */ new Date()).toISOString();
       const reviews = [];
       for (const r of rawReviews) {
         if (!Array.isArray(r)) continue;
         const reviewId = typeof r[0] === "string" ? r[0].trim() : "";
-        const author = typeof r[1]?.[0] === "string" ? r[1][0].trim() : "Google Play User";
+        const author = typeof r[1]?.[0] === "string" && r[1][0].trim() ? r[1][0].trim() : "Google Play User";
         const rating = Number(r[2]);
         const content = typeof r[4] === "string" ? r[4].trim() : "";
         if (!reviewId || !content || !Number.isFinite(rating) || rating < 1 || rating > 5) continue;
         const updatedAt = unixSecondsToIso(r[5]?.[0]);
-        const thumbsUpCount = Number(r[6] ?? 0) || 0;
+        const thumbsUpCount = Math.max(0, Math.trunc(Number(r[6] ?? 0) || 0));
         const replyBlock = Array.isArray(r[7]) ? r[7] : null;
-        const developerReplyText = typeof replyBlock?.[1] === "string" ? replyBlock[1].trim() : null;
+        const developerReplyText = typeof replyBlock?.[1] === "string" && replyBlock[1].trim() ? replyBlock[1].trim() : null;
         const developerReplyAt = unixSecondsToIso(replyBlock?.[2]?.[0]);
         const appVersion = typeof r[10] === "string" ? r[10].trim() : "";
         const nlp = analyzeReviewSentiment(content, rating);
@@ -1562,10 +1899,12 @@ async function fetchGooglePlayAppDetails(http2, params) {
   return parseGooglePlayDetailHtml(res.text, params.appId, params.country, params.language);
 }
 async function searchGooglePlayAppIds(http2, params) {
+  const cleanTerm = params.term.trim();
+  if (!cleanTerm || params.limit <= 0) return [];
   const res = await http2.request({
     url: "https://play.google.com/store/search",
     searchParams: {
-      q: params.term,
+      q: cleanTerm,
       c: "apps",
       hl: params.language,
       gl: params.country.toUpperCase()
@@ -1582,6 +1921,7 @@ async function searchGooglePlayAppIds(http2, params) {
   return Array.from(ids);
 }
 async function fetchGooglePlayReviews(http2, params) {
+  if (params.maxReviews <= 0) return [];
   const collected = [];
   const seenIds = /* @__PURE__ */ new Set();
   const seenTokens = /* @__PURE__ */ new Set();
@@ -1590,7 +1930,7 @@ async function fetchGooglePlayReviews(http2, params) {
     params.minRating !== void 0 || params.maxRating !== void 0 || params.onlyWithPainPoints
   );
   let nextToken = null;
-  const maxPages = Math.min(40, Math.ceil(params.maxReviews * 3 / 100) + 2);
+  const maxPages = hasFilters ? Math.min(60, Math.max(12, Math.ceil(params.maxReviews * 8 / 100) + 4)) : Math.min(60, Math.ceil(params.maxReviews / 35) + 3);
   for (let page = 0; page < maxPages; page++) {
     if (collected.length >= params.maxReviews || params.shouldStop?.()) break;
     const pageSize = hasFilters ? 150 : Math.min(150, Math.max(40, params.maxReviews - collected.length));
@@ -1704,7 +2044,7 @@ var googlePlayActorDefinition = {
     const directIds = /* @__PURE__ */ new Set();
     const emittedApps = /* @__PURE__ */ new Set();
     for (const rawTarget of input.appIdsOrUrls) {
-      if (isAborting()) break;
+      if (isAborting() || billing.isBudgetExhausted()) break;
       const appId = extractGooglePlayAppId(rawTarget);
       if (!appId) {
         log.warning(`[GooglePlay] Invalid package ID/URL "${rawTarget}" \u2014 skipped ($0.00).`);
@@ -1712,33 +2052,40 @@ var googlePlayActorDefinition = {
       }
       if (directIds.has(appId)) continue;
       directIds.add(appId);
-      const appMeta = await fetchGooglePlayAppDetails(http2, {
-        appId,
-        country: input.country,
-        language: input.language
-      });
-      if (appMeta) {
-        const { pushed } = await billing.chargeAndPush(appMeta, { eventName: "app-scraped" });
-        if (pushed) {
-          emittedApps.add(appId);
-          appsEmitted += 1;
+      if (billing.estimateMaxAffordableItems("app-scraped") > 0) {
+        const appMeta = await fetchGooglePlayAppDetails(http2, {
+          appId,
+          country: input.country,
+          language: input.language
+        });
+        if (appMeta) {
+          const { pushed } = await billing.chargeAndPush(appMeta, { eventName: "app-scraped" });
+          if (pushed) {
+            emittedApps.add(appId);
+            appsEmitted += 1;
+          }
         }
       }
-      if (input.includeReviews && !isAborting()) {
+      if (input.includeReviews && !isAborting() && !billing.isBudgetExhausted()) {
+        const effectiveMaxReviews = Math.min(
+          input.maxReviewsPerApp,
+          billing.estimateMaxAffordableItems("review-scraped")
+        );
+        if (effectiveMaxReviews <= 0) continue;
         const reviews = await fetchGooglePlayReviews(http2, {
           appId,
           country: input.country,
           language: input.language,
-          maxReviews: input.maxReviewsPerApp,
+          maxReviews: effectiveMaxReviews,
           sortBy: input.reviewSortBy,
           minRating: input.minRating,
           maxRating: input.maxRating,
           onlyWithPainPoints: input.onlyWithPainPoints,
-          shouldStop: isAborting
+          shouldStop: () => isAborting() || billing.isBudgetExhausted()
         });
         let appReviewsPushed = 0;
         for (const rev of reviews) {
-          if (isAborting()) break;
+          if (isAborting() || billing.isBudgetExhausted()) break;
           const { pushed } = await billing.chargeAndPush(rev, { eventName: "review-scraped" });
           if (pushed) {
             appReviewsPushed += 1;
@@ -1748,8 +2095,15 @@ var googlePlayActorDefinition = {
         log.info(`[GooglePlay] App ${appId} (${input.country.toUpperCase()}): pushed ${appReviewsPushed} reviews.`);
       }
     }
-    for (const term of input.searchTerms) {
-      if (isAborting()) break;
+    const seenTerms = /* @__PURE__ */ new Set();
+    for (const rawTerm of input.searchTerms) {
+      if (isAborting() || billing.isBudgetExhausted()) break;
+      const term = rawTerm.trim().replace(/\s+/g, " ");
+      const lowerTerm = term.toLowerCase();
+      if (!term || seenTerms.has(lowerTerm)) continue;
+      seenTerms.add(lowerTerm);
+      const affordableApps = billing.estimateMaxAffordableItems("app-scraped");
+      if (affordableApps <= 0) break;
       const ids = await searchGooglePlayAppIds(http2, {
         term,
         country: input.country,
@@ -1757,8 +2111,9 @@ var googlePlayActorDefinition = {
         limit: input.maxAppsPerSearch
       });
       for (const appId of ids) {
-        if (isAborting()) break;
+        if (isAborting() || billing.isBudgetExhausted()) break;
         if (emittedApps.has(appId)) continue;
+        if (billing.estimateMaxAffordableItems("app-scraped") <= 0) break;
         const appMeta = await fetchGooglePlayAppDetails(http2, {
           appId,
           country: input.country,
@@ -1781,7 +2136,7 @@ var googlePlayActorDefinition = {
       name: "scrape_google_play_and_reviews",
       description: "Fetch Android app details and paginated customer reviews (optionally filtered to 1\u20133 star complaints) from Google Play Store by package ID, URL, or search keyword.",
       inputShape: {
-        queryOrAppId: z.string().min(1).describe('Google Play URL, Android package ID (e.g. "com.instagram.android"), or search keyword'),
+        queryOrAppId: z.string().trim().min(1).describe('Google Play URL, Android package ID (e.g. "com.instagram.android"), or search keyword'),
         country: z.string().trim().regex(/^[a-zA-Z]{2}$/, "Must be a 2-letter ISO country code").default("US"),
         language: z.string().trim().min(2).max(10).default("en"),
         maxResults: z.number().int().min(1).max(100).default(15),
@@ -1791,25 +2146,34 @@ var googlePlayActorDefinition = {
         reviewSortBy: z.enum(["newest", "relevant"]).default("newest"),
         includeAppMetadata: z.boolean().default(false)
       },
-      handler: async ({ args, http: http2 }) => {
+      handler: async ({ args, http: http2, billing }) => {
+        if (args.minRating !== void 0 && args.maxRating !== void 0 && args.minRating > args.maxRating) {
+          throw new Error("maxRating must be at least minRating");
+        }
         const appId = extractGooglePlayAppId(args.queryOrAppId);
         if (appId) {
+          const wantAppMeta = args.includeAppMetadata && billing.estimateMaxAffordableItems("app-scraped") > 0;
+          const effectiveMaxReviews = Math.min(
+            args.maxResults,
+            billing.estimateMaxAffordableItems("review-scraped")
+          );
           const [appMeta, reviews] = await Promise.all([
-            args.includeAppMetadata ? fetchGooglePlayAppDetails(http2, {
+            wantAppMeta ? fetchGooglePlayAppDetails(http2, {
               appId,
               country: args.country,
               language: args.language
             }) : Promise.resolve(null),
-            fetchGooglePlayReviews(http2, {
+            effectiveMaxReviews > 0 ? fetchGooglePlayReviews(http2, {
               appId,
               country: args.country,
               language: args.language,
-              maxReviews: args.maxResults,
+              maxReviews: effectiveMaxReviews,
               minRating: args.minRating,
               maxRating: args.maxRating,
               onlyWithPainPoints: args.onlyWithPainPoints,
-              sortBy: args.reviewSortBy
-            })
+              sortBy: args.reviewSortBy,
+              shouldStop: () => billing.isBudgetExhausted()
+            }) : Promise.resolve([])
           ]);
           const items = [
             ...appMeta ? [appMeta] : [],
@@ -1821,14 +2185,27 @@ var googlePlayActorDefinition = {
             summaryText: `Extracted ${reviews.length} Google Play reviews${appMeta ? ` + app metadata for "${appMeta.title}"` : ""} (${appId}, ${args.country.toUpperCase()}).`
           };
         }
+        const effectiveAppLimit = Math.min(
+          30,
+          args.maxResults,
+          billing.estimateMaxAffordableItems("app-scraped")
+        );
+        if (effectiveAppLimit <= 0) {
+          return {
+            items: [],
+            chargeEventName: "app-scraped",
+            summaryText: `Found 0 Google Play apps matching "${args.queryOrAppId}" (${args.country.toUpperCase()}).`
+          };
+        }
         const ids = await searchGooglePlayAppIds(http2, {
           term: args.queryOrAppId,
           country: args.country,
           language: args.language,
-          limit: Math.min(30, args.maxResults)
+          limit: effectiveAppLimit
         });
         const apps = [];
         for (const id of ids) {
+          if (apps.length >= effectiveAppLimit || billing.isBudgetExhausted()) break;
           const a = await fetchGooglePlayAppDetails(http2, {
             appId: id,
             country: args.country,
@@ -1839,7 +2216,7 @@ var googlePlayActorDefinition = {
         return {
           items: apps,
           chargeEventName: "app-scraped",
-          summaryText: `Found ${apps.length} Google Play apps matching "${args.queryOrAppId}" (${args.country}).`
+          summaryText: `Found ${apps.length} Google Play apps matching "${args.queryOrAppId}" (${args.country.toUpperCase()}).`
         };
       }
     })

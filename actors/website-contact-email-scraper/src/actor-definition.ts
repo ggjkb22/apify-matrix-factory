@@ -78,13 +78,13 @@ export const websiteContactsActorDefinition: DualModeActorDefinition<
     }
 
     for (const target of dedupedTargets) {
-      if (isAborting()) break;
+      if (isAborting() || billing.estimateMaxAffordableItems('domain-enriched') <= 0) break;
       let rec: WebsiteContactRecord | null;
       try {
         rec = await extractContactsForDomain(http, {
           urlOrDomain: target,
           maxPagesPerDomain: input.maxPagesPerDomain,
-          shouldStop: isAborting,
+          shouldStop: () => isAborting() || billing.estimateMaxAffordableItems('domain-enriched') <= 0,
         });
       } catch (err) {
         log.warning(
@@ -117,10 +117,18 @@ export const websiteContactsActorDefinition: DualModeActorDefinition<
         urlOrDomain: z.string().min(1).describe('Company domain or URL (e.g., "apify.com")'),
         maxPages: z.number().int().min(1).max(6).default(3),
       },
-      handler: async ({ args, http }) => {
+      handler: async ({ args, http, billing }) => {
+        if (billing.estimateMaxAffordableItems('domain-enriched') <= 0) {
+          return {
+            items: [],
+            chargeEventName: 'domain-enriched',
+            summaryText: `Budget insufficient to enrich "${args.urlOrDomain}".`,
+          };
+        }
         const rec = await extractContactsForDomain(http, {
           urlOrDomain: args.urlOrDomain,
           maxPagesPerDomain: args.maxPages,
+          shouldStop: () => billing.isBudgetExhausted(),
         });
         return {
           items: rec ? [rec] : [],

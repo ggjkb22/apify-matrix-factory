@@ -1,27 +1,37 @@
 import { describe, expect, it, vi } from 'vitest';
 import { BillingGuard, type ActorLogger, type HttpEngine } from '@factory/actor-core';
 import { AppStoreInputSchema } from '../actors/apple-app-store-scraper/src/actor-definition.js';
-import { GooglePlayInputSchema } from '../actors/google-play-store-scraper/src/actor-definition.js';
+import { GooglePlayInputSchema, googlePlayActorDefinition } from '../actors/google-play-store-scraper/src/actor-definition.js';
+import { extractGooglePlayAppId } from '../actors/google-play-store-scraper/src/google-play-client.js';
 import { GoogleAdsInputSchema, googleAdsActorDefinition } from '../actors/google-ads-transparency-scraper/src/actor-definition.js';
 import { LinkedInAdsInputSchema } from '../actors/linkedin-ad-library-scraper/src/actor-definition.js';
 import { YoutubeSearchCommentsInputSchema } from '../actors/youtube-search-comments-scraper/src/actor-definition.js';
 import { WebsiteContactsInputSchema } from '../actors/website-contact-email-scraper/src/actor-definition.js';
 import { EmailVerifierInputSchema } from '../actors/email-verifier-validator/src/actor-definition.js';
 import { DnsLookupError, parseBulkEmailsText, verifySingleEmail } from '../actors/email-verifier-validator/src/email-verifier-client.js';
-import { normalizeShopifyProduct, scrapeShopifyStoreProducts } from '../actors/shopify-store-products-scraper/src/shopify-client.js';
+import { normalizeShopifyProduct, normalizeStoreOrigin, scrapeShopifyStoreProducts } from '../actors/shopify-store-products-scraper/src/shopify-client.js';
+import { WebsiteMarkdownInputSchema, websiteMarkdownRagActorDefinition } from '../actors/website-markdown-rag-scraper/src/actor-definition.js';
 import { discoverSitemapPages, extractMarkdownPage, htmlToCleanMarkdown } from '../actors/website-markdown-rag-scraper/src/markdown-client.js';
 import { youtubeChannelVideosActorDefinition } from '../actors/youtube-channel-videos-scraper/src/actor-definition.js';
 import { normalizeAshbyJobs } from '../actors/ats-tech-jobs-scraper/src/ats-jobs-client.js';
-import { extractYoutubeVideoId } from '../actors/youtube-transcript-extractor/src/youtube-client.js';
+import {
+  decodeXmlEntities,
+  extractYoutubeVideoId,
+  parseTimedTextPayload,
+  selectBestCaptionTrack,
+} from '../actors/youtube-transcript-extractor/src/youtube-client.js';
+import { YoutubeTranscriptInputSchema, youtubeTranscriptActorDefinition } from '../actors/youtube-transcript-extractor/src/actor-definition.js';
+import { extractAppStoreId, fetchAppStoreReviews } from '../actors/apple-app-store-scraper/src/app-store-client.js';
 import { extractContactsForDomain, extractEmailsFromHtml } from '../actors/website-contact-email-scraper/src/contact-client.js';
-import { parseLinkedInAdSearchHtml } from '../actors/linkedin-ad-library-scraper/src/linkedin-ads-client.js';
-import { extractVideoId } from '../actors/youtube-search-comments-scraper/src/youtube-search-client.js';
+import { enrichAdFromDetailHtml, parseLinkedInAdSearchHtml } from '../actors/linkedin-ad-library-scraper/src/linkedin-ads-client.js';
+import { extractVideoId, extractVideoIdFromUrl, parseYoutubeSearchResponse } from '../actors/youtube-search-comments-scraper/src/youtube-search-client.js';
 import { youtubeSearchCommentsActorDefinition } from '../actors/youtube-search-comments-scraper/src/actor-definition.js';
-import { parseCreativeDetailResponse } from '../actors/google-ads-transparency-scraper/src/google-ads-client.js';
+import { normalizeDomain, parseCreativeDetailResponse, parsePreviewJsContent } from '../actors/google-ads-transparency-scraper/src/google-ads-client.js';
 import { parseAtsBoardTarget, scrapeAtsCompanyJobs } from '../actors/ats-tech-jobs-scraper/src/ats-jobs-client.js';
 import { parseGoogleNewsRssXml } from '../actors/google-news-rss-scraper/src/google-news-client.js';
 import { GoogleAutocompleteInputSchema, googleAutocompleteActorDefinition } from '../actors/google-autocomplete-scraper/src/actor-definition.js';
-import { scrapeYouTubeChannel } from '../actors/youtube-channel-videos-scraper/src/youtube-channel-client.js';
+import { parseGoogleSuggestPayload } from '../actors/google-autocomplete-scraper/src/autocomplete-client.js';
+import { normalizeChannelInput, parseCompactViewCount, scrapeYouTubeChannel } from '../actors/youtube-channel-videos-scraper/src/youtube-channel-client.js';
 
 const log: ActorLogger = { info() {}, warning() {}, error() {}, debug() {} };
 const httpMock = (methods: Partial<Record<keyof HttpEngine, unknown>>) => methods as HttpEngine;
@@ -333,5 +343,344 @@ describe('page conversion and identity', () => {
       isAborting: () => false,
     });
     expect(pushedSuggestions).toEqual(['best ai agent framework']);
+  });
+
+  it('hardens Google Ads, Autocomplete, News, Play Store, and YouTube parsers & budget caps', async () => {
+    // 1. Google Ads domain normalization, advertiser URL extraction, and UTF-8 / escaped-slash preview JS decoding
+    expect(normalizeDomain('www.localhost')).toBe('');
+    expect(normalizeDomain('//www.Shopify.com./pricing')).toBe('shopify.com');
+    expect(
+      GoogleAdsInputSchema.parse({
+        advertiserIds: ['https://adstransparency.google.com/advertiser/ar01625195283841286145?region=US'],
+      }).advertiserIds,
+    ).toEqual(['AR01625195283841286145']);
+    const preview = parsePreviewJsContent(
+      'var x = "<html><body><h1>World\\xe2\\x80\\x99s&nbsp;Best</h1><p>Try now</p><a href=\\"https:\\/\\/www.googleadservices.com\\/pagead\\/aclk?adurl=https:\\/\\/acme.io\\/start\\">Go</a><iframe src=\\"https:\\/\\/www.youtube-nocookie.com\\/embed\\/dQw4w9WgXcQ\\"></iframe></body></html>";',
+    );
+    expect(preview).toMatchObject({
+      headline: 'World’s Best',
+      landingPageUrl: 'https://acme.io/start',
+      youtubeVideoId: 'dQw4w9WgXcQ',
+    });
+
+    // 2. Google Autocomplete Omnibox NAVIGATION filtering & case-insensitive source
+    expect(GoogleAutocompleteInputSchema.parse({ source: 'YouTube' }).source).toBe('youtube');
+    expect(
+      parseGoogleSuggestPayload([
+        'shopify',
+        ['<b>shopify</b> login', 'https://www.shopify.com', 'shopify &amp; stripe'],
+        ['', '', ''],
+        [],
+        { 'google:suggesttype': ['QUERY', 'NAVIGATION', 'QUERY'] },
+      ]),
+    ).toEqual(['shopify login', 'shopify & stripe']);
+
+    // 3. Google News CDATA literal preservation without double-unescaping &#38;lt;
+    const cdataRss = `<rss><channel><item><title>Canvas Update - WebDaily</title><link>https://news.google.com/rss/articles/2</link><guid>g2</guid><description><![CDATA[<a href="#">Why &lt;canvas&gt; &amp; &#38;lt; wins</a>]]></description><source url='https://webdaily.example'>WebDaily</source></item></channel></rss>`;
+    const newsItems = parseGoogleNewsRssXml(cdataRss, {
+      query: 'Canvas',
+      country: 'UK',
+      language: 'en-GB',
+      timeWindow: '1d',
+    });
+    expect(newsItems[0]).toMatchObject({
+      summary: 'Why <canvas> & &lt; wins',
+      publisherUrl: 'https://webdaily.example',
+    });
+
+    // 4. Google Play package ID extraction & MCP rating range guard
+    expect(extractGooglePlayAppId('play.google.com')).toBeNull();
+    expect(extractGooglePlayAppId('market://details?id=com.spotify.music')).toBe('com.spotify.music');
+    await expect(
+      googlePlayActorDefinition.mcpTools[0]!.handler({
+        args: {
+          queryOrAppId: 'com.spotify.music',
+          country: 'US',
+          language: 'en',
+          maxResults: 5,
+          minRating: 4,
+          maxRating: 2,
+          onlyWithPainPoints: false,
+          reviewSortBy: 'newest',
+          includeAppMetadata: false,
+        },
+        http: httpMock({}),
+        billing: new BillingGuard({ actorName: 'gp', events: googlePlayActorDefinition.events, simulationMode: true }),
+        log,
+        requestHeaders: {},
+      }),
+    ).rejects.toThrow(/maxRating/);
+
+    // 5. YouTube Channel non-channel URL rejection, Unicode @handle, and word-prefix compact count safety
+    expect(normalizeChannelInput('https://www.youtube.com/shorts/5qap5aO4i9A')).toBeNull();
+    expect(normalizeChannelInput('@李子柒')).toEqual({ resolveUrl: 'https://www.youtube.com/@李子柒' });
+    expect(parseCompactViewCount('12 members')).toBe(12);
+
+    // 6. YouTube Search playlist filtering, attribution_link extraction, and MCP comments-mode strictness
+    expect(extractVideoIdFromUrl('https://gaming.youtube.com/attribution_link?u=%2Fwatch%3Fv%3DdQw4w9WgXcQ%26feature%3Dshare')).toBe(
+      'dQw4w9WgXcQ',
+    );
+    const ytSearchParsed = parseYoutubeSearchResponse(
+      {
+        contents: {
+          twoColumnSearchResultsRenderer: {
+            primaryContents: {
+              sectionListRenderer: {
+                contents: [
+                  {
+                    itemSectionRenderer: {
+                      contents: [
+                        {
+                          lockupViewModel: {
+                            contentType: 'LOCKUP_CONTENT_TYPE_PLAYLIST',
+                            contentId: 'PL123456789',
+                            metadata: { lockupMetadataViewModel: { title: { content: 'Playlist' } } },
+                          },
+                        },
+                        {
+                          lockupViewModel: {
+                            contentType: 'LOCKUP_CONTENT_TYPE_VIDEO',
+                            contentId: 'dQw4w9WgXcQ',
+                            metadata: { lockupMetadataViewModel: { title: { content: 'Real Video' } } },
+                          },
+                        },
+                      ],
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        },
+      },
+      'test',
+    );
+    expect(ytSearchParsed.videos.map((v) => v.videoId)).toEqual(['dQw4w9WgXcQ']);
+    await expect(
+      youtubeSearchCommentsActorDefinition.mcpTools[0]!.handler({
+        args: { queryOrVideoUrl: 'not a valid video url', mode: 'comments', maxResults: 5, country: 'US', language: 'en' },
+        http: httpMock({}),
+        billing: new BillingGuard({ actorName: 'yts', events: youtubeSearchCommentsActorDefinition.events, simulationMode: true }),
+        log,
+        requestHeaders: {},
+      }),
+    ).rejects.toThrow(/mode="comments"/);
+
+    // 7. YouTube Transcript zh-CN -> zh-Hans matching, <br/> spacing, single-pass entities, and budget wave sizing
+    const chosenTrack = selectBestCaptionTrack(
+      [
+        { baseUrl: 'https://example.com/hant', languageCode: 'zh-Hant' },
+        { baseUrl: 'https://example.com/hans', languageCode: 'zh-Hans' },
+      ],
+      'zh-CN',
+      true,
+    );
+    expect(chosenTrack?.languageCode).toBe('zh-Hans');
+    expect(decodeXmlEntities('Tom &amp;#39;n&nbsp;Jerry &#38;amp; Co')).toBe("Tom 'n Jerry &amp; Co");
+    expect(parseTimedTextPayload('<timedtext><body><p t="0" d="1000">Hello<br/>world</p></body></timedtext>')[0]?.text).toBe(
+      'Hello world',
+    );
+
+    const transcriptPlayerCalls = vi.fn(async () => ({
+      statusCode: 200,
+      rawBytes: 500,
+      data: {
+        playabilityStatus: { status: 'OK' },
+        videoDetails: { videoId: 'dQw4w9WgXcQ', title: 'Test Video', author: 'Author', lengthSeconds: '60' },
+        captions: {
+          playerCaptionsTracklistRenderer: {
+            captionTracks: [{ baseUrl: 'https://www.youtube.com/api/timedtext?v=dQw4w9WgXcQ', languageCode: 'en' }],
+          },
+        },
+      },
+    }));
+    const transcriptRequestCalls = vi.fn(async () => ({
+      statusCode: 200,
+      rawBytes: 200,
+      text: '<timedtext><body><p t="0" d="1000">Subtitles</p></body></timedtext>',
+    }));
+    await youtubeTranscriptActorDefinition.runBatch({
+      input: YoutubeTranscriptInputSchema.parse({
+        videoUrls: ['dQw4w9WgXcQ', 'jNQXAC9IVRw', '3JZ_D3ELwOQ'],
+        maxTotalChargeUsd: 0.0025,
+      }),
+      http: httpMock({ postJson: transcriptPlayerCalls, request: transcriptRequestCalls }),
+      billing: new BillingGuard({
+        actorName: 'youtube-transcript-extractor',
+        events: youtubeTranscriptActorDefinition.events,
+        simulationMode: true,
+        maxTotalChargeUsd: 0.0025,
+        pushDataAdapter: async () => {},
+      }),
+      log,
+      isAborting: () => false,
+    });
+    expect(transcriptPlayerCalls).toHaveBeenCalledTimes(1);
+  });
+
+  it('hardens App Store, ATS, Email Verifier, LinkedIn Ads, Shopify, Website Contacts, and Markdown RAG edge cases', async () => {
+    // 1. Apple App Store ID isolation & MZStore soft-error RSS fallback
+    expect(extractAppStoreId('id389801252')).toBe('389801252');
+    expect(extractAppStoreId('https://example.com/item?id=389801252')).toBeNull();
+    expect(extractAppStoreId('https://apps.apple.com/us/developer/meta-platforms-inc/id284882218')).toBeNull();
+    const appStoreGetJson = vi.fn(async (url: string) => {
+      if (url.includes('MZStore.woa')) return { statusCode: 200, data: {} };
+      return {
+        statusCode: 200,
+        data: {
+          feed: {
+            entry: [
+              {
+                id: { label: 'rev-1' },
+                'im:rating': { label: '5' },
+                title: { label: 'Smooth app' },
+                content: { label: 'Zero crashes and no bugs at all!' },
+                author: { name: { label: 'Alice' } },
+              },
+            ],
+          },
+        },
+      };
+    });
+    const appReviews = await fetchAppStoreReviews(httpMock({ getJson: appStoreGetJson }), {
+      appId: '389801252',
+      country: 'us',
+      maxReviews: 5,
+    });
+    expect(appReviews).toHaveLength(1);
+    expect(appReviews[0]?.painPointTags).toEqual([]);
+
+    // 2. ATS EU board routing, recursive Greenhouse departments, and explicit HTTP 404 error vs empty 200 board
+    expect(parseAtsBoardTarget('jobs.eu.lever.co/spotify')).toEqual({
+      provider: 'lever',
+      slug: 'spotify',
+      region: 'eu',
+    });
+    await expect(
+      scrapeAtsCompanyJobs(
+        httpMock({ getJson: vi.fn(async () => ({ statusCode: 404, data: {} })) }),
+        { boardTarget: 'lever:missing-co', maxJobs: 5 },
+      ),
+    ).rejects.toThrow(/HTTP 404/);
+    await expect(
+      scrapeAtsCompanyJobs(
+        httpMock({ getJson: vi.fn(async () => ({ statusCode: 200, data: [] })) }),
+        { boardTarget: 'lever:empty-co', maxJobs: 5 },
+      ),
+    ).resolves.toEqual([]);
+
+    // 3. Email Verifier npm package rejection, mailto wrapper normalization, sinkhole MX & multi-chunk SPF TXT
+    expect(parseBulkEmailsText('deps: react@18.2.0, Contact <mailto:jan@apify.com>')).toEqual(['jan@apify.com']);
+    const sinkholeMx = vi.fn(async () => ({
+      statusCode: 200,
+      data: { Status: 0, Answer: [{ type: 15, data: '0 localhost.' }] },
+    }));
+    expect((await verifySingleEmail(httpMock({ getJson: sinkholeMx }), 'user@sinkhole.example', { checkSpfDmarc: false, dnsCache: new Map() })).status).toBe(
+      'invalid',
+    );
+    const chunkedTxtDoh = vi.fn(async (_url: string, { searchParams }: any) => ({
+      statusCode: 200,
+      data:
+        searchParams.type === 'MX'
+          ? { Status: 0, Answer: [{ type: 15, data: '10 aspmx.l.google.com.' }] }
+          : { Status: 0, Answer: [{ type: 16, data: '"v=spf1 " "include:_spf.google.com ~all"' }, { type: 16, data: '"v=DMARC1; " "p=reject"' }] },
+    }));
+    expect(
+      await verifySingleEmail(httpMock({ getJson: chunkedTxtDoh }), 'Contact <mailto:cto@acme.io?subject=Hi>', {
+        checkSpfDmarc: true,
+        dnsCache: new Map(),
+      }),
+    ).toMatchObject({ email: 'cto@acme.io', status: 'valid', hasSpf: true, hasDmarc: true });
+
+    // 4. LinkedIn redirector unwrapping & impressionsRange boundary regex
+    const liHtml = `
+      <ul><li class="search-result-item">
+        <a class="font-bold" aria-label="View organization page for Acme" href="https://www.linkedin.com/company/acme">Acme</a>
+        <a data-tracking-control-name="ad_library_ad_preview_cta" href="https://www.linkedin.com/redir/redirect?url=https%3A%2F%2Facme.com%2Fdemo&amp;trk=1">Learn More</a>
+        <a href="/ad-library/detail/555666">Details</a>
+      </li></ul>
+    `;
+    const liSearch = parseLinkedInAdSearchHtml(liHtml, { query: 'Acme', queryType: 'advertiser' });
+    expect(liSearch.ads[0]?.landingUrl).toBe('https://acme.com/demo');
+    const liEnriched = enrichAdFromDetailHtml(
+      liSearch.ads[0]!,
+      '<div>Paid for by Acme Inc. About the ad Single Image Ad Total impressions &lt; 1,000 More details</div>',
+    );
+    expect(liEnriched.impressionsRange).toBe('< 1,000');
+
+    // 5. Shopify multi-locale collection extraction, protocol-relative image normalization & scheme guard
+    expect(normalizeStoreOrigin('javascript:alert(1)')).toBeNull();
+    expect(normalizeStoreOrigin('https://www.gymshark.com/en-us/collections/mens-shorts')).toMatchObject({
+      domain: 'gymshark.com',
+      collectionHandle: 'mens-shorts',
+    });
+    expect(
+      normalizeShopifyProduct(
+        { id: 9, title: 'Tee', handle: 'café-tee', image: { src: '//cdn.shopify.com/s/files/1/tee.jpg' }, variants: [] },
+        'https://shop.example',
+        'shop.example',
+      ),
+    ).toMatchObject({
+      primaryImageUrl: 'https://cdn.shopify.com/s/files/1/tee.jpg',
+      imageCount: 1,
+      productUrl: 'https://shop.example/products/caf%C3%A9-tee',
+    });
+
+    // 6. Website Contacts comment/Sentry email filtering, /contact#form discovery, apostrophe meta & on-domain primaryEmail ranking
+    expect(extractEmailsFromHtml('<!-- legacy@acme.io --> key@o123.ingest.sentry.io partner@other.org hello@acme.io')).toEqual([
+      'partner@other.org',
+      'hello@acme.io',
+    ]);
+    const contactPages: Record<string, string> = {
+      'https://acme.io/': '<html><head><title>Acme</title><meta name="description" content="World\'s best tools"></head><body><p>Reach partner@other.org</p><a href="/contact#form">Contact</a></body></html>',
+      'https://acme.io/contact': '<html><body><p>Email team@acme.io</p></body></html>',
+    };
+    const contactReq = vi.fn(async ({ url }: { url: string }) => ({
+      statusCode: 200,
+      url,
+      headers: { 'content-type': 'text/html' },
+      text: contactPages[url] ?? '',
+    }));
+    const enrichedDomain = await extractContactsForDomain(httpMock({ request: contactReq }), {
+      urlOrDomain: 'https://acme.io',
+      maxPagesPerDomain: 2,
+    });
+    expect(enrichedDomain).toMatchObject({
+      metaDescription: "World's best tools",
+      primaryEmail: 'team@acme.io',
+      pagesCrawled: 2,
+    });
+
+    // 7. Website Markdown RAG fragment links, self-anchors & post-redirect deduplication
+    const mdFrag = htmlToCleanMarkdown(
+      '<main><p>Read <a href="/docs/api#auth">Auth</a> or jump <a href="#top">Top</a>.</p></main>',
+      'https://example.com',
+      true,
+    ).markdown;
+    expect(mdFrag).toContain('[Auth](https://example.com/docs/api#auth)');
+    expect(mdFrag).toContain('or jump Top.');
+
+    const pushedMarkdownUrls: string[] = [];
+    const mdRedirectReq = vi.fn(async () => ({
+      statusCode: 200,
+      url: 'https://docs.example.com/canonical-guide',
+      headers: { 'content-type': 'text/html' },
+      text: '<html><head><link href="/canonical-guide" rel="canonical"><title>Guide</title></head><body><main><p>' + 'Clean documentation content for RAG pipelines. '.repeat(5) + '</p></main></body></html>',
+    }));
+    await websiteMarkdownRagActorDefinition.runBatch({
+      input: WebsiteMarkdownInputSchema.parse({
+        urls: ['https://docs.example.com/old-guide', 'https://docs.example.com/canonical-guide'],
+      }),
+      http: httpMock({ request: mdRedirectReq }),
+      billing: new BillingGuard({
+        actorName: 'website-markdown-rag-scraper',
+        events: websiteMarkdownRagActorDefinition.events,
+        simulationMode: true,
+        pushDataAdapter: async (item: any) => { pushedMarkdownUrls.push(item.url); },
+      }),
+      log,
+      isAborting: () => false,
+    });
+    expect(pushedMarkdownUrls).toEqual(['https://docs.example.com/canonical-guide']);
   });
 });

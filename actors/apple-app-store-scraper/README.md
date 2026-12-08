@@ -48,7 +48,7 @@ Click **Start** right away using the pre-filled sample (`id389801252`), or confi
 {
   "recordType": "review",
   "appId": "389801252",
-  "country": "us",
+  "country": "US",
   "reviewId": "11984510293",
   "author": "alex_ios_user",
   "rating": 2,
@@ -110,4 +110,4 @@ Add this Actor directly to **Claude Desktop**, **Cursor**, **Windsurf**, or **n8
 - **How does `onlyWithPainPoints` save money?**
   Generic reviews without actionable complaints are filtered out **before** billing, so you only pay for reviews tagged with bugs, pricing friction, UX complaints, or feature requests.
 - **Can I combine ASO keyword search with deep review mining?**
-  Yes. Supply `searchTerms` alongside `includeReviews: true` to discover ranking apps and pull their customer reviews in one run.
+  Yes. Supply targeted `appIdsOrUrls` (with `includeReviews: true`) alongside `searchTerms` to mine customer reviews for specific apps and discover ASO keyword rankings in one run.

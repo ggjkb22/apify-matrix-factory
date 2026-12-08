@@ -57,10 +57,10 @@ export function parseRadarFilters(scan: string, minUsers: string, freshness: str
   const scanTotal = Number(scan);
   const minUsers30Days = Number(minUsers);
   const minFreshness = Number(freshness);
-  if (!scan.trim() || !Number.isSafeInteger(scanTotal) || scanTotal < 1 ||
+  if (!scan.trim() || !Number.isSafeInteger(scanTotal) || scanTotal < 1 || scanTotal > 10_000 ||
       !minUsers.trim() || !Number.isSafeInteger(minUsers30Days) || minUsers30Days < 0 ||
       !freshness.trim() || !Number.isFinite(minFreshness) || minFreshness < 0 || minFreshness > 1) {
-    throw new Error('scan 必须为正整数，min-users 为非负整数，min-freshness 取值为 0 至 1');
+    throw new Error('scan 必须为 1 至 10000 的正整数，min-users 为非负整数，min-freshness 取值为 0 至 1');
   }
   return { scanTotal, minUsers30Days, minFreshness };
 }
@@ -125,8 +125,10 @@ const PLATFORM_DICT: Array<[RegExp, string, 'easy' | 'hard' | 'normal']> = [
   [/linkedin/i, 'LinkedIn 领英职场', 'hard'],
   [/threads/i, 'Threads 社媒', 'hard'],
   [/twitter|tweet|\bx\.com\b/i, 'X (推特)', 'hard'],
-  [/trustpilot/i, 'Trustpilot 企业口碑点评', 'normal'],
+  [/trustpilot/i, 'Trustpilot 企业口碑点评', 'hard'],
   [/greenhouse|lever|ashby/i, '科技大厂 ATS 招聘板', 'easy'],
+  [/email\s*verif|email\s*valid|\bdmarc\b|\bspf\b/i, '批量邮箱真伪验证', 'easy'],
+  [/markdown|\brag\b|sitemap/i, '网页与 Sitemap 提取', 'easy'],
   [/shopify/i, 'Shopify 独立站', 'easy'],
   [/aliexpress/i, '速卖通跨境商品', 'normal'],
   [/amazon/i, '亚马逊电商', 'normal'],
@@ -147,6 +149,8 @@ const PLATFORM_DICT: Array<[RegExp, string, 'easy' | 'hard' | 'normal']> = [
 
 const CAPABILITY_DICT: Array<[RegExp, string]> = [
   [/transcript|subtitle|caption|script/i, '口播字幕提取'],
+  [/markdown|\brag\b|sitemap/i, '纯净 Markdown 与 RAG 提取'],
+  [/verif|valid|deliverab|\bmx\b/i, '真伪校验与送达率检测'],
   [/ads?\s*library|transparen|creative/i, '竞品广告素材采集'],
   [/search|monitor/i, '关键词搜索监控'],
   [/comment/i, '评论抓取'],
@@ -213,15 +217,21 @@ export function formatPricingSummaryZh(pricing?: StorePricingInfo): string {
     }
     const tiers = ev.eventTieredPricingUsd ?? {};
     const freeTier = tiers.FREE?.tieredEventPriceUsd;
-    const goldTier =
+    const lowestTier =
+      tiers.DIAMOND?.tieredEventPriceUsd ??
+      tiers.PLATINUM?.tieredEventPriceUsd ??
       tiers.GOLD?.tieredEventPriceUsd ??
       tiers.SILVER?.tieredEventPriceUsd ??
-      tiers.PLATINUM?.tieredEventPriceUsd;
-    if (typeof freeTier === 'number' && typeof goldTier === 'number' && freeTier !== goldTier) {
-      return `阶梯按条：每千条 $${(freeTier * 1000).toFixed(2)} ~ $${(goldTier * 1000).toFixed(2)}`;
+      tiers.BRONZE?.tieredEventPriceUsd;
+    if (typeof freeTier === 'number' && typeof lowestTier === 'number' && freeTier !== lowestTier) {
+      return `阶梯按条：每千条 $${(freeTier * 1000).toFixed(2)} ~ $${(lowestTier * 1000).toFixed(2)}`;
     }
     if (typeof freeTier === 'number') {
       return `按条收费：每千条 $${(freeTier * 1000).toFixed(2)}`;
+    }
+    const firstTier = Object.values(tiers)[0]?.tieredEventPriceUsd;
+    if (typeof firstTier === 'number') {
+      return `按条收费：每千条 $${(firstTier * 1000).toFixed(2)}`;
     }
     return '按条阶梯收费';
   }
@@ -252,12 +262,14 @@ export function formatPricingSummary(pricing?: StorePricingInfo): string {
       }
       const tiers = ev.eventTieredPricingUsd ?? {};
       const freeTier = tiers.FREE?.tieredEventPriceUsd;
-      const goldTier =
+      const lowestTier =
+        tiers.DIAMOND?.tieredEventPriceUsd ??
+        tiers.PLATINUM?.tieredEventPriceUsd ??
         tiers.GOLD?.tieredEventPriceUsd ??
         tiers.SILVER?.tieredEventPriceUsd ??
-        tiers.PLATINUM?.tieredEventPriceUsd;
-      if (typeof freeTier === 'number' && typeof goldTier === 'number' && freeTier !== goldTier) {
-        return `${eventKey}: $${freeTier}~$${goldTier} ($${(freeTier * 1000).toFixed(2)}->$${(goldTier * 1000).toFixed(2)}/1k)`;
+        tiers.BRONZE?.tieredEventPriceUsd;
+      if (typeof freeTier === 'number' && typeof lowestTier === 'number' && freeTier !== lowestTier) {
+        return `${eventKey}: $${freeTier}~$${lowestTier} ($${(freeTier * 1000).toFixed(2)}->$${(lowestTier * 1000).toFixed(2)}/1k)`;
       }
       if (typeof freeTier === 'number') {
         return `${eventKey}: $${freeTier} ($${(freeTier * 1000).toFixed(2)}/1k)`;
@@ -285,9 +297,10 @@ export function formatPricingSummary(pricing?: StorePricingInfo): string {
 }
 
 function rankedResultEvents(events: Record<string, StoreChargeEvent>) {
-  return Object.entries(events)
-    .filter(([name, event]) => name !== 'apify-actor-start' && !event.isOneTimeEvent)
-    .sort(([, a], [, b]) => Number(Boolean(b.isPrimaryEvent)) - Number(Boolean(a.isPrimaryEvent)));
+  const nonStart = Object.entries(events).filter(([name]) => name !== 'apify-actor-start');
+  const recurring = nonStart.filter(([, event]) => !event.isOneTimeEvent);
+  const pool = recurring.length > 0 ? recurring : nonStart;
+  return pool.sort(([, a], [, b]) => Number(Boolean(b.isPrimaryEvent)) - Number(Boolean(a.isPrimaryEvent)));
 }
 
 function uniqueActors(items: StoreActorItem[]): StoreActorItem[] {
@@ -324,7 +337,7 @@ export function filterBreakoutActors(
 
     if (users30d < minUsers30Days || totalUsers <= 0) continue;
 
-    const freshness = users30d / totalUsers;
+    const freshness = Math.min(1, users30d / totalUsers);
     if (freshness < minFreshness) continue;
 
     // Unique active users over overlapping windows; this ratio measures concentration, not growth.
@@ -399,12 +412,11 @@ export function analyzeNicheDemand(
   totalMatchingActors: number,
 ): NicheAnalysisResult {
   const TLD_STOPWORDS = new Set(['com', 'org', 'net', 'io', 'co', 'dev', 'www', 'http', 'https']);
-  const rawTokens = [...new Set(keyword
+  const SINGLE_CHAR_ALLOW = new Set(['x']);
+  const tokens = [...new Set(keyword
     .toLowerCase()
     .split(/[^a-z0-9]+/)
-    .filter((t) => t.length >= 2))];
-  const filteredTokens = rawTokens.filter((t) => !TLD_STOPWORDS.has(t));
-  const tokens = filteredTokens.length > 0 ? filteredTokens : rawTokens;
+    .filter((t) => (t.length >= 2 && !TLD_STOPWORDS.has(t)) || SINGLE_CHAR_ALLOW.has(t)))];
 
   // Filter out unrelated Apify Store fuzzy OR-fallback noise when searching multi-token phrases
   const relevantItems =
@@ -412,7 +424,7 @@ export function analyzeNicheDemand(
       ? uniqueActors(items).filter((item) => {
           const hay = `${item.name} ${item.title} ${item.description ?? ''}`.toLowerCase();
           const words = hay.split(/[^a-z0-9]+/);
-          const matched = tokens.filter((t) => t.length === 2 ? words.includes(t) : hay.includes(t)).length;
+          const matched = tokens.filter((t) => t.length <= 2 ? words.includes(t) : hay.includes(t)).length;
           return matched >= Math.min(2, tokens.length);
         })
       : uniqueActors(items);
@@ -456,7 +468,7 @@ export function analyzeNicheDemand(
         zhSummary: summarizeActorInChinese(fullName, item.title).zhSummary,
         users30d,
         users7d: item.stats?.totalUsers7Days ?? 0,
-        freshnessPct: totalUsers > 0 ? Math.round((users30d / totalUsers) * 1000) / 10 : 0,
+        freshnessPct: totalUsers > 0 ? Math.min(100, Math.round((users30d / totalUsers) * 1000) / 10) : 0,
         rating:
           typeof item.stats?.actorReviewRating === 'number'
             ? Math.round(item.stats.actorReviewRating * 100) / 100
@@ -499,7 +511,8 @@ export function analyzeCreatorPortfolio(
   username: string,
   items: StoreActorItem[],
 ): CreatorPortfolioAnalysis {
-  items = uniqueActors(items.filter((item) => item.username.toLowerCase() === username.trim().toLowerCase()));
+  const normalizedUsername = username.trim().replace(/^@+/, '').trim();
+  items = uniqueActors(items.filter((item) => item.username.toLowerCase() === normalizedUsername.toLowerCase()));
   const totalActors = items.length;
   let totalUsers30d = 0;
   let totalUsers7d = 0;
@@ -528,7 +541,7 @@ export function analyzeCreatorPortfolio(
   );
 
   return {
-    username,
+    username: normalizedUsername,
     totalActors,
     totalUsers30d,
     totalUsers7d,
@@ -550,7 +563,7 @@ export function analyzeCreatorPortfolio(
         users30d: u30,
         users7d: item.stats?.totalUsers7Days ?? 0,
         totalRuns: item.stats?.totalRuns ?? 0,
-        freshnessPct: uTotal > 0 ? Math.round((u30 / uTotal) * 1000) / 10 : 0,
+        freshnessPct: uTotal > 0 ? Math.min(100, Math.round((u30 / uTotal) * 1000) / 10) : 0,
         rating:
           typeof item.stats?.actorReviewRating === 'number'
             ? Math.round(item.stats.actorReviewRating * 100) / 100

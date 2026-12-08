@@ -138,9 +138,13 @@ export function extractYoutubeVideoId(rawInput: string): {
   }
 
   try {
-    const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    const withProto = /^https?:\/\//i.test(trimmed)
+      ? trimmed
+      : trimmed.startsWith('//')
+        ? `https:${trimmed}`
+        : `https://${trimmed}`;
     const u = new URL(withProto);
-    const host = u.hostname.replace(/^www\./i, '').replace(/^m\./i, '').toLowerCase();
+    const host = u.hostname.replace(/^(?:www\.|m\.|gaming\.)/i, '').toLowerCase();
 
     if (host === 'youtu.be') {
       const id = u.pathname.split('/').filter(Boolean)[0] ?? '';
@@ -157,6 +161,16 @@ export function extractYoutubeVideoId(rawInput: string): {
 
       const pathParts = u.pathname.split('/').filter(Boolean);
       const prefix = pathParts[0]?.toLowerCase();
+      if (prefix === 'attribution_link') {
+        const inner = u.searchParams.get('u');
+        if (inner) {
+          const innerUrl = new URL(inner, 'https://www.youtube.com');
+          const innerV = innerUrl.searchParams.get('v');
+          if (innerV && /^[A-Za-z0-9_-]{11}$/.test(innerV)) {
+            return { videoId: innerV, isShorts: false };
+          }
+        }
+      }
       const candidate = pathParts[1] ?? '';
       if (
         (prefix === 'shorts' || prefix === 'embed' || prefix === 'live' || prefix === 'v') &&
@@ -170,19 +184,31 @@ export function extractYoutubeVideoId(rawInput: string): {
   return { videoId: null, isShorts: false };
 }
 
+const XML_NAMED_ENTITIES: Record<string, string> = {
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  amp: '&',
+  nbsp: ' ',
+};
+
 export function decodeXmlEntities(str: string): string {
   return str
     .replace(/&amp;(#(?:x[0-9a-f]+|\d+);|quot;|apos;)/gi, '&$1')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;|&apos;/g, "'")
-    .replace(/&#(?:x([0-9a-f]+)|(\d+));/gi, (_, hex: string, decimal: string) => {
-      const code = hex ? parseInt(hex, 16) : Number(decimal);
-      return code > 0 && code <= 0x10ffff && (code < 0xd800 || code > 0xdfff)
-        ? String.fromCodePoint(code) : '\uFFFD';
-    })
-    .replace(/&amp;/g, '&');
+    .replace(/&(?:#x([0-9a-fA-F]+)|#(\d+)|([a-zA-Z]+));/g, (full, hex?: string, decimal?: string, named?: string) => {
+      if (hex !== undefined || decimal !== undefined) {
+        const code = hex !== undefined ? parseInt(hex, 16) : Number(decimal);
+        return code > 0 && code <= 0x10ffff && (code < 0xd800 || code > 0xdfff)
+          ? String.fromCodePoint(code)
+          : '\uFFFD';
+      }
+      if (named) {
+        const mapped = XML_NAMED_ENTITIES[named.toLowerCase()];
+        if (mapped !== undefined) return mapped;
+      }
+      return full;
+    });
 }
 
 export function formatTimestampMs(ms: number): string {
@@ -204,6 +230,13 @@ function getTrackDisplayName(track: RawCaptionTrack): string {
   ).trim();
 }
 
+function normalizeLangTag(tag: string): string {
+  const clean = tag.trim().replace(/_/g, '-').toLowerCase();
+  if (clean === 'zh-cn' || clean === 'zh-sg') return 'zh-hans';
+  if (clean === 'zh-tw' || clean === 'zh-hk') return 'zh-hant';
+  return clean;
+}
+
 /**
  * Selects the optimal caption track prioritizing human-curated subtitles over ASR auto-captions.
  */
@@ -214,28 +247,32 @@ export function selectBestCaptionTrack(
 ): RawCaptionTrack | null {
   if (!Array.isArray(tracks) || tracks.length === 0) return null;
 
-  const target = preferredLanguage.trim().toLowerCase();
+  const rawTarget = preferredLanguage.trim().replace(/_/g, '-').toLowerCase();
+  const target = normalizeLangTag(rawTarget);
   const baseLang = target.split('-')[0]!;
 
   if (target && target !== 'auto') {
+    const matchesExact = (code: string) => {
+      const lower = code.replace(/_/g, '-').toLowerCase();
+      return lower === rawTarget || normalizeLangTag(lower) === target;
+    };
+
     // 1. Exact language match (manual human track first)
-    const exactManual = tracks.find(
-      (t) => t.languageCode.toLowerCase() === target && t.kind !== 'asr',
-    );
+    const exactManual = tracks.find((t) => matchesExact(t.languageCode) && t.kind !== 'asr');
     if (exactManual) return exactManual;
 
     // 2. Exact language match (ASR auto-generated)
-    const exactAsr = tracks.find((t) => t.languageCode.toLowerCase() === target);
+    const exactAsr = tracks.find((t) => matchesExact(t.languageCode));
     if (exactAsr) return exactAsr;
 
     // 3. Base language prefix match (e.g., en-US / en-GB for "en", zh-Hans / zh-CN for "zh")
     const prefixManual = tracks.find(
-      (t) => t.languageCode.toLowerCase().split('-')[0] === baseLang && t.kind !== 'asr',
+      (t) => t.languageCode.replace(/_/g, '-').toLowerCase().split('-')[0] === baseLang && t.kind !== 'asr',
     );
     if (prefixManual) return prefixManual;
 
     const prefixAsr = tracks.find(
-      (t) => t.languageCode.toLowerCase().split('-')[0] === baseLang,
+      (t) => t.languageCode.replace(/_/g, '-').toLowerCase().split('-')[0] === baseLang,
     );
     if (prefixAsr) return prefixAsr;
 
@@ -295,9 +332,13 @@ export function parseTimedTextPayload(rawPayload: string): TranscriptSegment[] {
   while ((match = pTagRegex.exec(trimmed)) !== null) {
     const attrs = match[1] ?? '';
     const innerHtml = match[2] ?? '';
-    const tMatch = attrs.match(/\bt="(\d+)"/);
-    const dMatch = attrs.match(/\bd="(\d+)"/);
-    const stripped = decodeXmlEntities(innerHtml.replace(/<[^>]+>/g, '')).replace(/\s+/g, ' ').trim();
+    const tMatch = attrs.match(/\bt=["'](\d+)["']/);
+    const dMatch = attrs.match(/\bd=["'](\d+)["']/);
+    const stripped = decodeXmlEntities(
+      innerHtml.replace(/<br\s*\/?>/gi, ' ').replace(/<[^>]+>/g, ''),
+    )
+      .replace(/\s+/g, ' ')
+      .trim();
     if (!stripped) continue;
 
     const startMs = tMatch?.[1] ? parseInt(tMatch[1], 10) : 0;
@@ -320,9 +361,13 @@ export function parseTimedTextPayload(rawPayload: string): TranscriptSegment[] {
   while ((match = textTagRegex.exec(trimmed)) !== null) {
     const attrs = match[1] ?? '';
     const inner = match[2] ?? '';
-    const startSec = parseFloat(attrs.match(/\bstart="([\d.]+)"/)?.[1] ?? '0');
-    const durSec = parseFloat(attrs.match(/\bdur="([\d.]+)"/)?.[1] ?? '0');
-    const stripped = decodeXmlEntities(inner.replace(/<[^>]+>/g, '')).replace(/\s+/g, ' ').trim();
+    const startSec = parseFloat(attrs.match(/\bstart=["']([\d.]+)["']/)?.[1] ?? '0');
+    const durSec = parseFloat(attrs.match(/\bdur=["']([\d.]+)["']/)?.[1] ?? '0');
+    const stripped = decodeXmlEntities(
+      inner.replace(/<br\s*\/?>/gi, ' ').replace(/<[^>]+>/g, ''),
+    )
+      .replace(/\s+/g, ' ')
+      .trim();
     if (!stripped) continue;
 
     const startMs = Math.max(0, Math.round(startSec * 1000));
@@ -596,6 +641,17 @@ export async function extractYoutubeTranscriptForInput(
   }
 
   const vd = playerData.videoDetails ?? {};
+  const cleanTitle = String(vd.title ?? '').trim();
+  if (!cleanTitle) {
+    return {
+      ok: false,
+      inputUrlOrId: rawInput,
+      videoId,
+      code: 'PRIVATE_OR_UNAVAILABLE',
+      reason: 'Missing video title metadata',
+      bytesFetchedForVideo: bytesForVideo,
+    };
+  }
   const durationSeconds = Number(vd.lengthSeconds ?? 0);
   const viewCountRaw = vd.viewCount !== undefined ? Number(vd.viewCount) : null;
 
@@ -608,11 +664,14 @@ export async function extractYoutubeTranscriptForInput(
         ? `https://www.youtube.com/shorts/${videoId}`
         : `https://www.youtube.com/watch?v=${videoId}`,
       isShortsInput: isShorts,
-      title: String(vd.title ?? ''),
-      channelName: String(vd.author ?? ''),
-      channelId: typeof vd.channelId === 'string' ? vd.channelId : null,
-      durationSeconds: Number.isFinite(durationSeconds) ? durationSeconds : 0,
-      viewCount: viewCountRaw !== null && Number.isFinite(viewCountRaw) ? viewCountRaw : null,
+      title: cleanTitle,
+      channelName: String(vd.author ?? '').trim(),
+      channelId: typeof vd.channelId === 'string' && vd.channelId.trim() ? vd.channelId.trim() : null,
+      durationSeconds: Number.isFinite(durationSeconds) ? Math.max(0, Math.round(durationSeconds)) : 0,
+      viewCount:
+        viewCountRaw !== null && Number.isFinite(viewCountRaw)
+          ? Math.max(0, Math.round(viewCountRaw))
+          : null,
       languageCode: outputLangCode,
       languageName: outputLangName,
       isAutoGenerated: selectedTrack.kind === 'asr',

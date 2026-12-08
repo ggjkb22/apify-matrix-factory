@@ -56,7 +56,11 @@ async function fetchStorePage(params: Record<string, string | number>): Promise<
       if (res.statusCode !== 200) {
         throw new Error(`HTTP ${res.statusCode}: ${res.body.slice(0, 200)}`);
       }
-      return JSON.parse(res.body) as StoreListResponse;
+      const parsed = JSON.parse(res.body) as StoreListResponse;
+      if (!parsed || typeof parsed !== 'object' || !parsed.data || !Array.isArray(parsed.data.items)) {
+        throw new Error('Malformed Apify Store v2 API response');
+      }
+      return parsed;
     } catch (err) {
       lastError = err;
       if (attempt < 3) {
@@ -214,14 +218,15 @@ async function runNicheCommand(keyword: string, flags: Record<string, string>): 
   console.log('');
 }
 
-async function runCreatorCommand(username: string, flags: Record<string, string>): Promise<void> {
-  if (!username.trim()) {
+async function runCreatorCommand(rawUsername: string, flags: Record<string, string>): Promise<void> {
+  const username = rawUsername.trim().replace(/^@+/, '').trim();
+  if (!username) {
     throw new Error('Usage: npm run radar -- creator <username>');
   }
 
   console.error(`\n🧬 [Apify Market Radar] Dissecting Creator Matrix Portfolio: @${username}...`);
   const firstPage = await fetchStorePage({ username, limit: 100, offset: 0 });
-  const total = firstPage.data.total ?? 0;
+  const total = Math.min(firstPage.data.total ?? 0, 2000);
   const allItems: StoreActorItem[] = [...(firstPage.data.items ?? [])];
 
   if (total > 100) {
@@ -240,7 +245,7 @@ async function runCreatorCommand(username: string, flags: Record<string, string>
 
   // Strict client-side filter in case Store search fuzzy-matches username substring
   const exactOwnerItems = allItems.filter(
-    (x) => x.username.toLowerCase() === username.trim().toLowerCase(),
+    (x) => x.username.toLowerCase() === username.toLowerCase(),
   );
 
   const analysis = analyzeCreatorPortfolio(username, exactOwnerItems);
@@ -293,12 +298,13 @@ async function runCreatorCommand(username: string, flags: Record<string, string>
   console.log('');
 }
 
-function parseCliArgs(argv: string[]): {
+export function parseCliArgs(argv: string[]): {
   command: string;
   positional: string[];
   flags: Record<string, string>;
 } {
   const BOOLEAN_FLAGS = new Set(['json', 'help']);
+  const VALUE_FLAGS = new Set(['scan', 'min-users', 'min-freshness']);
   const positional: string[] = [];
   const flags: Record<string, string> = {};
 
@@ -308,23 +314,34 @@ function parseCliArgs(argv: string[]): {
       flags['help'] = 'true';
       continue;
     }
+    if (arg === '--') {
+      positional.push(...argv.slice(i + 1));
+      break;
+    }
     if (arg.startsWith('--')) {
       const eqIdx = arg.indexOf('=');
-      if (eqIdx > 0) {
-        flags[arg.slice(2, eqIdx)] = arg.slice(eqIdx + 1);
-      } else {
-        const name = arg.slice(2);
-        const next = argv[i + 1];
-        if (!BOOLEAN_FLAGS.has(name) && next && !next.startsWith('-')) {
-          flags[name] = next;
-          i += 1;
-        } else {
-          flags[name] = 'true';
-        }
+      const name = eqIdx > 0 ? arg.slice(2, eqIdx) : arg.slice(2);
+      if (!BOOLEAN_FLAGS.has(name) && !VALUE_FLAGS.has(name)) {
+        throw new Error(`Unknown radar option "--${name}". Run with --help for supported flags.`);
       }
-    } else {
-      positional.push(arg);
+      if (eqIdx > 0) {
+        flags[name] = arg.slice(eqIdx + 1);
+      } else if (BOOLEAN_FLAGS.has(name)) {
+        flags[name] = 'true';
+      } else {
+        const next = argv[i + 1];
+        if (next === undefined || (next.startsWith('--') && !/^-\d/.test(next))) {
+          throw new Error(`Missing value for option "--${name}".`);
+        }
+        flags[name] = next;
+        i += 1;
+      }
+      continue;
     }
+    if (arg.startsWith('-') && arg.length > 1) {
+      throw new Error(`Unknown radar flag "${arg}". Run with --help for supported flags.`);
+    }
+    positional.push(arg);
   }
 
   return {

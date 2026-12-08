@@ -1,16 +1,5 @@
-// ../../packages/actor-core/dist/index.js
+// ../../packages/actor-core/src/billing-guard.ts
 import { Actor, log as crawleeLog } from "apify";
-import http from "http";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { Actor as Actor3, log as crawleeLog3 } from "apify";
-import { Actor as Actor2, log as crawleeLog2 } from "apify";
-import { gotScraping as gotScraping2 } from "got-scraping";
-import { isIP as isIP2 } from "net";
-import { setTimeout as delay } from "timers/promises";
-import { gotScraping } from "got-scraping";
-import { lookup } from "dns/promises";
-import { BlockList, isIP } from "net";
 var ANTI_BOT_OR_ERROR_PATTERNS = [
   /attention required!\s*\|\s*cloudflare/i,
   /just a moment\.{3}/i,
@@ -26,7 +15,9 @@ var ANTI_BOT_OR_ERROR_PATTERNS = [
 ];
 function isEmptyValue(val) {
   if (val === null || val === void 0) return true;
+  if (typeof val === "number") return Number.isNaN(val);
   if (typeof val === "string") return val.trim().length === 0;
+  if (val instanceof Date) return Number.isNaN(val.getTime());
   if (Array.isArray(val)) return val.length === 0;
   if (typeof val === "object") return Object.keys(val).length === 0;
   return false;
@@ -53,7 +44,7 @@ function runBaselineSanityCheck(item, requiredFields) {
   for (const field of ["pageTitle", "html", "rawHtml", "errorMessage", "blockReason"]) {
     const val = record[field];
     if (typeof val === "string" && val.length > 0) {
-      const trimmedVal = val.trim();
+      const trimmedVal = field === "pageTitle" ? val.replace(/\s+/g, " ").trim() : val.trim();
       for (const pattern of ANTI_BOT_OR_ERROR_PATTERNS) {
         const matched = field === "pageTitle" ? trimmedVal.search(pattern) === 0 : pattern.test(trimmedVal);
         if (matched) {
@@ -85,6 +76,15 @@ function normalizeValidatorResult(res) {
   }
   return res.valid ? { valid: true } : { valid: false, reason: res.reason || "Custom sanity validation failed" };
 }
+function normalizeNonnegativeCap(val) {
+  return typeof val === "number" && Number.isFinite(val) && val >= 0 ? val : void 0;
+}
+var NANO_USD = 1e9;
+var MAX_SAFE_NANO_USD = Math.floor(Number.MAX_SAFE_INTEGER / 2);
+function toSafeNanoUsd(usd) {
+  const scaled = Math.round(usd * NANO_USD);
+  return Number.isSafeInteger(scaled) && Math.abs(scaled) <= MAX_SAFE_NANO_USD ? scaled : void 0;
+}
 function parseNonnegativeEnvNumber(names) {
   for (const name of names) {
     const raw = process.env[name];
@@ -108,6 +108,7 @@ var BillingGuard = class {
   pushDataAdapter;
   getBytesDownloadedFn;
   simulationMode;
+  isMultiTenantCloud;
   grossRevenueEstimated;
   getEstimatedProxyCostUsd;
   exhaustedEvents = /* @__PURE__ */ new Set();
@@ -131,10 +132,12 @@ var BillingGuard = class {
     this.estimatedProxyCostPerGbUsd = options.estimatedProxyCostPerGbUsd ?? 0;
     let platformPpeEnabled = false;
     let usesRunPrices = false;
+    let isMultiTenantCloud = false;
     if (!options.chargeAdapter && Actor.isAtHome() && options.simulationMode !== true) {
       const manager = Actor.getChargingManager();
       const pricing = manager.getPricingInfo();
       platformPpeEnabled = pricing.isPayPerEvent;
+      isMultiTenantCloud = Boolean(manager.isMultiTenant);
       if (platformPpeEnabled) {
         for (const [name, spec] of Object.entries(this.events)) {
           if (!Object.hasOwn(pricing.perEventPrices, name)) {
@@ -151,22 +154,25 @@ var BillingGuard = class {
         usesRunPrices = !manager.isMultiTenant;
       }
     }
+    this.isMultiTenantCloud = isMultiTenantCloud;
     this.grossRevenueEstimated = !usesRunPrices;
     this.simulationMode = options.simulationMode ?? !(options.chargeAdapter || platformPpeEnabled);
+    const optMaxUsd = normalizeNonnegativeCap(options.maxTotalChargeUsd);
     const envMaxUsd = parseNonnegativeEnvNumber([
       "ACTOR_MAX_TOTAL_CHARGE_USD",
       "APIFY_MAX_TOTAL_CHARGE_USD"
     ]);
-    if (options.maxTotalChargeUsd !== void 0 && envMaxUsd !== void 0) {
-      this.maxTotalChargeUsd = Math.min(options.maxTotalChargeUsd, envMaxUsd);
+    if (optMaxUsd !== void 0 && envMaxUsd !== void 0) {
+      this.maxTotalChargeUsd = Math.min(optMaxUsd, envMaxUsd);
     } else {
-      this.maxTotalChargeUsd = options.maxTotalChargeUsd ?? envMaxUsd;
+      this.maxTotalChargeUsd = optMaxUsd ?? envMaxUsd;
     }
+    const optMaxItems = normalizeNonnegativeCap(options.maxPaidDatasetItems);
     const envMaxItems = parseNonnegativeEnvNumber(["ACTOR_MAX_PAID_DATASET_ITEMS"]);
-    if (options.maxPaidDatasetItems !== void 0 && envMaxItems !== void 0) {
-      this.maxPaidDatasetItems = Math.min(options.maxPaidDatasetItems, envMaxItems);
+    if (optMaxItems !== void 0 && envMaxItems !== void 0) {
+      this.maxPaidDatasetItems = Math.min(optMaxItems, envMaxItems);
     } else {
-      this.maxPaidDatasetItems = options.maxPaidDatasetItems ?? envMaxItems;
+      this.maxPaidDatasetItems = optMaxItems ?? envMaxItems;
     }
     for (const [eventName, spec] of Object.entries(this.events)) {
       if (!Number.isFinite(spec.priceUsd) || spec.priceUsd < 0) throw new Error(`Invalid price for "${eventName}"`);
@@ -185,8 +191,52 @@ var BillingGuard = class {
   isBudgetExhausted() {
     return this.budgetExhausted;
   }
+  getSpentNanoUsd() {
+    let totalNano = 0;
+    for (const [eventName, count] of Object.entries(this.chargedCounts)) {
+      if (count <= 0) continue;
+      const spec = this.events[eventName];
+      if (!spec) continue;
+      const priceNano = toSafeNanoUsd(spec.priceUsd);
+      if (priceNano === void 0 || spec.priceUsd > 0 && priceNano === 0) return void 0;
+      const eventNano = count * priceNano;
+      if (!Number.isSafeInteger(eventNano) || totalNano + eventNano > MAX_SAFE_NANO_USD) return void 0;
+      totalNano += eventNano;
+    }
+    return totalNano;
+  }
+  maxAffordableWithinUsdBudget(priceUsd) {
+    if (this.maxTotalChargeUsd === void 0) return Infinity;
+    const capNano = toSafeNanoUsd(this.maxTotalChargeUsd);
+    const spentNano = this.getSpentNanoUsd();
+    const priceNano = toSafeNanoUsd(priceUsd);
+    if (capNano !== void 0 && spentNano !== void 0 && priceNano !== void 0 && (priceUsd === 0 || priceNano > 0)) {
+      const remainingNano = capNano - spentNano;
+      if (remainingNano < 0) return 0;
+      if (priceNano > 0) return Math.floor(remainingNano / priceNano);
+      return capNano === 0 ? 0 : Infinity;
+    }
+    const spentUsd = this.getExactGrossRevenueUsd();
+    const remaining = this.maxTotalChargeUsd - spentUsd;
+    const scaleEps = Math.max(Number.EPSILON, Math.abs(this.maxTotalChargeUsd) * Number.EPSILON * 4);
+    if (remaining < -scaleEps) return 0;
+    if (priceUsd > 0) return Math.max(0, Math.floor((remaining + scaleEps) / priceUsd));
+    return this.maxTotalChargeUsd === 0 ? 0 : Infinity;
+  }
+  getExactGrossRevenueUsd() {
+    const spentNano = this.getSpentNanoUsd();
+    if (spentNano !== void 0) {
+      return spentNano / NANO_USD;
+    }
+    let total = 0;
+    for (const [eventName, count] of Object.entries(this.chargedCounts)) {
+      const spec = this.events[eventName];
+      if (spec) total += count * spec.priceUsd;
+    }
+    return total;
+  }
   estimateMaxAffordableItems(eventName, countsAsDatasetItem = true) {
-    if (!Object.hasOwn(this.events, eventName) || this.exhaustedEvents.has(eventName)) {
+    if (!Object.hasOwn(this.events, eventName) || this.exhaustedEvents.has(eventName) || countsAsDatasetItem && this.budgetExhausted) {
       return 0;
     }
     let cap = Infinity;
@@ -195,13 +245,7 @@ var BillingGuard = class {
     }
     const spec = this.events[eventName];
     if (this.maxTotalChargeUsd !== void 0) {
-      const remaining = this.maxTotalChargeUsd - this.getGrossRevenueUsd();
-      if (remaining < 0) return 0;
-      if (spec.priceUsd > 0) {
-        cap = Math.min(cap, Math.max(0, Math.floor((remaining + Number.EPSILON) / spec.priceUsd)));
-      } else if (this.maxTotalChargeUsd === 0) {
-        return 0;
-      }
+      cap = Math.min(cap, this.maxAffordableWithinUsdBudget(spec.priceUsd));
     }
     if (!this.simulationMode && !this.chargeAdapter) {
       const manager = Actor.getChargingManager();
@@ -212,14 +256,7 @@ var BillingGuard = class {
     return cap;
   }
   getGrossRevenueUsd() {
-    let total = 0;
-    for (const [eventName, count] of Object.entries(this.chargedCounts)) {
-      const spec = this.events[eventName];
-      if (spec) {
-        total += count * spec.priceUsd;
-      }
-    }
-    return Math.round(total * 1e6) / 1e6;
+    return Math.round(this.getExactGrossRevenueUsd() * 1e6) / 1e6;
   }
   sampleMemory() {
     const rssMb = Math.round(process.memoryUsage().rss / (1024 * 1024) * 100) / 100;
@@ -255,8 +292,9 @@ var BillingGuard = class {
     return { valid: true };
   }
   refreshBudget() {
-    const remaining = (this.maxTotalChargeUsd ?? Infinity) - this.getGrossRevenueUsd();
-    this.budgetExhausted = this.maxPaidDatasetItems !== void 0 && this.totalDatasetItemsCharged >= Math.floor(this.maxPaidDatasetItems) || Object.entries(this.events).every(([name, spec]) => this.exhaustedEvents.has(name) || spec.priceUsd > remaining + Number.EPSILON);
+    this.budgetExhausted = this.maxPaidDatasetItems !== void 0 && this.totalDatasetItemsCharged >= Math.floor(this.maxPaidDatasetItems) || Object.keys(this.events).length > 0 && Object.entries(this.events).every(
+      ([name, spec]) => this.exhaustedEvents.has(name) || (spec.priceUsd > 0 ? this.maxAffordableWithinUsdBudget(spec.priceUsd) <= 0 : this.maxTotalChargeUsd !== void 0 && this.maxAffordableWithinUsdBudget(0) <= 0)
+    );
   }
   enqueue(operation) {
     const next = this.pendingCharge.then(operation);
@@ -296,8 +334,9 @@ var BillingGuard = class {
       allowed = Math.min(allowed, Math.floor(this.maxPaidDatasetItems - this.totalDatasetItemsCharged));
     }
     if (this.maxTotalChargeUsd !== void 0 && spec.priceUsd > 0) {
-      const remaining = this.maxTotalChargeUsd - this.getGrossRevenueUsd();
-      allowed = Math.min(allowed, Math.floor((remaining + Number.EPSILON) / spec.priceUsd));
+      allowed = Math.min(allowed, this.maxAffordableWithinUsdBudget(spec.priceUsd));
+    } else if (this.maxTotalChargeUsd === 0 && spec.priceUsd === 0) {
+      allowed = 0;
     }
     if (!this.simulationMode && !this.chargeAdapter) {
       const manager = Actor.getChargingManager();
@@ -311,7 +350,7 @@ var BillingGuard = class {
       return result(0, "BUDGET_LIMIT_REACHED");
     }
     let receipt;
-    if (!this.simulationMode && persist && !this.chargeAdapter && !this.pushDataAdapter) {
+    if (!this.simulationMode && persist && !this.chargeAdapter && !this.pushDataAdapter && !this.isMultiTenantCloud && !this.requestId) {
       const combined = await Actor.pushData(persist, eventName);
       receipt = { ...combined, chargedCount: Math.min(1, combined.chargedCount) };
     } else {
@@ -333,8 +372,10 @@ var BillingGuard = class {
     if (countsAsDatasetItem) this.totalDatasetItemsCharged += actual;
     if (receipt?.eventChargeLimitReached || actual < allowed) {
       this.exhaustedEvents.add(eventName);
-      for (const [name, remaining] of Object.entries(receipt?.chargeableWithinLimit ?? {})) {
-        if (remaining <= 0) this.exhaustedEvents.add(name);
+      if (!this.isMultiTenantCloud) {
+        for (const [name, remaining] of Object.entries(receipt?.chargeableWithinLimit ?? {})) {
+          if (remaining <= 0) this.exhaustedEvents.add(name);
+        }
       }
     }
     this.refreshBudget();
@@ -413,6 +454,23 @@ var BillingGuard = class {
     return r;
   }
 };
+
+// ../../packages/actor-core/src/dual-mode-runner.ts
+import http from "http";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { Actor as Actor3, log as crawleeLog3 } from "apify";
+
+// ../../packages/actor-core/src/http-engine.ts
+import { Actor as Actor2, log as crawleeLog2 } from "apify";
+import { gotScraping as gotScraping2 } from "got-scraping";
+import { isIP as isIP2 } from "net";
+import { setTimeout as delay } from "timers/promises";
+
+// ../../packages/actor-core/src/public-target.ts
+import { gotScraping } from "got-scraping";
+import { lookup } from "dns/promises";
+import { BlockList, isIP } from "net";
 var reserved = new BlockList();
 var reservedV4 = [
   ["0.0.0.0", 8],
@@ -438,49 +496,88 @@ reserved.addSubnet("2002::", 16, "ipv6");
 reserved.addSubnet("3fff::", 20, "ipv6");
 var globalV6 = new BlockList();
 globalV6.addSubnet("2000::", 3, "ipv6");
+var RESERVED_DNS_SUFFIX = /(?:^|\.)(localhost|local|localdomain|internal|intranet|private|lan|home|corp|arpa|invalid|test|example|onion|alt)$/;
 function publicAddress(address) {
   if (isIP(address) === 4) return !reserved.check(address, "ipv4");
   return isIP(address) === 6 && globalV6.check(address, "ipv6") && !reserved.check(address, "ipv6");
 }
+function isValidPublicDnsName(name) {
+  if (!name || name.length > 253 || RESERVED_DNS_SUFFIX.test(name)) return false;
+  const labels = name.split(".");
+  if (labels.length < 2) return false;
+  const tld = labels[labels.length - 1];
+  if (!/^(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})$/i.test(tld)) return false;
+  return labels.every(
+    (label) => label.length >= 1 && label.length <= 63 && /^[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?$/i.test(label)
+  );
+}
 async function resolvePublicDns(host, proxyUrl, resolver, cache) {
   const key = resolver.href + "|" + host;
   const cached = cache?.get(key);
-  if (cached && cached.expiresAt > Date.now()) return cached.addresses;
-  for (const type of [1, 28]) {
-    const data = await gotScraping({
-      url: resolver,
-      searchParams: { name: host, type },
-      headers: { accept: "application/dns-json" },
-      proxyUrl,
-      http2: false,
-      useHeaderGenerator: false,
-      followRedirect: false,
-      https: { rejectUnauthorized: true },
-      retry: { limit: 0 },
-      timeout: { request: 5e3 }
-    }).json();
-    if (data.Status !== 0) break;
-    const addresses = (data.Answer ?? []).filter((record) => record.type === type).map((record) => ({ address: record.data, family: isIP(record.data) }));
-    if (addresses.length) {
-      const ttl = Math.min(60, ...(data.Answer ?? []).map((record) => record.TTL ?? 0));
-      if (cache && ttl > 0 && addresses.every(({ address }) => publicAddress(address))) {
-        if (cache.size >= 128) cache.delete(cache.keys().next().value);
-        cache.set(key, { addresses, expiresAt: Date.now() + ttl * 1e3 });
+  if (cached) {
+    if (cached.expiresAt > Date.now()) return cached.addresses;
+    cache?.delete(key);
+  }
+  const responses = await Promise.all(
+    [1, 28].map(async (type) => {
+      const data = await gotScraping({
+        url: resolver,
+        searchParams: { name: host, type },
+        headers: { accept: "application/dns-json" },
+        proxyUrl,
+        http2: false,
+        useHeaderGenerator: false,
+        followRedirect: false,
+        https: { rejectUnauthorized: true },
+        retry: { limit: 0 },
+        timeout: { request: 5e3 }
+      }).json();
+      return { type, data };
+    })
+  );
+  if (responses.every(({ data }) => data.Status !== 0 && data.Status !== 3)) {
+    throw new Error(`Public DNS resolver returned transient status ${responses[0].data.Status}`);
+  }
+  const addresses = [];
+  const ttls = [];
+  for (const { type, data } of responses) {
+    if (data.Status !== 0) continue;
+    const matched = (data.Answer ?? []).filter((record) => record.type === type);
+    if (matched.length > 0) {
+      for (const record of data.Answer ?? []) {
+        if (typeof record.TTL === "number" && Number.isFinite(record.TTL)) {
+          ttls.push(Math.max(0, record.TTL));
+        }
       }
-      return addresses;
+      for (const record of matched) {
+        addresses.push({ address: record.data, family: isIP(record.data) });
+      }
     }
   }
-  return [];
+  if (addresses.length > 0) {
+    const ttl = ttls.length > 0 ? Math.min(60, ...ttls) : 0;
+    if (cache && ttl > 0 && addresses.every(({ address }) => publicAddress(address))) {
+      if (cache.size >= 128) cache.delete(cache.keys().next().value);
+      cache.set(key, { addresses, expiresAt: Date.now() + ttl * 1e3 });
+    }
+  }
+  return addresses;
 }
 async function pinPublicTarget(origin, localProxyUrl, cache) {
   if (!["https:", "http:"].includes(origin.protocol) || origin.username || origin.password) {
     throw new Error("[TargetGuard] Expected a public HTTP(S) URL without credentials");
   }
+  if (origin.port !== "") {
+    const portNum = Number(origin.port);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      throw new Error("[TargetGuard] Invalid destination port");
+    }
+  }
   const host = origin.hostname.replace(/^\[|\]$/g, "");
   const family = isIP(host);
   const resolverUrl = process.env.ACTOR_PUBLIC_DNS_RESOLVER_URL;
   const name = host.toLowerCase().replace(/\.$/, "");
-  if (!family && (!name.includes(".") || /(?:^|\.)(localhost|local|localdomain|internal|lan|home|corp|arpa|invalid|test|example|onion)$/.test(name))) {
+  if (!family && !isValidPublicDnsName(name)) {
     throw new Error("[TargetGuard] A public DNS name is required");
   }
   let addresses;
@@ -491,7 +588,7 @@ async function pinPublicTarget(origin, localProxyUrl, cache) {
     if (resolver.protocol !== "https:") throw new Error("[TargetGuard] Public DNS resolver must use HTTPS");
     addresses = await resolvePublicDns(name, localProxyUrl, resolver, cache);
   } else {
-    addresses = await lookup(host, { all: true });
+    addresses = await lookup(name, { all: true });
   }
   if (!addresses.length || addresses.some(({ address: address2 }) => !publicAddress(address2))) {
     throw new Error("[TargetGuard] Destination did not resolve exclusively to public IP addresses");
@@ -501,6 +598,8 @@ async function pinPublicTarget(origin, localProxyUrl, cache) {
   pinned.hostname = version === 6 ? `[${address}]` : address;
   return pinned;
 }
+
+// ../../packages/actor-core/src/http-engine.ts
 var BROWSER_PROFILES = [
   {
     os: "windows",
@@ -544,16 +643,25 @@ var AsyncSemaphore = class {
   maxConcurrency;
   active = 0;
   queue = [];
-  async acquire() {
+  async acquire(signal) {
+    signal?.throwIfAborted();
     if (this.active < this.maxConcurrency) {
       this.active += 1;
       return;
     }
-    await new Promise((resolve) => {
-      this.queue.push(() => {
+    await new Promise((resolve, reject) => {
+      const onGrant = () => {
+        signal?.removeEventListener("abort", onAbort);
         this.active += 1;
         resolve();
-      });
+      };
+      const onAbort = () => {
+        const idx = this.queue.indexOf(onGrant);
+        if (idx !== -1) this.queue.splice(idx, 1);
+        reject(signal?.reason ?? new Error("The operation was aborted"));
+      };
+      this.queue.push(onGrant);
+      signal?.addEventListener("abort", onAbort, { once: true });
     });
   }
   release() {
@@ -562,9 +670,64 @@ var AsyncSemaphore = class {
     if (next) next();
   }
 };
-function getEnvProxyUrl() {
-  const raw = process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy || process.env.ALL_PROXY;
+function isBypassedByNoProxy(targetUrl) {
+  const raw = process.env.NO_PROXY || process.env.no_proxy;
+  if (!raw || !raw.trim()) return false;
+  const host = targetUrl.hostname.replace(/^\[|\]$/g, "").toLowerCase().replace(/\.$/, "");
+  const port = targetUrl.port || (targetUrl.protocol === "https:" ? "443" : "80");
+  for (const entry of raw.split(",")) {
+    const token = entry.trim().toLowerCase();
+    if (!token) continue;
+    if (token === "*") return true;
+    let patternHost = token;
+    let patternPort;
+    if (token.startsWith("[")) {
+      const closeIdx = token.indexOf("]");
+      if (closeIdx !== -1) {
+        patternHost = token.slice(1, closeIdx);
+        if (token[closeIdx + 1] === ":") patternPort = token.slice(closeIdx + 2);
+      }
+    } else {
+      const colonIdx = token.lastIndexOf(":");
+      if (colonIdx !== -1 && token.indexOf(":") === colonIdx) {
+        patternHost = token.slice(0, colonIdx);
+        patternPort = token.slice(colonIdx + 1);
+      }
+    }
+    patternHost = patternHost.replace(/\.$/, "");
+    if (patternPort && patternPort !== port) continue;
+    if (patternHost.startsWith(".")) {
+      const suffix = patternHost.slice(1);
+      if (host === suffix || host.endsWith(`.${suffix}`)) return true;
+    } else if (host === patternHost || host.endsWith(`.${patternHost}`)) {
+      return true;
+    }
+  }
+  return false;
+}
+function getEnvProxyUrl(targetUrl) {
+  if (targetUrl && isBypassedByNoProxy(targetUrl)) {
+    return void 0;
+  }
+  const isHttp = targetUrl?.protocol === "http:";
+  const raw = isHttp ? process.env.HTTP_PROXY || process.env.http_proxy || process.env.HTTPS_PROXY || process.env.https_proxy || process.env.ALL_PROXY || process.env.all_proxy : process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy || process.env.ALL_PROXY || process.env.all_proxy;
   return raw && raw.trim().length > 0 ? raw.trim() : void 0;
+}
+function parseRetryAfterMs(header) {
+  const raw = (Array.isArray(header) ? header[0] : header)?.trim();
+  if (!raw) return void 0;
+  if (/^\d+(?:\.\d+)?$/.test(raw)) {
+    const seconds = Number(raw);
+    if (Number.isFinite(seconds) && seconds >= 0) {
+      return Math.min(15e3, Math.round(seconds * 1e3));
+    }
+    return void 0;
+  }
+  const dateMs = Date.parse(raw);
+  if (Number.isFinite(dateMs)) {
+    return Math.min(15e3, Math.max(0, dateMs - Date.now()));
+  }
+  return void 0;
 }
 var HttpEngine = class {
   signal;
@@ -590,7 +753,7 @@ var HttpEngine = class {
     datacenter: 0,
     custom: 0
   };
-  cachedApifyProxy;
+  apifyProxyCache = /* @__PURE__ */ new Map();
   constructor(options = {}) {
     this.signal = options.signal;
     this.maxConcurrency = Math.max(1, options.maxConcurrency ?? 8);
@@ -647,12 +810,12 @@ var HttpEngine = class {
     this.profileCursor += 1;
     return profile;
   }
-  async resolveProxyUrl(tier) {
+  async resolveProxyUrl(tier, targetUrl) {
     if (tier === "direct") {
-      return getEnvProxyUrl();
+      return getEnvProxyUrl(targetUrl);
     }
     if (tier === "custom" && this.proxyConfigInput?.proxyUrls?.length) {
-      const idx = this.totalRequests % this.proxyConfigInput.proxyUrls.length;
+      const idx = (Math.max(1, this.totalRequests) - 1) % this.proxyConfigInput.proxyUrls.length;
       return this.proxyConfigInput.proxyUrls[idx];
     }
     if (this.customDatacenterResolver) {
@@ -660,29 +823,38 @@ var HttpEngine = class {
       if (resolved) return resolved;
     }
     if (Actor2.isAtHome() || Boolean(process.env.APIFY_PROXY_PASSWORD)) {
-      if (this.cachedApifyProxy === void 0) {
-        try {
-          const customGroups = tier === "custom" && this.proxyConfigInput?.apifyProxyGroups?.length ? this.proxyConfigInput.apifyProxyGroups : void 0;
-          const cfg = customGroups ? await Actor2.createProxyConfiguration({ groups: customGroups }) : await Actor2.createProxyConfiguration();
-          this.cachedApifyProxy = cfg ?? null;
-        } catch (err) {
-          crawleeLog2.warning(
-            `[HttpEngine] Could not initialize Apify Proxy (${err instanceof Error ? err.message : String(err)}); continuing without Apify Proxy.`
-          );
-          this.cachedApifyProxy = null;
-        }
+      const configuredGroups = this.proxyConfigInput?.apifyProxyGroups?.filter(Boolean);
+      const selectedGroups = tier === "custom" ? configuredGroups : configuredGroups?.filter((group) => !/residential/i.test(group));
+      const groups = selectedGroups && selectedGroups.length > 0 ? selectedGroups : void 0;
+      const cacheKey = groups ? groups.join(",") : "__AUTO__";
+      let pending = this.apifyProxyCache.get(cacheKey);
+      if (!pending) {
+        pending = (async () => {
+          try {
+            const cfg = groups ? await Actor2.createProxyConfiguration({ groups }) : await Actor2.createProxyConfiguration();
+            return cfg ?? null;
+          } catch (err) {
+            crawleeLog2.warning(
+              `[HttpEngine] Could not initialize Apify Proxy (${err instanceof Error ? err.message : String(err)}); continuing without Apify Proxy.`
+            );
+            return null;
+          }
+        })();
+        this.apifyProxyCache.set(cacheKey, pending);
       }
-      if (this.cachedApifyProxy) {
-        return await this.cachedApifyProxy.newUrl(`sess_${this.totalRequests % 32}`);
+      const proxyCfg = await pending;
+      if (proxyCfg) {
+        return await proxyCfg.newUrl(`sess_${(Math.max(1, this.totalRequests) - 1) % 32}`);
       }
     }
-    return getEnvProxyUrl();
+    return getEnvProxyUrl(targetUrl);
   }
   async request(options) {
     this.signal?.throwIfAborted();
-    await this.semaphore.acquire();
+    const initialUrl = new URL(options.url);
+    await this.semaphore.acquire(this.signal);
     try {
-      return await this.executeWithRetry(options);
+      return await this.executeWithRetry(options, initialUrl);
     } finally {
       this.semaphore.release();
     }
@@ -708,8 +880,7 @@ var HttpEngine = class {
       parseJson: true
     });
   }
-  async executeWithRetry(options) {
-    const initialUrl = new URL(options.url);
+  async executeWithRetry(options, initialUrl) {
     const maxRetries = options.maxRetries ?? this.maxRetries;
     const timeoutMs = options.timeoutMs ?? this.timeoutMs;
     let currentTier = options.proxyTier ?? this.defaultProxyTier;
@@ -722,7 +893,7 @@ var HttpEngine = class {
         this.retriedRequests += 1;
       }
       const profile = this.nextBrowserProfile();
-      const proxyUrl = await this.resolveProxyUrl(currentTier);
+      const proxyUrl = await this.resolveProxyUrl(currentTier, initialUrl);
       this.proxyTierCounts[currentTier] += 1;
       const customHeaderKeys = new Set(
         Object.keys(options.headers ?? {}).map((h) => h.toLowerCase())
@@ -785,17 +956,28 @@ var HttpEngine = class {
       try {
         let origin = new URL(initialUrl.href);
         for (const [key, value] of Object.entries(cleanSearchParams)) origin.searchParams.set(key, String(value));
-        const localProxyUrl = getEnvProxyUrl();
+        let localProxyUrl = getEnvProxyUrl(origin);
         const useExternalProxy = currentTier !== "direct" && Boolean(proxyUrl);
         const pinned = options.publicTarget ? await pinPublicTarget(origin, localProxyUrl, this.publicDnsCache) : origin;
         const target = options.publicTarget && useExternalProxy ? origin : pinned;
+        let initialCookie;
+        let initialAuthorization;
+        for (const [k, v] of Object.entries(headers)) {
+          const lower = k.toLowerCase();
+          if (lower === "cookie") initialCookie = v;
+          else if (lower === "authorization") initialAuthorization = v;
+        }
+        let sameOriginChain = true;
         if (options.publicTarget) {
           for (const k of Object.keys(headers)) {
             if (k.toLowerCase() === "host") delete headers[k];
           }
           headers.host = origin.host;
         }
-        const tlsName = (url) => isIP2(url.hostname.replace(/^\[|\]$/g, "")) ? void 0 : url.hostname;
+        const tlsName = (url) => {
+          const clean = url.hostname.replace(/^\[|\]$/g, "").replace(/\.$/, "");
+          return !clean || isIP2(clean) ? void 0 : clean;
+        };
         const stream = gotScraping2.stream({
           url: target,
           signal: this.signal,
@@ -810,11 +992,31 @@ var HttpEngine = class {
           },
           ...options.publicTarget ? { hooks: {
             beforeRedirect: [(async (redirect, response) => {
-              const next = new URL(response.headers.location, origin);
+              const rawLocation = response.headers.location;
+              const locationStr = Buffer.from(
+                Array.isArray(rawLocation) ? rawLocation[0] ?? "" : rawLocation ?? "",
+                "latin1"
+              ).toString("utf8");
+              let next;
+              try {
+                next = new URL(locationStr, origin);
+              } catch {
+                throw new Error("[TargetGuard] Invalid redirect location URL");
+              }
               if (next.origin !== origin.origin) {
+                sameOriginChain = false;
                 delete redirect.headers.authorization;
                 delete redirect.headers.cookie;
+                delete redirect.headers["proxy-authorization"];
+              } else if (sameOriginChain) {
+                if (initialCookie !== void 0 && redirect.headers.cookie === void 0) {
+                  redirect.headers.cookie = initialCookie;
+                }
+                if (initialAuthorization !== void 0 && redirect.headers.authorization === void 0) {
+                  redirect.headers.authorization = initialAuthorization;
+                }
               }
+              localProxyUrl = getEnvProxyUrl(next);
               const nextPinned = await pinPublicTarget(next, localProxyUrl, this.publicDnsCache);
               redirect.url = useExternalProxy ? next : nextPinned;
               redirect.headers.host = next.host;
@@ -842,9 +1044,11 @@ var HttpEngine = class {
         const chunks = [];
         stream.once("response", (res2) => {
           const type = String(res2.headers["content-type"] ?? "").trim().toLowerCase();
+          const clHeader = res2.headers["content-length"];
+          const contentLength = Number(Array.isArray(clHeader) ? clHeader[0] : clHeader);
           if (this.rejectMediaStreams && /^(video|audio)\//.test(type)) {
             stream.destroy(new Error(`[CostGuard] Blocked media content type ${type}`));
-          } else if (Number(res2.headers["content-length"]) > this.maxResponseBytes) {
+          } else if (contentLength > this.maxResponseBytes) {
             stream.destroy(new Error(`[CostGuard] Response exceeds ${this.maxResponseBytes} bytes`));
           }
         });
@@ -870,9 +1074,8 @@ var HttpEngine = class {
             currentTier = "datacenter";
             crawleeLog2.info(`[HttpEngine] Escalating proxy tier direct -> datacenter after HTTP ${res.statusCode} on ${options.url}`);
           }
-          const retryAfterHeader = res.headers["retry-after"];
-          const retryAfterSec = retryAfterHeader ? Number(retryAfterHeader) : NaN;
-          const backoffMs = canEscalate ? 300 : Number.isFinite(retryAfterSec) ? Math.min(15e3, retryAfterSec * 1e3) : this.computeBackoffMs(attempt);
+          const retryAfterMs = parseRetryAfterMs(res.headers["retry-after"]);
+          const backoffMs = canEscalate ? 300 : retryAfterMs ?? this.computeBackoffMs(attempt);
           await delay(backoffMs, void 0, { signal: this.signal });
           continue;
         }
@@ -919,6 +1122,8 @@ var HttpEngine = class {
     return Math.min(15e3, exp + jitter);
   }
 };
+
+// ../../packages/actor-core/src/dual-mode-runner.ts
 function createDefaultLogger() {
   return {
     info: (msg, data) => data ? crawleeLog3.info(msg, data) : crawleeLog3.info(msg),
@@ -974,9 +1179,50 @@ var Capacity = class {
     return true;
   }
   release() {
-    this.active--;
+    this.active = Math.max(0, this.active - 1);
   }
 };
+function parseMinimumHeaderBudget(raw) {
+  if (raw === void 0) return void 0;
+  const parts = (Array.isArray(raw) ? raw : [raw]).flatMap((entry) => entry.split(","));
+  const valid = [];
+  for (const part of parts) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const num = Number(trimmed);
+    if (Number.isFinite(num) && num >= 0) {
+      valid.push(num);
+    }
+  }
+  return valid.length > 0 ? Math.min(...valid) : void 0;
+}
+function parseHeaderRequestId(raw) {
+  if (raw === void 0) return void 0;
+  const parts = (Array.isArray(raw) ? raw : [raw]).flatMap((entry) => entry.split(",")).map((entry) => entry.trim()).filter(Boolean);
+  return parts.length > 0 ? parts[parts.length - 1] : void 0;
+}
+function normalizeMcpAcceptHeader(req) {
+  const current = req.headers.accept;
+  const acceptStr = Array.isArray(current) ? current.join(", ") : current;
+  const lower = acceptStr?.toLowerCase();
+  if (lower && lower.includes("application/json") && lower.includes("text/event-stream")) {
+    return;
+  }
+  if (!lower || lower.includes("*/*") || lower.includes("application/*") || lower.includes("application/json")) {
+    const upgraded = "application/json, text/event-stream";
+    req.headers.accept = upgraded;
+    let replaced = false;
+    for (let i = 0; i < req.rawHeaders.length; i += 2) {
+      if (req.rawHeaders[i]?.toLowerCase() === "accept") {
+        req.rawHeaders[i + 1] = upgraded;
+        replaced = true;
+      }
+    }
+    if (!replaced) {
+      req.rawHeaders.push("Accept", upgraded);
+    }
+  }
+}
 function buildMcpServerInstance(definition, reqHeaders, toolCapacity, signal, options) {
   const mcpServer = new McpServer({
     name: definition.name,
@@ -994,11 +1240,8 @@ function buildMcpServerInstance(definition, reqHeaders, toolCapacity, signal, op
         }
         try {
           const httpEngine = new HttpEngine({ ...definition.httpOptions, signal });
-          const headerBudgetRaw = reqHeaders["x-apify-max-total-charge-usd"];
-          const parsedHeaderBudget = typeof headerBudgetRaw === "string" && headerBudgetRaw.trim() !== "" ? Number(headerBudgetRaw) : NaN;
-          const headerBudget = Number.isFinite(parsedHeaderBudget) && parsedHeaderBudget >= 0 ? parsedHeaderBudget : void 0;
-          const requestIdRaw = reqHeaders["x-actor-request-id"];
-          const requestId = typeof requestIdRaw === "string" && requestIdRaw.trim().length > 0 ? requestIdRaw.trim() : void 0;
+          const headerBudget = parseMinimumHeaderBudget(reqHeaders["x-apify-max-total-charge-usd"]);
+          const requestId = parseHeaderRequestId(reqHeaders["x-actor-request-id"]);
           const billing = new BillingGuard({
             actorName: definition.name,
             events: definition.events,
@@ -1019,8 +1262,13 @@ function buildMcpServerInstance(definition, reqHeaders, toolCapacity, signal, op
           const billableItems = [];
           let partial = false;
           if (result.chargeEventName || result.getChargeEventName) {
-            for (const item of result.items) {
-              if (signal.aborted || billing.isBudgetExhausted()) break;
+            for (let idx = 0; idx < result.items.length; idx++) {
+              const item = result.items[idx];
+              if (signal.aborted) {
+                if (billableItems.length > 0 && idx < result.items.length) partial = true;
+                break;
+              }
+              if (billing.isBudgetExhausted()) break;
               try {
                 const chargeRes = await billing.charge({
                   eventName: result.getChargeEventName?.(item) ?? result.chargeEventName,
@@ -1096,7 +1344,7 @@ async function startStandbyServer(definition, options = {}) {
     process.env.ACTOR_STANDBY_URL,
     process.env.ACTOR_WEB_SERVER_URL,
     process.env.APIFY_CONTAINER_URL
-  ].filter((value) => Boolean(value)).map((value) => new URL(value).origin);
+  ].map((value) => value?.trim()).filter((value) => Boolean(value)).map((value) => new URL(value).origin);
   const configuredOrigins = options.allowedOrigins ?? (process.env.ACTOR_STANDBY_ALLOWED_ORIGINS ?? "").split(",").map((value) => value.trim()).filter(Boolean);
   const trustedOrigins = /* @__PURE__ */ new Set([...serverOrigins, ...configuredOrigins.map((value) => {
     const url = new URL(value);
@@ -1105,8 +1353,10 @@ async function startStandbyServer(definition, options = {}) {
     }
     return url.origin;
   })]);
-  const serverAuthorities = new Set(serverOrigins.map((origin) => new URL(origin).host));
-  const localNames = ["localhost", "127.0.0.1", "[::1]", host.includes(":") ? `[${host}]` : host];
+  const serverAuthorities = new Set(serverOrigins.map((origin) => new URL(origin).host.toLowerCase()));
+  const cleanHost = host.replace(/^\[|\]$/g, "").toLowerCase();
+  const formattedHost = cleanHost.includes(":") ? `[${cleanHost}]` : cleanHost;
+  const localNames = Array.from(/* @__PURE__ */ new Set(["localhost", "127.0.0.1", "[::1]", formattedHost]));
   const server = http.createServer({
     headersTimeout: 15e3,
     requestTimeout: 3e4,
@@ -1115,17 +1365,31 @@ async function startStandbyServer(definition, options = {}) {
     try {
       const urlObj = new URL(req.url ?? "/", "http://localhost");
       const pathname = urlObj.pathname;
-      const authority = req.headers.host?.toLowerCase();
-      const localHosts = localNames.map((name) => req.socket.localPort === 80 ? name : `${name}:${req.socket.localPort}`);
+      const authority = req.headers.host?.trim().toLowerCase();
+      const localPort = req.socket.localPort;
+      const localHosts = localNames.flatMap(
+        (name) => localPort === 80 ? [name, `${name}:80`] : [`${name}:${localPort}`]
+      );
       if (!cloud && (!authority || !localHosts.includes(authority) && !serverAuthorities.has(authority))) {
         sendJson(res, 403, { error: "Unrecognized Standby host" });
         return;
       }
-      const origin = req.headers.origin;
-      const sameOrigin = origin === `http://${authority}` || cloud && origin === `https://${authority}`;
-      if (origin !== void 0 && !sameOrigin && !trustedOrigins.has(origin)) {
-        sendJson(res, 403, { error: "Unrecognized Standby origin" });
-        return;
+      const rawOrigin = req.headers.origin;
+      if (rawOrigin !== void 0) {
+        let normalizedOrigin;
+        try {
+          const parsedOrigin = new URL(rawOrigin);
+          if (["http:", "https:"].includes(parsedOrigin.protocol) && parsedOrigin.origin.toLowerCase() === rawOrigin.trim().toLowerCase()) {
+            normalizedOrigin = parsedOrigin.origin;
+          }
+        } catch {
+          normalizedOrigin = void 0;
+        }
+        const sameOrigin = normalizedOrigin === `http://${authority}` || cloud && normalizedOrigin === `https://${authority}`;
+        if (!normalizedOrigin || !sameOrigin && !trustedOrigins.has(normalizedOrigin)) {
+          sendJson(res, 403, { error: "Unrecognized Standby origin" });
+          return;
+        }
       }
       if ("x-apify-container-server-readiness-probe" in req.headers) {
         sendJson(res, 200, {
@@ -1137,7 +1401,7 @@ async function startStandbyServer(definition, options = {}) {
         });
         return;
       }
-      if ((pathname === "/" || pathname === "/health") && req.method === "GET") {
+      if ((pathname === "/" || pathname === "/health") && (req.method === "GET" || req.method === "HEAD")) {
         sendJson(res, 200, {
           status: "ok",
           actor: definition.name,
@@ -1152,7 +1416,7 @@ async function startStandbyServer(definition, options = {}) {
         });
         return;
       }
-      if (pathname === "/mcp") {
+      if (pathname === "/mcp" || pathname === "/mcp/") {
         if (req.method === "POST") {
           if (req.headers["content-type"]?.split(";")[0]?.trim().toLowerCase() !== "application/json") {
             req.resume();
@@ -1165,26 +1429,49 @@ async function startStandbyServer(definition, options = {}) {
             sendJson(res, 503, { jsonrpc: "2.0", id: null, error: { code: -32e3, message: "Standby capacity reached" } });
             return;
           }
+          let capacityReleased = false;
+          const releaseRequestCapacity = () => {
+            if (!capacityReleased) {
+              capacityReleased = true;
+              requestCapacity.release();
+            }
+          };
           const controller = new AbortController();
+          res.once("finish", releaseRequestCapacity);
           res.once("close", () => {
-            requestCapacity.release();
+            releaseRequestCapacity();
             if (!res.writableFinished) controller.abort();
           });
-          const parsedBody = await readJsonBody(req);
-          const mcpServer = buildMcpServerInstance(definition, req.headers, toolCapacity, controller.signal, {
-            chargeAdapter: options.chargeAdapter,
-            simulationMode: options.simulationMode
-          });
-          const transport = new StreamableHTTPServerTransport({
-            sessionIdGenerator: void 0,
-            enableJsonResponse: true
-          });
-          res.on("close", () => {
-            void transport.close().catch(() => void 0);
-            void mcpServer.close().catch(() => void 0);
-          });
-          await mcpServer.connect(transport);
-          await transport.handleRequest(req, res, parsedBody);
+          try {
+            const parsedBody = await readJsonBody(req);
+            const originalHeaders = { ...req.headers };
+            normalizeMcpAcceptHeader(req);
+            const mcpServer = buildMcpServerInstance(definition, originalHeaders, toolCapacity, controller.signal, {
+              chargeAdapter: options.chargeAdapter,
+              simulationMode: options.simulationMode
+            });
+            const transport = new StreamableHTTPServerTransport({
+              sessionIdGenerator: void 0,
+              enableJsonResponse: true
+            });
+            let mcpClosed = false;
+            const closeMcpResources = () => {
+              if (mcpClosed) return;
+              mcpClosed = true;
+              void transport.close().catch(() => void 0);
+              void mcpServer.close().catch(() => void 0);
+            };
+            res.once("close", closeMcpResources);
+            await mcpServer.connect(transport);
+            await transport.handleRequest(req, res, parsedBody);
+            if (res.writableEnded) {
+              releaseRequestCapacity();
+              closeMcpResources();
+            }
+          } catch (innerErr) {
+            releaseRequestCapacity();
+            throw innerErr;
+          }
           return;
         }
         res.setHeader("Allow", "POST");
@@ -1222,20 +1509,31 @@ async function startStandbyServer(definition, options = {}) {
   });
   server.maxConnections = 4 * limit + 16;
   await new Promise((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(desiredPort, host, () => resolve());
+    const onListenError = (err) => reject(err);
+    server.once("error", onListenError);
+    server.listen(desiredPort, host, () => {
+      server.off("error", onListenError);
+      resolve();
+    });
   });
   const addr = server.address();
   const boundPort = typeof addr === "object" && addr ? addr.port : desiredPort;
   crawleeLog3.info(
     `[DualModeRunner] Standby MCP server for "${definition.name}" listening on http://${host}:${boundPort}/mcp`
   );
+  let closePromise;
   return {
     server,
     port: boundPort,
-    close: () => new Promise((resolve, reject) => {
-      server.close((err) => err ? reject(err) : resolve());
-    })
+    close: () => {
+      if (closePromise) return closePromise;
+      if (!server.listening) return Promise.resolve();
+      server.closeIdleConnections?.();
+      closePromise = new Promise((resolve, reject) => {
+        server.close((err) => err ? reject(err) : resolve());
+      });
+      return closePromise;
+    }
   };
 }
 async function runDualModeActor(definition) {
@@ -1258,11 +1556,12 @@ async function runDualModeActor(definition) {
   }
   let aborting = false;
   const abortController = new AbortController();
-  Actor3.on("aborting", () => {
+  const onBatchAborting = () => {
     aborting = true;
     abortController.abort();
     log.warning(`[DualModeRunner] Received aborting signal \u2014 stopping in-flight requests cleanly.`);
-  });
+  };
+  Actor3.on("aborting", onBatchAborting);
   let httpEngine;
   let billing;
   try {
@@ -1293,27 +1592,34 @@ async function runDualModeActor(definition) {
     const telemetry = billing.printMarginReport();
     await Actor3.setValue("RUN_SUMMARY", {
       ...telemetry,
+      ...aborting ? { aborted: true } : {},
       httpStats: httpEngine.getStats(),
       ...customSummary ?? {}
     });
     await Actor3.exit();
   } catch (err) {
-    if (aborting && billing && httpEngine) {
+    if (aborting) {
       log.warning(`[DualModeRunner] Run aborted cleanly during execution.`);
-      const telemetry = billing.printMarginReport();
-      await Actor3.setValue("RUN_SUMMARY", {
-        ...telemetry,
-        aborted: true,
-        httpStats: httpEngine.getStats()
-      }).catch(() => void 0);
+      if (billing && httpEngine) {
+        const telemetry = billing.printMarginReport();
+        await Actor3.setValue("RUN_SUMMARY", {
+          ...telemetry,
+          aborted: true,
+          httpStats: httpEngine.getStats()
+        }).catch(() => void 0);
+      }
       await Actor3.exit();
       return;
     }
     const message = err instanceof Error ? err.message : String(err);
     log.error(`[DualModeRunner] Batch run failed: ${message}`);
     await Actor3.fail(message);
+  } finally {
+    Actor3.off("aborting", onBatchAborting);
   }
 }
+
+// ../../packages/actor-core/src/types.ts
 function defineMcpTool(tool) {
   return tool;
 }
@@ -1332,6 +1638,17 @@ var YT_CONTEXT = {
 };
 var VIDEOS_TAB_PARAMS = "EgZ2aWRlb3PyBgQKAjoA";
 var SHORTS_TAB_PARAMS = "EgZzaG9ydHPyBgUKA5oBAA==";
+var NON_CHANNEL_YT_SEGMENTS = /* @__PURE__ */ new Set([
+  "watch",
+  "shorts",
+  "playlist",
+  "feed",
+  "results",
+  "embed",
+  "live",
+  "clip",
+  "hashtag"
+]);
 function normalizeChannelInput(raw) {
   const trimmed = raw.trim();
   if (!trimmed) return null;
@@ -1344,7 +1661,7 @@ function normalizeChannelInput(raw) {
   }
   if (trimmed.startsWith("@")) {
     const handleOnly = trimmed.split(/[/?#]/)[0] ?? trimmed;
-    if (/^@[a-zA-Z0-9._-]{2,60}$/.test(handleOnly)) {
+    if (/^@[\p{L}\p{N}\p{M}._-]{2,60}$/u.test(handleOnly)) {
       return { resolveUrl: `https://www.youtube.com/${handleOnly}` };
     }
     return null;
@@ -1352,22 +1669,34 @@ function normalizeChannelInput(raw) {
   if (/^(?:https?:\/\/)?(?:www\.|m\.)?youtube\.com\//i.test(trimmed)) {
     try {
       const u = new URL(/^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`);
+      const rawSegments = u.pathname.split("/").filter(Boolean);
+      if (rawSegments.length === 0) return null;
+      const firstSeg = rawSegments[0].toLowerCase();
+      if (NON_CHANNEL_YT_SEGMENTS.has(firstSeg)) return null;
       u.search = "";
       u.hash = "";
-      const cleaned = u.toString().replace(/\/(?:videos|shorts|streams|playlists|community|about|featured)(?:\/.*)?$/i, "");
-      return { resolveUrl: cleaned };
+      let cleanPath = u.pathname.replace(/\/+$/, "");
+      if (rawSegments.length >= 2) {
+        cleanPath = cleanPath.replace(
+          /\/(?:videos|shorts|streams|playlists|community|about|featured|releases|podcasts)(?:\/.*)?$/i,
+          ""
+        );
+      }
+      if (!cleanPath || cleanPath === "/") return null;
+      u.pathname = cleanPath;
+      return { resolveUrl: u.toString() };
     } catch {
       return null;
     }
   }
-  if (/^[a-zA-Z0-9._-]{2,60}$/.test(trimmed)) {
+  if (/^[\p{L}\p{N}\p{M}._-]{2,60}$/u.test(trimmed)) {
     return { resolveUrl: `https://www.youtube.com/@${trimmed}` };
   }
   return null;
 }
 function parseCompactViewCount(text) {
   if (!text) return null;
-  const m = text.replace(/,/g, "").match(/([\d.]+)\s*([KMB])?/i);
+  const m = text.replace(/,/g, "").match(/(\d+(?:\.\d+)?)\s*([KMB])?(?![a-zA-Z])/i);
   if (!m?.[1]) return null;
   const base = Number(m[1]);
   if (!Number.isFinite(base)) return null;
@@ -1515,12 +1844,12 @@ function parseChannelItemsFromGrid(items, context) {
       let title = textFromRuns(sv?.overlayMetadata?.primaryText);
       let viewsText = textFromRuns(sv?.overlayMetadata?.secondaryText) || null;
       if (!title && typeof sv?.accessibilityText === "string") {
-        const parts = sv.accessibilityText.replace(/\s*-\s*play Short$/i, "").split(/,\s*(?=[\d.,KMB]+\s+views)/i);
+        const parts = sv.accessibilityText.replace(/\s*-\s*play Short$/i, "").split(/,\s*(?=(?:[\d.,]+\s*[KMB]?\s+|No\s+)views?\b)/i);
         title = (parts[0] ?? "").trim();
         if (!viewsText && parts[1]) viewsText = parts[1].trim();
       }
       if (!videoId || !title) continue;
-      const thumbs = sv?.onTap?.innertubeCommand?.reelWatchEndpoint?.thumbnail?.thumbnails ?? [];
+      const thumbs = sv?.onTap?.innertubeCommand?.reelWatchEndpoint?.thumbnail?.thumbnails ?? sv?.thumbnail?.sources ?? sv?.thumbnailViewModel?.thumbnailViewModel?.image?.sources ?? [];
       const thumbnailUrl = thumbs.slice(-1)?.[0]?.url ?? `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
       videos.push({
         recordType: "video",
@@ -1606,10 +1935,13 @@ function extractSelectedTabGridItems(payload, expectedTab = "videos") {
   return tr?.content?.richGridRenderer?.contents ?? [];
 }
 function extractContinuationItems(payload) {
-  const actions = payload?.onResponseReceivedActions ?? [];
+  const actions = [
+    ...payload?.onResponseReceivedActions ?? [],
+    ...payload?.onResponseReceivedEndpoints ?? []
+  ];
   const collected = [];
   for (const act of actions) {
-    const items = act?.appendContinuationItemsAction?.continuationItems ?? [];
+    const items = act?.appendContinuationItemsAction?.continuationItems ?? act?.reloadContinuationItemsCommand?.continuationItems ?? [];
     collected.push(...items);
   }
   return collected;
@@ -1631,9 +1963,11 @@ async function scrapeYouTubeChannel(http2, params) {
   const profile = parseChannelProfileFromBrowse(firstPayload, browseId);
   const channelTitle = profile?.channelTitle ?? browseId;
   const handle = profile?.handle ?? null;
+  const combinedCap = params.maxCombinedMedia ?? Infinity;
+  const videosLimit = Math.min(params.maxVideos, combinedCap);
   const videos = [];
   const seenVideoIds = /* @__PURE__ */ new Set();
-  if (params.includeVideos && params.maxVideos > 0 && !params.shouldStop?.()) {
+  if (params.includeVideos && videosLimit > 0 && !params.shouldStop?.()) {
     let parsed = parseChannelItemsFromGrid(extractSelectedTabGridItems(firstPayload, "videos"), {
       channelId: browseId,
       channelTitle,
@@ -1641,14 +1975,15 @@ async function scrapeYouTubeChannel(http2, params) {
       defaultShort: false
     });
     for (const v of parsed.videos) {
-      if (videos.length >= params.maxVideos) break;
+      if (videos.length >= videosLimit) break;
       if (seenVideoIds.has(v.videoId)) continue;
       seenVideoIds.add(v.videoId);
       videos.push(v);
     }
     let token = parsed.continuationToken;
     const seenVideoTokens = /* @__PURE__ */ new Set();
-    for (let page = 0; page < 15 && token && videos.length < params.maxVideos; page++) {
+    const maxVideoPages = Math.min(30, Math.ceil(videosLimit / 20) + 2);
+    for (let page = 0; page < maxVideoPages && token && videos.length < videosLimit; page++) {
       if (params.shouldStop?.() || seenVideoTokens.has(token)) break;
       seenVideoTokens.add(token);
       const nextData = await innertubePost(http2, "browse", {
@@ -1665,7 +2000,7 @@ async function scrapeYouTubeChannel(http2, params) {
       if (parsed.videos.length === 0) break;
       let addedOnPage = 0;
       for (const v of parsed.videos) {
-        if (videos.length >= params.maxVideos) break;
+        if (videos.length >= videosLimit) break;
         if (seenVideoIds.has(v.videoId)) continue;
         seenVideoIds.add(v.videoId);
         addedOnPage += 1;
@@ -1675,8 +2010,9 @@ async function scrapeYouTubeChannel(http2, params) {
       token = parsed.continuationToken;
     }
   }
+  const shortsLimit = Math.min(params.maxShorts, Math.max(0, combinedCap - videos.length));
   const shorts = [];
-  if (params.includeShorts && params.maxShorts > 0 && !params.shouldStop?.()) {
+  if (params.includeShorts && shortsLimit > 0 && !params.shouldStop?.()) {
     const shortsPayload = await innertubePost(http2, "browse", {
       context: YT_CONTEXT,
       browseId,
@@ -1690,14 +2026,15 @@ async function scrapeYouTubeChannel(http2, params) {
         defaultShort: true
       });
       for (const s of parsed.videos) {
-        if (shorts.length >= params.maxShorts) break;
+        if (shorts.length >= shortsLimit) break;
         if (seenVideoIds.has(s.videoId)) continue;
         seenVideoIds.add(s.videoId);
         shorts.push(s);
       }
       let token = parsed.continuationToken;
       const seenShortsTokens = /* @__PURE__ */ new Set();
-      for (let page = 0; page < 10 && token && shorts.length < params.maxShorts; page++) {
+      const maxShortsPages = Math.min(20, Math.ceil(shortsLimit / 20) + 2);
+      for (let page = 0; page < maxShortsPages && token && shorts.length < shortsLimit; page++) {
         if (params.shouldStop?.() || seenShortsTokens.has(token)) break;
         seenShortsTokens.add(token);
         const nextData = await innertubePost(http2, "browse", {
@@ -1714,7 +2051,7 @@ async function scrapeYouTubeChannel(http2, params) {
         if (parsed.videos.length === 0) break;
         let addedOnPage = 0;
         for (const s of parsed.videos) {
-          if (shorts.length >= params.maxShorts) break;
+          if (shorts.length >= shortsLimit) break;
           if (seenVideoIds.has(s.videoId)) continue;
           seenVideoIds.add(s.videoId);
           addedOnPage += 1;
@@ -1734,7 +2071,7 @@ async function scrapeYouTubeChannel(http2, params) {
 
 // src/actor-definition.ts
 var YouTubeChannelInputSchema = z.object({
-  channels: z.array(z.string().min(1)).min(1).default(["@Apify"]).describe("YouTube channel handles (@Apify), full channel URLs, or UC... channel IDs"),
+  channels: z.array(z.string().trim().min(1)).min(1).default(["@Apify"]).describe("YouTube channel handles (@Apify), full channel URLs, or UC... channel IDs"),
   includeChannelProfile: z.boolean().default(true),
   includeVideos: z.boolean().default(true),
   maxVideosPerChannel: z.number().int().min(1).max(500).default(20),
@@ -1781,25 +2118,40 @@ var youtubeChannelVideosActorDefinition = {
   runBatch: async ({ input, http: http2, billing, log, isAborting }) => {
     let channelsEmitted = 0;
     let videosEmitted = 0;
+    const seenInputs = /* @__PURE__ */ new Set();
     const seenChannels = /* @__PURE__ */ new Set();
     const seenVideos = /* @__PURE__ */ new Set();
     for (const ch of input.channels) {
-      if (isAborting()) break;
+      if (isAborting() || billing.isBudgetExhausted()) break;
+      const norm = normalizeChannelInput(ch);
+      if (!norm) {
+        log.warning(`[YouTubeChannel] Invalid channel input "${ch}" \u2014 $0.00 charged.`);
+        continue;
+      }
+      const inputKey = norm.browseId ?? norm.resolveUrl.toLowerCase();
+      if (seenInputs.has(inputKey)) continue;
+      seenInputs.add(inputKey);
+      const wantProfile = input.includeChannelProfile && billing.estimateMaxAffordableItems("channel-scraped") > 0;
+      const affordableMedia = billing.estimateMaxAffordableItems("video-scraped");
+      const wantVideos = input.includeVideos && affordableMedia > 0;
+      const wantShorts = input.includeShorts && affordableMedia > 0;
+      if (!wantProfile && !wantVideos && !wantShorts) break;
       const res = await scrapeYouTubeChannel(http2, {
         channelInput: ch,
-        includeChannelProfile: input.includeChannelProfile,
-        includeVideos: input.includeVideos,
+        includeChannelProfile: wantProfile,
+        includeVideos: wantVideos,
         maxVideos: input.maxVideosPerChannel,
-        includeShorts: input.includeShorts,
+        includeShorts: wantShorts,
         maxShorts: input.maxShortsPerChannel,
-        shouldStop: isAborting
+        maxCombinedMedia: affordableMedia,
+        shouldStop: () => isAborting() || billing.isBudgetExhausted()
       });
       if (!res.profile && res.videos.length === 0 && res.shorts.length === 0) {
         log.warning(`[YouTubeChannel] Could not resolve channel "${ch}" \u2014 $0.00 charged.`);
         continue;
       }
       let profilePushed = false;
-      if (res.profile && !seenChannels.has(res.profile.channelId) && !isAborting()) {
+      if (res.profile && !seenChannels.has(res.profile.channelId) && !isAborting() && !billing.isBudgetExhausted()) {
         const { pushed } = await billing.chargeAndPush(res.profile, {
           eventName: "channel-scraped"
         });
@@ -1811,11 +2163,11 @@ var youtubeChannelVideosActorDefinition = {
       }
       let chVideosPushed = 0;
       for (const v of [...res.videos, ...res.shorts]) {
-        if (isAborting()) break;
+        if (isAborting() || billing.isBudgetExhausted()) break;
         if (seenVideos.has(v.videoId)) continue;
-        seenVideos.add(v.videoId);
         const { pushed } = await billing.chargeAndPush(v, { eventName: "video-scraped" });
         if (pushed) {
+          seenVideos.add(v.videoId);
           chVideosPushed += 1;
           videosEmitted += 1;
         }
@@ -1832,19 +2184,23 @@ var youtubeChannelVideosActorDefinition = {
       name: "scrape_youtube_channel_videos",
       description: "Fetch YouTube channel profile stats (subscribers, bio, business emails) plus latest long-form Videos and Shorts for any @handle, URL, or UC channel ID.",
       inputShape: {
-        channel: z.string().min(1).describe('YouTube @handle, channel URL, or UC... channel ID (e.g., "@Apify")'),
+        channel: z.string().trim().min(1).describe('YouTube @handle, channel URL, or UC... channel ID (e.g., "@Apify")'),
         maxVideos: z.number().int().min(1).max(60).default(10),
         includeShorts: z.boolean().default(true),
         maxShorts: z.number().int().min(0).max(40).default(5)
       },
-      handler: async ({ args, http: http2 }) => {
+      handler: async ({ args, http: http2, billing }) => {
+        const wantProfile = billing.estimateMaxAffordableItems("channel-scraped") > 0;
+        const affordableMedia = billing.estimateMaxAffordableItems("video-scraped");
         const res = await scrapeYouTubeChannel(http2, {
           channelInput: args.channel,
-          includeChannelProfile: true,
-          includeVideos: true,
+          includeChannelProfile: wantProfile,
+          includeVideos: affordableMedia > 0,
           maxVideos: args.maxVideos,
-          includeShorts: args.includeShorts && args.maxShorts > 0,
-          maxShorts: args.maxShorts
+          includeShorts: args.includeShorts && args.maxShorts > 0 && affordableMedia > 0,
+          maxShorts: args.maxShorts,
+          maxCombinedMedia: affordableMedia,
+          shouldStop: () => billing.isBudgetExhausted()
         });
         const items = [...res.profile ? [res.profile] : [], ...res.videos, ...res.shorts];
         return {

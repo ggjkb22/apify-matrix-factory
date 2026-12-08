@@ -39,7 +39,7 @@ export function buildExpandedQueries(
   seed: string,
   mode: ExpansionMode,
 ): Array<{ modifier: string; query: string }> {
-  const clean = seed.trim();
+  const clean = seed.trim().replace(/\s+/g, ' ');
   if (!clean) return [];
   if (mode === 'NONE') {
     return [{ modifier: 'base', query: clean }];
@@ -63,12 +63,39 @@ export function buildExpandedQueries(
   return out;
 }
 
+function cleanSuggestionText(raw: string): string {
+  return raw
+    .replace(/<\/?b>/gi, '')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;|&#x27;/gi, "'")
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&amp;/gi, '&')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 export function parseGoogleSuggestPayload(payload: unknown): string[] {
   if (!Array.isArray(payload) || !Array.isArray(payload[1])) return [];
-  return (payload[1] as unknown[])
-    .filter((x): x is string => typeof x === 'string')
-    .map((s) => s.trim())
-    .filter(Boolean);
+  const rawList = payload[1] as unknown[];
+  const meta =
+    payload[4] && typeof payload[4] === 'object' && !Array.isArray(payload[4])
+      ? (payload[4] as Record<string, unknown>)
+      : undefined;
+  const suggestTypes = Array.isArray(meta?.['google:suggesttype'])
+    ? (meta['google:suggesttype'] as unknown[])
+    : undefined;
+
+  const out: string[] = [];
+  for (let idx = 0; idx < rawList.length; idx++) {
+    const entry = rawList[idx];
+    if (typeof entry !== 'string') continue;
+    if (suggestTypes?.[idx] === 'NAVIGATION') continue;
+    const cleaned = cleanSuggestionText(entry);
+    if (!cleaned || /^https?:\/\/\S+$/i.test(cleaned)) continue;
+    out.push(cleaned);
+  }
+  return out;
 }
 
 export async function expandGoogleAutocomplete(
@@ -84,7 +111,9 @@ export async function expandGoogleAutocomplete(
     shouldStop?: () => boolean;
   },
 ): Promise<AutocompleteKeywordRecord[]> {
-  const queries = buildExpandedQueries(params.seedKeyword, params.expansionMode);
+  if (params.maxSuggestions <= 0) return [];
+  const cleanSeed = params.seedKeyword.trim().replace(/\s+/g, ' ');
+  const queries = buildExpandedQueries(cleanSeed, params.expansionMode);
   const collected: AutocompleteKeywordRecord[] = [];
   const seen = params.seenSuggestions ?? new Set<string>();
   const ds = SOURCE_DS_PARAM[params.source];
@@ -121,7 +150,7 @@ export async function expandGoogleAutocomplete(
       seen.add(normKey);
 
       collected.push({
-        seedKeyword: params.seedKeyword.trim(),
+        seedKeyword: cleanSeed,
         querySent: item.query,
         modifier: item.modifier,
         suggestion,

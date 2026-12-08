@@ -1,3 +1,4 @@
+import { domainToASCII } from 'node:url';
 import type { HttpEngine } from '@factory/actor-core';
 
 export type EmailVerificationStatus = 'valid' | 'risky' | 'disposable' | 'invalid';
@@ -184,7 +185,41 @@ const DOMAIN_TYPO_MAP: Record<string, string> = {
 };
 
 const EMAIL_SYNTAX_RE =
-  /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$/;
+  /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*\.(?:[a-zA-Z]{2,63}|xn--[a-zA-Z0-9-]{2,59})$/;
+
+const SINKHOLE_MX_HOSTS = new Set(['localhost', '0.0.0.0', '~']);
+
+function isValidMxTargetHost(host: string): boolean {
+  if (!host || host === '.' || SINKHOLE_MX_HOSTS.has(host)) return false;
+  if (host.endsWith('.localhost') || host.endsWith('.invalid') || host.endsWith('.local')) return false;
+  if (/^127\./.test(host) || /^0\./.test(host)) return false;
+  return true;
+}
+
+export function normalizeCandidateEmail(raw: string): string {
+  let cleaned = raw.trim();
+  if (!cleaned) return '';
+  const angleMatch = cleaned.match(/<([^<>\s]+)>/);
+  if (angleMatch?.[1]) {
+    cleaned = angleMatch[1].trim();
+  }
+  if (/^mailto:/i.test(cleaned)) {
+    cleaned = cleaned.replace(/^mailto:/i, '').split('?')[0]?.trim() ?? '';
+  }
+  const atIdx = cleaned.lastIndexOf('@');
+  if (atIdx > 0 && atIdx < cleaned.length - 1) {
+    const localPart = cleaned.slice(0, atIdx);
+    const rawDomain = cleaned.slice(atIdx + 1).replace(/\.$/, '');
+    if (/[^\x20-\x7e]/.test(rawDomain)) {
+      const asciiDomain = domainToASCII(rawDomain);
+      if (asciiDomain) {
+        return `${localPart}@${asciiDomain}`.toLowerCase();
+      }
+    }
+    return `${localPart}@${rawDomain}`.toLowerCase();
+  }
+  return cleaned.toLowerCase();
+}
 
 export function parseBulkEmailsText(rawText?: string): string[] {
   if (!rawText || !rawText.trim()) return [];
@@ -195,8 +230,11 @@ export function parseBulkEmailsText(rawText?: string): string[] {
       .replace(/['*._]+$/, '')
       .toLowerCase();
     const local = email.split('@', 1)[0] ?? '';
+    const domain = email.slice(local.length + 1);
+    const labelsOk = domain.split('.').every((lbl) => lbl.length >= 1 && lbl.length <= 63);
     if (
       email.length <= 254 &&
+      labelsOk &&
       EMAIL_SYNTAX_RE.test(email) &&
       !local.startsWith('.') &&
       !local.endsWith('.') &&
@@ -305,6 +343,15 @@ function isDisposableDomain(domain: string): boolean {
   return false;
 }
 
+function normalizeDnsTxtData(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw
+    .trim()
+    .replace(/^"|"$/g, '')
+    .replace(/"\s+"/g, '')
+    .trim();
+}
+
 export async function resolveDomainDnsProfile(
   http: HttpEngine,
   domain: string,
@@ -331,7 +378,7 @@ export async function resolveDomainDnsProfile(
         const host = parts.length >= 2 ? (parts[1] ?? '').replace(/\.$/, '').toLowerCase() : '';
         return { priority, host };
       })
-      .filter((x) => Number.isFinite(x.priority) && x.host.length > 0 && x.host !== '.')
+      .filter((x) => Number.isFinite(x.priority) && x.priority >= 0 && isValidMxTargetHost(x.host))
       .sort((a, b) => a.priority - b.priority);
 
     const mxHosts = Array.from(new Set(mxRecords.map((m) => m.host)));
@@ -354,12 +401,12 @@ export async function resolveDomainDnsProfile(
         queryDoh(http, domain, 'TXT'),
         queryDoh(http, `_dmarc.${domain}`, 'TXT'),
       ]);
-      hasSpf = txtRes && (txtRes.Answer ?? []).some(
-        (a) => a.type === 16 && /^"?v=spf1\b/i.test(a.data ?? ''),
-      );
-      hasDmarc = dmarcRes && (dmarcRes.Answer ?? []).some(
-        (a) => a.type === 16 && /^"?v=DMARC1\b/i.test(a.data ?? ''),
-      );
+      hasSpf =
+        txtRes &&
+        (txtRes.Answer ?? []).some((a) => a.type === 16 && /^v=spf1\b/i.test(normalizeDnsTxtData(a.data)));
+      hasDmarc =
+        dmarcRes &&
+        (dmarcRes.Answer ?? []).some((a) => a.type === 16 && /^v=DMARC1\b/i.test(normalizeDnsTxtData(a.data)));
     }
 
     const profile: DomainDnsProfile = {
@@ -392,11 +439,21 @@ export async function verifySingleEmail(
     inflightDns?: Map<string, Promise<DomainDnsProfile>>;
   },
 ): Promise<EmailVerificationRecord> {
-  const email = rawEmail.trim().toLowerCase();
+  const email = normalizeCandidateEmail(rawEmail);
   const nowIso = new Date().toISOString();
   const local = email.split('@', 1)[0] ?? '';
-  const isValidSyntax = email.length <= 254 && EMAIL_SYNTAX_RE.test(email)
-    && !local.startsWith('.') && !local.endsWith('.') && !local.includes('..');
+  const domainCandidate = email.includes('@') ? email.slice(local.length + 1) : '';
+  const domainLabelsOk =
+    domainCandidate.length > 0 &&
+    domainCandidate.length <= 253 &&
+    domainCandidate.split('.').every((lbl) => lbl.length >= 1 && lbl.length <= 63);
+  const isValidSyntax =
+    email.length <= 254 &&
+    domainLabelsOk &&
+    EMAIL_SYNTAX_RE.test(email) &&
+    !local.startsWith('.') &&
+    !local.endsWith('.') &&
+    !local.includes('..');
 
   if (!isValidSyntax) {
     return {
@@ -438,12 +495,14 @@ export async function verifySingleEmail(
     options.dnsCache,
     options.inflightDns,
   );
+  const isDisposableMx = dns.mxHosts.some((h) => isDisposableDomain(h));
+  const effectiveDisposable = isDisposable || isDisposableMx;
 
   let status: EmailVerificationStatus;
   let score = 0;
   let reason = 'Valid business email with active MX records';
 
-  if (isDisposable) {
+  if (effectiveDisposable) {
     status = 'disposable';
     score = 10;
     reason = 'Disposable / temporary throwaway email domain detected';
@@ -491,7 +550,7 @@ export async function verifySingleEmail(
     hasMxRecords: dns.hasMx,
     mxHosts: dns.mxHosts,
     mailProvider: dns.mailProvider,
-    isDisposable,
+    isDisposable: effectiveDisposable,
     isRoleAccount,
     isFreeProvider,
     hasSpf: dns.hasSpf,

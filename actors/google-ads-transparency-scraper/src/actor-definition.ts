@@ -1,11 +1,20 @@
 import { z } from 'zod';
 import { defineMcpTool, withTargetDefaults, type BillingGuard, type DualModeActorDefinition } from '@factory/actor-core';
 import {
+  hasMeaningfulEnrichment,
   normalizeDomain,
   scrapeGoogleAdsForTarget,
   type AdFormatFilter,
+  type CreativeEnrichmentDetails,
   type GoogleAdCreativeRecord,
 } from './google-ads-client.js';
+
+function extractTransparencyAdvertiserId(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (/^AR\d+$/i.test(trimmed)) return trimmed.toUpperCase();
+  const urlMatch = trimmed.match(/adstransparency\.google\.com\/advertiser\/(AR\d+)/i);
+  return urlMatch?.[1] ? urlMatch[1].toUpperCase() : null;
+}
 
 const inputFields = z.object({
   domains: z
@@ -21,13 +30,15 @@ const inputFields = z.object({
       z
         .string()
         .trim()
-        .transform((s) => s.toUpperCase())
+        .transform((s) => extractTransparencyAdvertiserId(s) ?? s.toUpperCase())
         .pipe(z.string().regex(/^AR\d+$/, 'Advertiser ID must start with AR followed by digits')),
     )
     .default([])
     .describe('Optional exact Google Advertiser IDs (e.g., "AR01625195283841286145")'),
   region: z
     .string()
+    .trim()
+    .min(1)
     .default('US')
     .describe('ISO country code (e.g., "US", "GB", "DE", "CA", "AU", "FR", "JP") or "ALL" for worldwide'),
   adFormat: z
@@ -112,13 +123,7 @@ export const googleAdsActorDefinition: DualModeActorDefinition<typeof GoogleAdsI
         if (!detail || typeof detail !== 'object') {
           return { valid: false, reason: 'Empty enrichment object' };
         }
-        const d = detail as Record<string, unknown>;
-        const hasUsefulData =
-          Boolean(d.legalEntityName) ||
-          Boolean(d.headline) ||
-          Boolean(d.youtubeVideoId) ||
-          (Array.isArray(d.regionalBreakdown) && d.regionalBreakdown.length > 0);
-        return hasUsefulData
+        return hasMeaningfulEnrichment(detail as CreativeEnrichmentDetails)
           ? { valid: true }
           : { valid: false, reason: 'Enrichment returned no meaningful creative metadata' };
       },
@@ -133,16 +138,36 @@ export const googleAdsActorDefinition: DualModeActorDefinition<typeof GoogleAdsI
   extractMaxChargeUsd: (input) => input.maxTotalChargeUsd,
   runBatch: async ({ input, http, billing, log, isAborting }) => {
     const targets: Array<{ query: string; type: 'domain' | 'advertiserId' | 'advertiserName' }> = [];
+    const seenTargets = new Set<string>();
+    const pushTarget = (query: string, type: 'domain' | 'advertiserId' | 'advertiserName') => {
+      const dedupeKey = `${type}:${query.toLowerCase()}`;
+      if (!seenTargets.has(dedupeKey)) {
+        seenTargets.add(dedupeKey);
+        targets.push({ query, type });
+      }
+    };
 
     for (const d of input.domains) {
+      const advId = extractTransparencyAdvertiserId(d);
+      if (advId) {
+        pushTarget(advId, 'advertiserId');
+        continue;
+      }
       const clean = normalizeDomain(d);
-      if (clean) targets.push({ query: clean, type: 'domain' });
+      if (clean) pushTarget(clean, 'domain');
     }
     for (const id of input.advertiserIds) {
-      if (id.trim()) targets.push({ query: id.trim(), type: 'advertiserId' });
+      if (id.trim()) pushTarget(id.trim(), 'advertiserId');
     }
     for (const name of input.advertiserNames) {
-      if (name.trim()) targets.push({ query: name.trim(), type: 'advertiserName' });
+      const trimmed = name.trim();
+      if (!trimmed) continue;
+      const advId = extractTransparencyAdvertiserId(trimmed);
+      if (advId) {
+        pushTarget(advId, 'advertiserId');
+      } else {
+        pushTarget(trimmed, 'advertiserName');
+      }
     }
 
     let totalEmitted = 0;
@@ -220,14 +245,25 @@ export const googleAdsActorDefinition: DualModeActorDefinition<typeof GoogleAdsI
       },
       handler: async ({ args, http, billing }) => {
         const rawQuery = args.domain.trim();
-        const searchType: 'domain' | 'advertiserId' | 'advertiserName' = /^AR\d+$/i.test(rawQuery)
+        if (!rawQuery) {
+          throw new Error('domain must not be empty');
+        }
+        const extractedAdvId = extractTransparencyAdvertiserId(rawQuery);
+        const normalizedDom = !extractedAdvId && !rawQuery.includes(' ') ? normalizeDomain(rawQuery) : '';
+        const searchType: 'domain' | 'advertiserId' | 'advertiserName' = extractedAdvId
           ? 'advertiserId'
-          : rawQuery.includes('.') && !rawQuery.includes(' ')
+          : normalizedDom && /\.[a-z]{2,}$/i.test(normalizedDom)
             ? 'domain'
             : 'advertiserName';
+        const effectiveQuery =
+          searchType === 'advertiserId'
+            ? extractedAdvId!
+            : searchType === 'domain'
+              ? normalizedDom
+              : rawQuery;
 
         const creatives = await scrapeGoogleAdsForTarget(
-          { query: searchType === 'advertiserId' ? rawQuery.toUpperCase() : rawQuery, type: searchType },
+          { query: effectiveQuery, type: searchType },
           {
             http,
             billing,

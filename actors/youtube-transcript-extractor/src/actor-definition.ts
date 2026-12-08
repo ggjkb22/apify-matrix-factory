@@ -18,12 +18,14 @@ function uniqueVideos(urls: string[]): string[] {
 
 export const YoutubeTranscriptInputSchema = z.object({
   videoUrls: z
-    .array(z.string().min(1))
+    .array(z.string().trim().min(1))
     .min(1)
     .default(['https://www.youtube.com/watch?v=dQw4w9WgXcQ'])
     .describe('YouTube watch URLs, Shorts links, youtu.be links, or 11-character video IDs'),
   preferredLanguage: z
     .string()
+    .trim()
+    .min(1)
     .default('en')
     .describe('Preferred ISO language code (e.g., "en", "es", "zh-Hans", "ja", "de", "fr", or "auto")'),
   fallbackToAnyLanguage: z
@@ -103,11 +105,17 @@ export const youtubeTranscriptActorDefinition: DualModeActorDefinition<
     // Deduplicate while preserving input order
     const targets = uniqueVideos(input.videoUrls);
 
-    // Process in concurrent waves of 5 while strictly respecting budget ceilings
+    // Process in concurrent waves of up to 5 while strictly respecting budget ceilings
     const waveSize = 5;
-    for (let i = 0; i < targets.length; i += waveSize) {
-      if (isAborting()) break;
-      const batch = targets.slice(i, i + waveSize);
+    let cursor = 0;
+    while (cursor < targets.length) {
+      if (isAborting() || billing.isBudgetExhausted()) break;
+      const affordable = billing.estimateMaxAffordableItems('video-transcribed');
+      if (affordable <= 0) break;
+      const step = Math.min(waveSize, affordable);
+      const batch = targets.slice(cursor, cursor + step);
+      cursor += batch.length;
+
       const outcomes = await Promise.all(
         batch.map((rawUrl) =>
           extractYoutubeTranscriptForInput(rawUrl, {
@@ -121,7 +129,7 @@ export const youtubeTranscriptActorDefinition: DualModeActorDefinition<
       );
 
       for (const outcome of outcomes) {
-        if (isAborting()) break;
+        if (isAborting() || billing.isBudgetExhausted()) break;
 
         if (!outcome.ok) {
           skippedVideos.push({
@@ -163,12 +171,14 @@ export const youtubeTranscriptActorDefinition: DualModeActorDefinition<
         'Extract clean merged full-text transcript, millisecond-level timestamped segments, language metadata, and video details from one or more YouTube / YouTube Shorts URLs or video IDs.',
       inputShape: {
         videoUrls: z
-          .array(z.string().min(1))
+          .array(z.string().trim().min(1))
           .min(1)
           .max(25)
           .describe('One or more YouTube video URLs, Shorts URLs, or 11-char video IDs'),
         preferredLanguage: z
           .string()
+          .trim()
+          .min(1)
           .default('en')
           .describe('Preferred subtitle language code (e.g., "en", "zh-Hans", "es", "ja")'),
         fallbackToAnyLanguage: z.boolean().default(true),
@@ -182,9 +192,10 @@ export const youtubeTranscriptActorDefinition: DualModeActorDefinition<
         const items: YoutubeTranscriptRecord[] = [];
         const errors: string[] = [];
         const targets = uniqueVideos(args.videoUrls);
+        const maxAffordable = billing.estimateMaxAffordableItems('video-transcribed');
 
         for (const rawUrl of targets) {
-          if (billing.isBudgetExhausted()) break;
+          if (items.length >= maxAffordable || billing.isBudgetExhausted()) break;
           const outcome = await extractYoutubeTranscriptForInput(rawUrl, {
             http,
             preferredLanguage: args.preferredLanguage,

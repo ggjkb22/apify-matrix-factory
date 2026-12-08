@@ -53,13 +53,28 @@ export function extractVideoIdFromUrl(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed || /^[A-Za-z0-9_-]{11}$/.test(trimmed)) return null;
   try {
-    const url = new URL(/^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`);
-    const host = url.hostname.replace(/^(?:www\.|m\.)/i, '').toLowerCase();
+    const withProto = /^https?:\/\//i.test(trimmed)
+      ? trimmed
+      : trimmed.startsWith('//')
+        ? `https:${trimmed}`
+        : `https://${trimmed}`;
+    const url = new URL(withProto);
+    const host = url.hostname.replace(/^(?:www\.|m\.|gaming\.)/i, '').toLowerCase();
     const [kind, id] = url.pathname.split('/').filter(Boolean);
     let candidate: string | undefined | null;
     if (host === 'youtu.be') candidate = kind;
     if (host === 'youtube.com' || host === 'youtube-nocookie.com' || host === 'music.youtube.com') {
-      candidate = kind === 'watch' ? url.searchParams.get('v') : /^(?:shorts|embed|live|v)$/i.test(kind ?? '') ? id : null;
+      if (kind === 'watch') {
+        candidate = url.searchParams.get('v');
+      } else if (kind === 'attribution_link') {
+        const inner = url.searchParams.get('u');
+        if (inner) {
+          const innerUrl = new URL(inner, 'https://www.youtube.com');
+          candidate = innerUrl.searchParams.get('v');
+        }
+      } else if (/^(?:shorts|embed|live|v)$/i.test(kind ?? '')) {
+        candidate = id;
+      }
     }
     return candidate && /^[A-Za-z0-9_-]{11}$/.test(candidate) ? candidate : null;
   } catch {
@@ -76,7 +91,7 @@ export function extractVideoId(raw: string): string | null {
 function parseCompactCount(raw: unknown): number {
   if (typeof raw === 'number' && Number.isFinite(raw)) return Math.max(0, Math.round(raw));
   if (typeof raw !== 'string' || !raw.trim()) return 0;
-  const m = raw.replace(/,/g, '').match(/([\d.]+)\s*([KMB])?/i);
+  const m = raw.replace(/,/g, '').match(/(\d+(?:\.\d+)?)\s*([KMB])?(?![a-zA-Z])/i);
   if (!m?.[1]) return 0;
   const base = Number(m[1]);
   if (!Number.isFinite(base)) return 0;
@@ -110,9 +125,15 @@ export function parseYoutubeSearchResponse(
       data?.contents?.twoColumnSearchResultsRenderer?.primaryContents?.sectionListRenderer?.contents;
     if (Array.isArray(firstPage)) return firstPage;
 
-    const appended = data?.onResponseReceivedCommands?.[0]?.appendContinuationItemsAction?.continuationItems;
-    if (Array.isArray(appended)) return appended;
-    return [];
+    const commands = Array.isArray(data?.onResponseReceivedCommands)
+      ? data.onResponseReceivedCommands
+      : [];
+    const out: any[] = [];
+    for (const cmd of commands) {
+      const appended = cmd?.appendContinuationItemsAction?.continuationItems;
+      if (Array.isArray(appended)) out.push(...appended);
+    }
+    return out;
   };
 
   for (const section of collectContainers()) {
@@ -125,13 +146,22 @@ export function parseYoutubeSearchResponse(
 
     const items = Array.isArray(section?.itemSectionRenderer?.contents)
       ? section.itemSectionRenderer.contents
-      : [];
+      : section?.videoRenderer || section?.lockupViewModel
+        ? [section]
+        : [];
     for (const entry of items) {
       if (entry?.lockupViewModel && !entry?.videoRenderer) {
         const lv = entry.lockupViewModel;
+        if (
+          typeof lv.contentType === 'string' &&
+          lv.contentType !== 'LOCKUP_CONTENT_TYPE_VIDEO' &&
+          lv.contentType !== 'LOCKUP_CONTENT_TYPE_SHORT'
+        ) {
+          continue;
+        }
         const videoId = typeof lv.contentId === 'string' ? lv.contentId.trim() : '';
         const title = readRunsText(lv.metadata?.lockupMetadataViewModel?.title);
-        if (!videoId || !title) continue;
+        if (!/^[A-Za-z0-9_-]{11}$/.test(videoId) || !title) continue;
         let channelName = 'Unknown';
         let viewCountText: string | null = null;
         let publishedTimeText: string | null = null;
@@ -144,6 +174,23 @@ export function parseYoutubeSearchResponse(
             else if (channelName === 'Unknown') channelName = txt;
           }
         }
+        const avatarBrowse =
+          lv.metadata?.lockupMetadataViewModel?.image?.decoratedAvatarViewModel?.rendererContext
+            ?.commandContext?.onTap?.innertubeCommand?.browseEndpoint;
+        const lvBrowseId =
+          typeof avatarBrowse?.browseId === 'string' && avatarBrowse.browseId.trim()
+            ? avatarBrowse.browseId.trim()
+            : null;
+        const lvCanonical =
+          typeof avatarBrowse?.canonicalBaseUrl === 'string' && avatarBrowse.canonicalBaseUrl.trim()
+            ? avatarBrowse.canonicalBaseUrl.trim()
+            : null;
+        const lvChannelUrl = lvCanonical
+          ? `https://www.youtube.com${lvCanonical}`
+          : lvBrowseId
+            ? `https://www.youtube.com/channel/${lvBrowseId}`
+            : null;
+
         let durationText: string | null = null;
         for (const overlay of lv.contentImage?.thumbnailViewModel?.overlays ?? []) {
           const badgeTxt = overlay?.thumbnailBottomOverlayViewModel?.badges?.[0]?.thumbnailBadgeViewModel?.text;
@@ -160,8 +207,8 @@ export function parseYoutubeSearchResponse(
           videoId,
           title,
           channelName,
-          channelId: null,
-          channelUrl: null,
+          channelId: lvBrowseId,
+          channelUrl: lvChannelUrl,
           viewCountText,
           publishedTimeText,
           durationText,
@@ -178,7 +225,7 @@ export function parseYoutubeSearchResponse(
 
       const videoId = vr.videoId.trim();
       const title = readRunsText(vr.title);
-      if (!videoId || !title) continue;
+      if (!/^[A-Za-z0-9_-]{11}$/.test(videoId) || !title) continue;
 
       const ownerRun = vr.ownerText?.runs?.[0] ?? vr.longBylineText?.runs?.[0];
       const channelName = readRunsText(vr.ownerText) || readRunsText(vr.longBylineText) || 'Unknown';
@@ -251,23 +298,33 @@ export function parseYoutubeCommentsResponse(
   for (const m of mutations) {
     const cep = m?.payload?.commentEntityPayload;
     if (!cep) continue;
-    const commentId = typeof cep?.properties?.commentId === 'string' ? cep.properties.commentId : '';
+    const commentId = typeof cep?.properties?.commentId === 'string' ? cep.properties.commentId.trim() : '';
     const text = typeof cep?.properties?.content?.content === 'string'
       ? cep.properties.content.content.trim()
       : '';
     if (!commentId || !text) continue;
 
     const replyCount = parseCompactCount(cep?.toolbar?.replyCount);
+    const authorDisplay =
+      typeof cep?.author?.displayName === 'string' && cep.author.displayName.trim()
+        ? cep.author.displayName.trim()
+        : 'YouTube User';
+    const authorChannelId =
+      typeof cep?.author?.channelId === 'string' && cep.author.channelId.trim()
+        ? cep.author.channelId.trim()
+        : null;
 
     comments.push({
       recordType: 'comment',
       videoId,
       commentId,
-      channelName: String(cep?.author?.displayName ?? 'YouTube User'),
-      authorChannelId: typeof cep?.author?.channelId === 'string' ? cep.author.channelId : null,
+      channelName: authorDisplay,
+      authorChannelId,
       text,
       publishedTimeText:
-        typeof cep?.properties?.publishedTime === 'string' ? cep.properties.publishedTime : null,
+        typeof cep?.properties?.publishedTime === 'string' && cep.properties.publishedTime.trim()
+          ? cep.properties.publishedTime.trim()
+          : null,
       likeCountText:
         typeof cep?.toolbar?.likeCountNotliked === 'string'
           ? cep.toolbar.likeCountNotliked.trim() || '0'
@@ -278,11 +335,12 @@ export function parseYoutubeCommentsResponse(
     });
   }
 
-  // Extract next pagination token from onResponseReceivedEndpoints
+  // Extract next pagination token (and classic commentRenderer fallback if mutations were absent) from onResponseReceivedEndpoints
   let nextToken: string | null = null;
   const endpoints = Array.isArray(data?.onResponseReceivedEndpoints)
     ? data.onResponseReceivedEndpoints
     : [];
+  const allowClassicFallback = comments.length === 0;
   for (const ep of endpoints) {
     const items =
       ep?.reloadContinuationItemsCommand?.continuationItems ??
@@ -292,6 +350,32 @@ export function parseYoutubeCommentsResponse(
       const tok = item?.continuationItemRenderer?.continuationEndpoint?.continuationCommand?.token;
       if (typeof tok === 'string' && tok.length > 10) {
         nextToken = tok;
+        continue;
+      }
+      if (allowClassicFallback) {
+        const cr = item?.commentThreadRenderer?.comment?.commentRenderer ?? item?.commentRenderer;
+        if (!cr) continue;
+        const commentId = typeof cr.commentId === 'string' ? cr.commentId.trim() : '';
+        const text = readRunsText(cr.contentText);
+        if (!commentId || !text) continue;
+        const authorChannelId =
+          typeof cr.authorEndpoint?.browseEndpoint?.browseId === 'string' &&
+          cr.authorEndpoint.browseEndpoint.browseId.trim()
+            ? cr.authorEndpoint.browseEndpoint.browseId.trim()
+            : null;
+        comments.push({
+          recordType: 'comment',
+          videoId,
+          commentId,
+          channelName: readRunsText(cr.authorText) || 'YouTube User',
+          authorChannelId,
+          text,
+          publishedTimeText: readRunsText(cr.publishedTimeText) || null,
+          likeCountText: readRunsText(cr.voteCount) || '0',
+          replyCount: parseCompactCount(cr.replyCount ?? readRunsText(item?.commentThreadRenderer?.replies?.commentRepliesRenderer?.viewReplies?.buttonRenderer?.text)),
+          videoUrl: `https://www.youtube.com/watch?v=${videoId}`,
+          scrapedAt: nowIso,
+        });
       }
     }
   }
@@ -306,19 +390,23 @@ export async function searchYoutubeVideos(
     maxVideos: number;
     country: string;
     language: string;
+    excludeVideoIds?: Set<string>;
     shouldStop?: () => boolean;
   },
 ): Promise<YoutubeSearchVideoRecord[]> {
+  const cleanQuery = params.query.trim();
+  if (!cleanQuery || params.maxVideos <= 0) return [];
   const collected: YoutubeSearchVideoRecord[] = [];
   const seenIds = new Set<string>();
   const seenTokens = new Set<string>();
   let continuation: string | null = null;
+  const maxPages = Math.min(20, Math.ceil(params.maxVideos / 12) + 2);
 
-  for (let page = 0; page < 12; page++) {
+  for (let page = 0; page < maxPages; page++) {
     if (collected.length >= params.maxVideos || params.shouldStop?.()) break;
     const body = continuation
       ? { context: INNERTUBE_CLIENT(params.language, params.country), continuation }
-      : { context: INNERTUBE_CLIENT(params.language, params.country), query: params.query };
+      : { context: INNERTUBE_CLIENT(params.language, params.country), query: cleanQuery };
 
     const res = await http.postJson('https://www.youtube.com/youtubei/v1/search?prettyPrint=false', body, {
       http2: false,
@@ -328,19 +416,19 @@ export async function searchYoutubeVideos(
     });
     if (res.statusCode !== 200 || !res.data) break;
 
-    const parsed = parseYoutubeSearchResponse(res.data, params.query);
+    const parsed = parseYoutubeSearchResponse(res.data, cleanQuery);
     if (parsed.videos.length === 0) break;
 
-    let addedOnPage = 0;
+    const seenBeforePage = seenIds.size;
     for (const v of parsed.videos) {
       if (collected.length >= params.maxVideos) break;
       if (seenIds.has(v.videoId)) continue;
       seenIds.add(v.videoId);
-      addedOnPage += 1;
+      if (params.excludeVideoIds?.has(v.videoId)) continue;
       collected.push(v);
     }
 
-    if (addedOnPage === 0 || !parsed.continuationToken || seenTokens.has(parsed.continuationToken)) break;
+    if (seenIds.size === seenBeforePage || !parsed.continuationToken || seenTokens.has(parsed.continuationToken)) break;
     seenTokens.add(parsed.continuationToken);
     continuation = parsed.continuationToken;
   }
@@ -358,7 +446,7 @@ export async function fetchYoutubeVideoComments(
     shouldStop?: () => boolean;
   },
 ): Promise<YoutubeCommentRecord[]> {
-  if (params.shouldStop?.()) return [];
+  if (params.maxComments <= 0 || params.shouldStop?.()) return [];
   const initialRes = await http.postJson<Record<string, any>>(
     'https://www.youtube.com/youtubei/v1/next?prettyPrint=false',
     {
@@ -380,8 +468,9 @@ export async function fetchYoutubeVideoComments(
   const collected: YoutubeCommentRecord[] = [];
   const seenIds = new Set<string>();
   const seenTokens = new Set<string>();
+  const maxPages = Math.min(35, Math.ceil(params.maxComments / 15) + 3);
 
-  for (let page = 0; page < 25 && token; page++) {
+  for (let page = 0; page < maxPages && token; page++) {
     if (collected.length >= params.maxComments || params.shouldStop?.() || seenTokens.has(token)) break;
     seenTokens.add(token);
     const res = await http.postJson(

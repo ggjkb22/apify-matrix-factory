@@ -91,6 +91,10 @@ jobs:
             echo "Cloud canary skipped (credentials not configured)"
             exit 0
           fi
+          if [[ ! "$APIFY_USERNAME" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::Invalid APIFY_USERNAME format"
+            exit 1
+          fi
           ACTORS=(
             google-ads-transparency-scraper
             youtube-transcript-extractor
@@ -127,12 +131,22 @@ jobs:
             esac
           }
           api=https://api.apify.com/v2
-          auth=(-H "Authorization: Bearer ${APIFY_API_TOKEN}")
+          auth_cfg="$(mktemp "${RUNNER_TEMP:-/tmp}/apify-canary-auth.XXXXXX")"
+          chmod 600 "$auth_cfg"
+          printf 'header = "Authorization: Bearer %s"\n' "$APIFY_API_TOKEN" > "$auth_cfg"
+          current_run_id=""
+          cleanup_canary() {
+            if [[ -n "$current_run_id" && -f "$auth_cfg" ]]; then
+              curl -fsS --max-time 15 -K "$auth_cfg" -X POST "${api}/actor-runs/${current_run_id}/abort" >/dev/null 2>&1 || true
+            fi
+            rm -f "$auth_cfg"
+          }
+          trap cleanup_canary EXIT INT TERM
           failed=0
           for slug in "${ACTORS[@]}"; do
-            echo "Checking ${slug} with a 0.01 USD per-run cap"
-            payload=$(canary_input_for "$slug")
-            if ! run=$(curl -fsS --max-time 80 -X POST "${auth[@]}" -H "Content-Type: application/json" \
+            echo "Checking ${slug} with a dual-layer 0.01 USD per-run cap"
+            payload=$(canary_input_for "$slug" | jq -c '. + {maxTotalChargeUsd: 0.01}')
+            if ! run=$(curl -fsS --max-time 80 -K "$auth_cfg" -X POST -H "Content-Type: application/json" \
               -d "$payload" "${api}/acts/${APIFY_USERNAME}~${slug}/runs?waitForFinish=60&timeout=120&maxTotalChargeUsd=0.01"); then
               echo "::error::Could not confirm run creation for ${slug}"
               failed=1
@@ -144,12 +158,15 @@ jobs:
               failed=1
               continue
             fi
+            current_run_id="$id"
             poll_failed=0
             for poll in 1 2; do
               status=$(jq -r '.data.status // empty' <<< "$run" || true)
               case "$status" in READY|RUNNING|TIMING-OUT|ABORTING) ;; *) break ;; esac
-              if ! run=$(curl -fsS --max-time 75 "${auth[@]}" "${api}/actor-runs/${id}?waitForFinish=60"); then
-                echo "::error::Could not confirm status for ${slug} run ${id}"
+              if ! run=$(curl -fsS --retry 2 --retry-delay 2 --max-time 75 -K "$auth_cfg" "${api}/actor-runs/${id}?waitForFinish=60"); then
+                echo "::error::Could not confirm status for ${slug} run ${id}; aborting run to protect concurrency/budget"
+                curl -fsS --max-time 15 -K "$auth_cfg" -X POST "${api}/actor-runs/${id}/abort" >/dev/null 2>&1 || true
+                current_run_id=""
                 failed=1
                 poll_failed=1
                 break
@@ -161,16 +178,18 @@ jobs:
             final_status=$(jq -r '.data.status // empty' <<< "$run" || true)
             if [[ "$final_status" != SUCCEEDED ]]; then
               case "$final_status" in
-                READY|RUNNING)
-                  curl -fsS --max-time 15 -X POST "${auth[@]}" "${api}/actor-runs/${id}/abort" >/dev/null 2>&1 || true
+                READY|RUNNING|TIMING-OUT)
+                  curl -fsS --max-time 15 -K "$auth_cfg" -X POST "${api}/actor-runs/${id}/abort" >/dev/null 2>&1 || true
                   ;;
               esac
+              current_run_id=""
               echo "::error::Unsuccessful or incomplete run (${final_status:-UNKNOWN}) for ${slug} (${id})"
               failed=1
               continue
             fi
+            current_run_id=""
             dataset=$(jq -r '.data.defaultDatasetId // empty' <<< "$run" || true)
-            if [[ -z "$dataset" ]] || ! curl -fsS --max-time 30 "${auth[@]}" "${api}/datasets/${dataset}/items?limit=1" | jq -e 'type == "array" and length >= 1' >/dev/null; then
+            if [[ -z "$dataset" ]] || ! curl -fsS --retry 2 --retry-delay 2 --max-time 30 -K "$auth_cfg" "${api}/datasets/${dataset}/items?limit=1" | jq -e 'type == "array" and length >= 1' >/dev/null; then
               echo "::error::No verified dataset output for ${slug} (${id})"
               failed=1
             fi
@@ -186,6 +205,7 @@ jobs:
         (github.event_name == 'schedule' && needs.live-canary-smoke.result == 'cancelled')
       )
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Send failure alert
         env:
@@ -193,6 +213,10 @@ jobs:
         run: |
           set -euo pipefail
           [[ -n "$WEBHOOK_URL" ]] || exit 0
+          if [[ "$WEBHOOK_URL" != https://* ]]; then
+            echo "::error::CANARY_ALERT_WEBHOOK_URL must use https://"
+            exit 1
+          fi
           message="Apify matrix check failed in ${GITHUB_REPOSITORY}: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           case "$WEBHOOK_URL" in
             https://open.feishu.cn/*|https://open.larksuite.com/*) format='{msg_type:"text",content:{text:$message}}' ;;
@@ -200,5 +224,5 @@ jobs:
             https://discord.com/*|https://discordapp.com/*) format='{content:$message}' ;;
             *) format='{text:$message}' ;;
           esac
-          jq -n --arg message "$message" "$format" | curl -fsS --max-time 20 -o /dev/null \
+          jq -n --arg message "$message" "$format" | curl -fsS --proto '=https' --retry 2 --retry-delay 2 --max-time 20 -o /dev/null \
             -H 'Content-Type: application/json' --data-binary @- "$WEBHOOK_URL"

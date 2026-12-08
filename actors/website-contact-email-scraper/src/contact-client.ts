@@ -69,7 +69,7 @@ const TECH_SIGNATURES: Array<{ name: string; htmlPattern?: RegExp; headerPattern
   { name: 'Crisp', htmlPattern: /client\.crisp\.chat|CRISP_WEBSITE_ID/i },
   { name: 'Drift', htmlPattern: /js\.driftt\.com|drift\.load/i },
   { name: 'Google Analytics / GTM', htmlPattern: /googletagmanager\.com|google-analytics\.com|gtag\(/i },
-  { name: 'Meta Pixel', htmlPattern: /connect\.facebook\.net\/.*\/fbevents\.js|fbq\(/i },
+  { name: 'Meta Pixel', htmlPattern: /connect\.facebook\.net\/[^"'\s<>]{1,120}\/fbevents\.js|fbq\(/i },
   { name: 'Klaviyo', htmlPattern: /static\.klaviyo\.com|_learnq\.push/i },
   { name: 'PostHog', htmlPattern: /app\.posthog\.com|us\.i\.posthog\.com|posthog\.init/i },
   { name: 'Mixpanel', htmlPattern: /cdn\.mxpnl\.com|mixpanel\.init/i },
@@ -102,9 +102,35 @@ export function parseBulkDomainsText(rawText?: string): string[] {
   return extracted;
 }
 
+function extractMetaContent(
+  html: string,
+  attrName: 'name' | 'property',
+  attrValue: string,
+): string | null {
+  const targetLower = attrValue.toLowerCase();
+  for (const tagMatch of html.matchAll(/<meta\b[^>]*>/gi)) {
+    const tag = tagMatch[0];
+    let matchedKey = false;
+    let contentVal: string | null = null;
+    for (const attr of tag.matchAll(/\b([a-zA-Z:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/g)) {
+      const key = (attr[1] ?? '').toLowerCase();
+      const val = attr[2] ?? attr[3] ?? attr[4] ?? '';
+      if (key === attrName && val.trim().toLowerCase() === targetLower) {
+        matchedKey = true;
+      } else if (key === 'content') {
+        contentVal = val;
+      }
+    }
+    if (matchedKey && contentVal && contentVal.trim()) {
+      return decodeBasicEntities(contentVal);
+    }
+  }
+  return null;
+}
+
 export function extractCompanyNameFromHtml(html: string): string | null {
   // 1. JSON-LD Organization / Corporation / LocalBusiness / WebSite name
-  for (const m of html.matchAll(/<script[^>]+type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)) {
+  for (const m of html.matchAll(/<script\b[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)) {
     const raw = (m[1] ?? '').trim();
     if (!raw || raw.length > 200_000) continue;
     try {
@@ -127,11 +153,9 @@ export function extractCompanyNameFromHtml(html: string): string | null {
   }
 
   // 2. OpenGraph og:site_name
-  const ogSite =
-    html.match(/<meta[^>]+property=["']og:site_name["'][^>]+content=["']([^"']+)["']/i) ??
-    html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:site_name["']/i);
-  if (ogSite?.[1]) {
-    const clean = decodeBasicEntities(ogSite[1]).slice(0, 120);
+  const ogSite = extractMetaContent(html, 'property', 'og:site_name');
+  if (ogSite) {
+    const clean = ogSite.slice(0, 120);
     if (clean.length >= 2) return clean;
   }
 
@@ -141,9 +165,13 @@ export function extractCompanyNameFromHtml(html: string): string | null {
 export function normalizeTargetUrl(raw: string): { url: string; origin: string; domain: string } | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) && !/^https?:\/\//i.test(trimmed)) {
+    return null;
+  }
   try {
     const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
     const u = new URL(withProto);
+    if (!['https:', 'http:'].includes(u.protocol)) return null;
     if (u.username || u.password || !u.hostname.includes('.')) return null;
     return {
       url: u.toString(),
@@ -157,11 +185,20 @@ export function normalizeTargetUrl(raw: string): { url: string; origin: string; 
 
 function decodeBasicEntities(s: string): string {
   return s
-    .replace(/&quot;/g, '"')
+    .replace(/&quot;/gi, '"')
     .replace(/&#39;|&apos;|&#x27;/gi, "'")
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&amp;/g, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&mdash;/gi, '—')
+    .replace(/&ndash;/gi, '–')
+    .replace(/&#(?:x([0-9a-f]+)|(\d+));/gi, (_, hex: string, dec: string) => {
+      const cp = hex ? parseInt(hex, 16) : Number(dec);
+      return cp > 0 && cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff)
+        ? String.fromCodePoint(cp)
+        : '';
+    })
+    .replace(/&amp;/gi, '&')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -198,12 +235,13 @@ export function extractEmailsFromHtml(html: string): string[] {
     if (isValidBusinessEmail(decoded)) found.add(decoded);
   }
 
-  // 2. Visible text & inline ld+json (strip executable <script> & <style> noise first)
+  // 2. Visible text & inline ld+json (strip comments, executable <script>, & <style> noise first)
   const cleaned = html
+    .replace(/<!--[\s\S]*?-->/g, ' ')
     .replace(/<script\b(?![^>]*application\/ld\+json)[^>]*>[\s\S]*?<\/script>/gi, ' ')
     .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
-    .replace(/\\u0040|&#64;|&#x40;/gi, '@')
-    .replace(/&#46;|&#x2e;/gi, '.')
+    .replace(/\\u0040|&#0*64;|&#x0*40;/gi, '@')
+    .replace(/&#0*46;|&#x0*2e;/gi, '.')
     .replace(/\\u00[0-9a-f]{2}/gi, ' ')
     .replace(/\s*(?:\[at\]|\(at\))\s*/gi, '@')
     .replace(/\s*(?:\[dot\]|\(dot\))\s*/gi, '.');
@@ -221,20 +259,30 @@ function isValidBusinessEmail(email: string): boolean {
   if (IGNORED_EMAIL_EXTENSIONS.test(email)) return false;
   const [local, domain] = email.split('@');
   if (!local || !domain || !domain.includes('.')) return false;
-  if (IGNORED_EMAIL_DOMAINS.has(domain)) return false;
+  if (
+    IGNORED_EMAIL_DOMAINS.has(domain) ||
+    /(?:^|\.)(?:sentry\.io|wixpress\.com|example\.(?:com|org|net)|invalid|localhost)$/i.test(domain)
+  ) {
+    return false;
+  }
   if (/^\d+x\d*$/i.test(local) || /^\d+x\./i.test(domain)) return false;
   if (/^(?:u00|x00|webpack|bundle|chunk|icon|logo|sprite|retina)/i.test(local)) return false;
   if (local.startsWith('.') || local.endsWith('.') || local.includes('..')) return false;
   return /^[a-z0-9._%+-]+@[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\.[a-z]{2,12}$/i.test(email);
 }
 
-function rankEmail(email: string): number {
-  const local = email.split('@')[0] ?? '';
-  if (/^(?:hello|hi|contact|info|sales|business|partners|partnerships|support|team|press|founders?)$/.test(local)) {
-    return 10;
+function rankEmail(email: string, siteDomain?: string): number {
+  const [local = '', domain = ''] = email.split('@');
+  let score = 5;
+  if (/^(?:hello|hi|contact|info|sales|business|partners?|partnerships|support|team|press|founders?)$/.test(local)) {
+    score = 10;
+  } else if (/no-?reply|donotreply|bounce|mailer-daemon/i.test(local)) {
+    score = -5;
   }
-  if (/no-?reply|donotreply|bounce|mailer-daemon/i.test(local)) return -5;
-  return 5;
+  if (siteDomain && (domain === siteDomain || domain.endsWith(`.${siteDomain}`))) {
+    score += 3;
+  }
+  return score;
 }
 
 export function extractPhonesFromHtml(html: string): string[] {
@@ -328,9 +376,12 @@ function normalizeUrlDedupKey(rawUrl: string): string {
 function discoverPrioritySubpages(html: string, baseUrl: string): string[] {
   const baseDomain = new URL(baseUrl).hostname.replace(/^www\./i, '').toLowerCase();
   const candidates = new Set<string>();
-  for (const m of html.matchAll(/href=["']([^"'#]+)["']/gi)) {
-    const href = (m[1] ?? '').trim();
-    if (!href || href.startsWith('mailto:') || href.startsWith('tel:') || href.startsWith('javascript:')) {
+  for (const m of html.matchAll(/\bhref=["']([^"']+)["']/gi)) {
+    const href = (m[1] ?? '').split('#')[0]?.trim() ?? '';
+    if (
+      !href ||
+      /^(?:mailto|tel|javascript|data):/i.test(href)
+    ) {
       continue;
     }
     try {
@@ -393,25 +444,30 @@ export async function extractContactsForDomain(
     timeoutMs: 12_000,
   });
 
-  if (homeRes.statusCode < 200 || homeRes.statusCode >= 300 || homeRes.text.trim().length < 50 ||
-      isUnusableHtmlPage(homeRes.text, homeRes.headers)) {
+  const homeCt = String(homeRes.headers['content-type'] ?? '').trim().toLowerCase();
+  const homeIsHtml = !homeCt || /^(?:text\/html|application\/xhtml\+xml)(?:\s*;|$)/.test(homeCt);
+  if (
+    homeRes.statusCode < 200 ||
+    homeRes.statusCode >= 300 ||
+    !homeIsHtml ||
+    homeRes.text.trim().length < 50 ||
+    isUnusableHtmlPage(homeRes.text, homeRes.headers)
+  ) {
     return null;
   }
 
   const processPage = (pageUrl: string, html: string, headers: Record<string, unknown>) => {
     crawledUrls.push(pageUrl);
     if (!title) {
-      const t = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+      const t = html.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i);
       if (t?.[1]) title = decodeBasicEntities(t[1]).slice(0, 180);
     }
     if (!companyName) {
       companyName = extractCompanyNameFromHtml(html);
     }
     if (!metaDescription) {
-      const d =
-        html.match(/<meta[^>]+name=["']description["'][^>]+content=["']([^"']+)["']/i) ??
-        html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+name=["']description["']/i);
-      if (d?.[1]) metaDescription = decodeBasicEntities(d[1]).slice(0, 320);
+      const desc = extractMetaContent(html, 'name', 'description');
+      if (desc) metaDescription = desc.slice(0, 320);
     }
     const pageLooksLikeContact = /\/(?:contact|support|demo|sales|reach-us|get-in-touch)/i.test(pageUrl);
     const formBlocks = html.match(/<form\b[^>]*>[\s\S]*?<\/form>/gi) ?? [];
@@ -470,7 +526,7 @@ export async function extractContactsForDomain(
         if (
           subRes.statusCode === 200 &&
           isHtml &&
-          subRes.text.length > 100 &&
+          subRes.text.trim().length >= 30 &&
           !isUnusableHtmlPage(subRes.text, subRes.headers)
         ) {
           processPage(subRes.url || subUrl, subRes.text, subRes.headers);
@@ -481,7 +537,9 @@ export async function extractContactsForDomain(
     }
   }
 
-  const emails = Array.from(allEmails).sort((a, b) => rankEmail(b) - rankEmail(a));
+  const emails = Array.from(allEmails).sort(
+    (a, b) => rankEmail(b, target.domain) - rankEmail(a, target.domain),
+  );
   if (!title && !companyName && !metaDescription && !emails.length && !allPhones.size
     && !allTech.size && !hasContactForm && !Object.values(socials).some(Boolean)) return null;
   return {

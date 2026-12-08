@@ -23,9 +23,9 @@ function slugToSnake(slug: string): string {
 }
 
 export function validateActorSlug(slug: string): void {
-  if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug)) {
+  if (slug.length < 3 || slug.length > 63 || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug)) {
     throw new Error(
-      `Invalid Actor slug "${slug}". Must be lowercase kebab-case (e.g., "tiktok-shop-product-scraper").`,
+      `Invalid Actor slug "${slug}". Must be 3–63 chars lowercase kebab-case (e.g., "tiktok-shop-product-scraper").`,
     );
   }
 }
@@ -37,12 +37,16 @@ export async function scaffoldActor(options: CreateActorOptions): Promise<{
   validateActorSlug(options.slug);
 
   const actorDir = path.resolve(options.rootDir, 'actors', options.slug);
-  const title = options.title ?? slugToTitle(options.slug);
+  const title = (options.title?.trim() || slugToTitle(options.slug));
   const eventName = options.eventName ?? 'item-scraped';
   const pricePerThousand = options.pricePerThousandUsd ?? 3.0;
   const pricePerItem = Number((pricePerThousand / 1000).toFixed(6));
-  if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(eventName) || eventName.startsWith('apify-')) {
-    throw new Error('Choose a lowercase, hyphen-separated custom event name.');
+  if (
+    eventName.length > 64 ||
+    !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(eventName) ||
+    eventName.startsWith('apify-')
+  ) {
+    throw new Error('Choose a lowercase, hyphen-separated custom event name (max 64 chars).');
   }
   if (!Number.isFinite(pricePerThousand) || pricePerThousand <= 0 || pricePerItem <= 0) {
     throw new Error('Price per 1,000 events must be finite and yield a positive per-event price.');
@@ -267,12 +271,14 @@ export interface ScrapedRecord {
 }
 
 async function fetchVerifiedPage(http: HttpEngine, query: string): Promise<ScrapedRecord | null> {
-  const targetUrl = query.includes('://') ? query : \`https://\${query}\`;
+  const cleanedQuery = query.trim();
+  if (!cleanedQuery) return null;
+  const targetUrl = cleanedQuery.includes('://') ? cleanedQuery : \`https://\${cleanedQuery}\`;
   const res = await http.request({ url: targetUrl, method: 'GET', publicTarget: true });
   if (res.statusCode !== 200 || isUnusableHtmlPage(res.text, res.headers)) return null;
-  const title = res.text.match(/<title[^>]*>([^<]+)<\\/title>/i)?.[1]?.trim();
+  const title = res.text.match(/<title[^>]*>([^<]+)<\\/title>/i)?.[1]?.replace(/\\s+/g, ' ').trim();
   if (!title) return null;
-  return { query, title, url: res.url, scrapedAt: new Date().toISOString() };
+  return { query: cleanedQuery, title, url: res.url, scrapedAt: new Date().toISOString() };
 }
 
 export const actorDefinition: DualModeActorDefinition<typeof InputSchema> = {
@@ -292,11 +298,16 @@ export const actorDefinition: DualModeActorDefinition<typeof InputSchema> = {
   extractMaxChargeUsd: (input) => input.maxTotalChargeUsd,
   runBatch: async ({ input, http, billing, log, isAborting }) => {
     let emitted = 0;
-    for (const query of input.queries) {
-      if (isAborting() || billing.isBudgetExhausted() || emitted >= input.maxItems) break;
+    const seenQueries = new Set<string>();
+    const limit = Math.min(input.maxItems, billing.estimateMaxAffordableItems('${eventName}'));
+    for (const rawQuery of input.queries) {
+      if (isAborting() || billing.isBudgetExhausted() || emitted >= limit) break;
+      const dedupeKey = rawQuery.trim().toLowerCase();
+      if (!dedupeKey || seenQueries.has(dedupeKey)) continue;
+      seenQueries.add(dedupeKey);
 
       try {
-        const record = await fetchVerifiedPage(http, query);
+        const record = await fetchVerifiedPage(http, rawQuery);
         if (!record) continue;
 
         const { pushed } = await billing.chargeAndPush(record, {
@@ -307,7 +318,7 @@ export const actorDefinition: DualModeActorDefinition<typeof InputSchema> = {
           log.info(\`Scraped verified item #\${emitted}: \${record.title}\`);
         }
       } catch (err) {
-        log.warning(\`Skipping "\${query}": \${err instanceof Error ? err.message : String(err)}\`);
+        log.warning(\`Skipping "\${rawQuery}": \${err instanceof Error ? err.message : String(err)}\`);
       }
     }
     return { emitted };
@@ -323,11 +334,15 @@ export const actorDefinition: DualModeActorDefinition<typeof InputSchema> = {
       },
       handler: async ({ args, http, billing }) => {
         const items: ScrapedRecord[] = [];
+        const seenQueries = new Set<string>();
         const limit = Math.min(args.maxItems, billing.estimateMaxAffordableItems('${eventName}'));
-        for (const query of args.queries) {
-          if (items.length >= limit) break;
+        for (const rawQuery of args.queries) {
+          if (items.length >= limit || billing.isBudgetExhausted()) break;
+          const dedupeKey = rawQuery.trim().toLowerCase();
+          if (!dedupeKey || seenQueries.has(dedupeKey)) continue;
+          seenQueries.add(dedupeKey);
           try {
-            const record = await fetchVerifiedPage(http, query);
+            const record = await fetchVerifiedPage(http, rawQuery);
             if (record) items.push(record);
           } catch {
             // Skip unreachable target in batch MCP call
@@ -418,14 +433,22 @@ This Actor natively exposes a **Streamable HTTP MCP Server** at \`/mcp\`:
 
 **Available MCP Tool:** \`${mcpToolName}\`
 
+You can also connect via the official **Apify Multi-Tool MCP Gateway**:
+
+\`\`\`text
+https://mcp.apify.com/?tools=<ACTOR-OWNER-USERNAME>/${options.slug}
+\`\`\`
+
 ---
 
 ## 5. Frequently Asked Questions (FAQ)
 
 - **Am I charged if a target returns 404, empty data, or blocks the request?**
-  No result event is charged. Our built-in \`BillingGuard\` inspects every record before billing and suppresses charges on empty or blocked responses.
+  No result event is charged. Our built-in \`BillingGuard\` inspects every record before billing and suppresses charges on empty, malformed, or blocked responses.
+- **Are duplicate input queries billed twice?**
+  **No.** Duplicate targets in a batch or MCP call are automatically deduplicated before network requests and billing.
 - **Do I need expensive residential proxies or cookies?**
-  **No.** Pure HTTP/2 fingerprint rotation works out of the box with zero cookies required.
+  **No.** Pure HTTP fingerprint rotation works out of the box with zero cookies or headless browser overhead.
 - **How do I cap my spend?**
   Set \`maxTotalChargeUsd\` in input or configure Apify's native *Maximum cost per run* limit in Console.
 `;

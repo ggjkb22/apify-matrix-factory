@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { defineMcpTool, type DualModeActorDefinition } from '@factory/actor-core';
-import { scrapeAtsCompanyJobs, type AtsJobRecord } from './ats-jobs-client.js';
+import { parseAtsBoardTarget, scrapeAtsCompanyJobs, type AtsJobRecord } from './ats-jobs-client.js';
 
 export const AtsTechJobsInputSchema = z.object({
   boards: z
@@ -53,9 +53,23 @@ export const atsTechJobsActorDefinition: DualModeActorDefinition<typeof AtsTechJ
     let boardsProcessed = 0;
     let boardsFailed = 0;
     const seen = new Set<string>();
+    const seenBoards = new Set<string>();
 
     for (const board of input.boards) {
-      if (isAborting()) break;
+      if (isAborting() || billing.estimateMaxAffordableItems('job-scraped') <= 0) break;
+      const parsedBoard = parseAtsBoardTarget(board);
+      if (parsedBoard) {
+        const boardKey = `${parsedBoard.provider}:${parsedBoard.region ?? 'global'}:${parsedBoard.slug}`;
+        if (seenBoards.has(boardKey)) continue;
+        seenBoards.add(boardKey);
+      }
+
+      const affordable = Math.min(
+        input.maxJobsPerBoard,
+        billing.estimateMaxAffordableItems('job-scraped'),
+      );
+      if (affordable <= 0) break;
+
       let jobs: AtsJobRecord[];
       try {
         jobs = await scrapeAtsCompanyJobs(http, {
@@ -63,7 +77,7 @@ export const atsTechJobsActorDefinition: DualModeActorDefinition<typeof AtsTechJ
           keywordFilter: input.keywordFilter,
           locationFilter: input.locationFilter,
           remoteOnly: input.remoteOnly,
-          maxJobs: input.maxJobsPerBoard,
+          maxJobs: affordable,
         });
       } catch (err) {
         boardsFailed += 1;
@@ -76,7 +90,7 @@ export const atsTechJobsActorDefinition: DualModeActorDefinition<typeof AtsTechJ
 
       let pushedCount = 0;
       for (const job of jobs) {
-        if (isAborting()) break;
+        if (isAborting() || billing.estimateMaxAffordableItems('job-scraped') <= 0) break;
         const key = `${job.atsProvider}/${job.companySlug}/${job.jobId}`;
         if (seen.has(key)) continue;
         seen.add(key);
@@ -111,13 +125,21 @@ export const atsTechJobsActorDefinition: DualModeActorDefinition<typeof AtsTechJ
         remoteOnly: z.boolean().default(false),
         maxJobs: z.number().int().min(1).max(100).default(15),
       },
-      handler: async ({ args, http }) => {
+      handler: async ({ args, http, billing }) => {
+        const maxJobs = Math.min(args.maxJobs, billing.estimateMaxAffordableItems('job-scraped'));
+        if (maxJobs <= 0) {
+          return {
+            items: [],
+            chargeEventName: 'job-scraped',
+            summaryText: `Budget insufficient to fetch ATS jobs for "${args.boardTarget}".`,
+          };
+        }
         const jobs = await scrapeAtsCompanyJobs(http, {
           boardTarget: args.boardTarget,
           keywordFilter: args.keywordFilter,
           locationFilter: args.locationFilter,
           remoteOnly: args.remoteOnly,
-          maxJobs: args.maxJobs,
+          maxJobs,
         });
         return {
           items: jobs,

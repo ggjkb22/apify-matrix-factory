@@ -22,19 +22,19 @@ export interface MarkdownPageRecord {
 
 function decodeHtmlEntities(s: string): string {
   return s
-    .replace(/&quot;/g, '"')
+    .replace(/&quot;/gi, '"')
     .replace(/&#39;|&apos;|&#x27;/gi, "'")
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&nbsp;/g, ' ')
-    .replace(/&mdash;/g, '—')
-    .replace(/&ndash;/g, '–')
-    .replace(/&hellip;/g, '…')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&mdash;/gi, '—')
+    .replace(/&ndash;/gi, '–')
+    .replace(/&hellip;/gi, '…')
     .replace(/&#(?:x([0-9a-f]+)|(\d+));/gi, (_, hex: string, code: string) => {
       const n = hex ? parseInt(hex, 16) : Number(code);
       return n > 0 && n <= 0x10ffff && (n < 0xd800 || n > 0xdfff) ? String.fromCodePoint(n) : '';
     })
-    .replace(/&amp;/g, '&');
+    .replace(/&amp;/gi, '&');
 }
 
 function stripInlineTags(html: string): string {
@@ -43,18 +43,46 @@ function stripInlineTags(html: string): string {
     .trim();
 }
 
+function parseHtmlTagAttributes(tag: string): Map<string, string> {
+  const attrs = new Map<string, string>();
+  for (const m of tag.matchAll(/\b([a-zA-Z:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/g)) {
+    const key = (m[1] ?? '').toLowerCase();
+    const val = m[2] ?? m[3] ?? m[4] ?? '';
+    if (key && !attrs.has(key)) {
+      attrs.set(key, val);
+    }
+  }
+  return attrs;
+}
+
 function extractMeta(html: string, nameOrProp: string): string | null {
-  const escaped = nameOrProp.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const re1 = new RegExp(
-    `<meta[^>]+(?:name|property)=["']${escaped}["'][^>]+content=["']([^"']+)["']`,
-    'i',
-  );
-  const re2 = new RegExp(
-    `<meta[^>]+content=["']([^"']+)["'][^>]+(?:name|property)=["']${escaped}["']`,
-    'i',
-  );
-  const m = html.match(re1) ?? html.match(re2);
-  return m?.[1] ? decodeHtmlEntities(m[1]).trim() : null;
+  const target = nameOrProp.toLowerCase();
+  for (const tagMatch of html.matchAll(/<meta\b[^>]*>/gi)) {
+    const attrs = parseHtmlTagAttributes(tagMatch[0]);
+    const key = (attrs.get('name') ?? attrs.get('property') ?? '').trim().toLowerCase();
+    if (key === target) {
+      const content = attrs.get('content');
+      if (content !== undefined) {
+        const clean = decodeHtmlEntities(content).trim();
+        if (clean) return clean;
+      }
+    }
+  }
+  return null;
+}
+
+function extractCanonicalHref(html: string): string | null {
+  for (const tagMatch of html.matchAll(/<link\b[^>]*>/gi)) {
+    const attrs = parseHtmlTagAttributes(tagMatch[0]);
+    const rel = (attrs.get('rel') ?? '').trim().toLowerCase();
+    if (rel.split(/\s+/).includes('canonical')) {
+      const href = attrs.get('href');
+      if (href && href.trim()) {
+        return decodeHtmlEntities(href).trim();
+      }
+    }
+  }
+  return null;
 }
 
 function selectPrimaryContentHtml(html: string): string {
@@ -98,17 +126,20 @@ export function htmlToCleanMarkdown(
 
   // Preserve <pre><code> blocks with placeholders so inline cleanup doesn't mangle indentation
   const codeBlocks: string[] = [];
-  content = content.replace(
-    /<pre\b[^>]*>\s*(?:<code\b([^>]*)>)?([\s\S]*?)(?:<\/code>)?\s*<\/pre>/gi,
-    (_, codeAttrs = '', codeInner = '') => {
-      const langMatch = String(codeAttrs).match(/language-([a-z0-9_+-]+)/i);
+  content = content.replace(/\u0000/g, '').replace(
+    /<pre\b([^>]*)>\s*(?:<code\b([^>]*)>)?([\s\S]*?)(?:<\/code>)?\s*<\/pre>/gi,
+    (_, preAttrs = '', codeAttrs = '', codeInner = '') => {
+      const combinedAttrs = `${String(codeAttrs)} ${String(preAttrs)}`;
+      const langMatch = combinedAttrs.match(
+        /(?:language-|lang-|data-language=["']?|data-lang=["']?)([a-z0-9_+#-]+)/i,
+      );
       const lang = langMatch?.[1] ?? '';
       const cleanCode = decodeHtmlEntities(
         String(codeInner).replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]+>/g, ''),
       ).trimEnd();
       const idx = codeBlocks.length;
       codeBlocks.push(`\n\n\`\`\`${lang}\n${cleanCode}\n\`\`\`\n\n`);
-      return `\n__CODE_BLOCK_${idx}__\n`;
+      return `\n\u0000CODE_BLOCK_${idx}\u0000\n`;
     },
   );
 
@@ -136,18 +167,24 @@ export function htmlToCleanMarkdown(
       const t = stripInlineTags(inner);
       return t ? `*${t}*` : '';
     })
-    .replace(/<a\b[^>]*href=(?:["']([^"'#]+)["']|([^\s>"'#]+))[^>]*>([\s\S]*?)<\/a>/gi, (_, qHref, uHref, inner) => {
-      const href = (qHref || uHref || '').trim();
-      const label = stripInlineTags(inner);
-      if (!label) return '';
-      if (!includeLinks || !href || /^(?:javascript|mailto|tel):/i.test(href)) return label;
-      try {
-        const abs = new URL(href, baseUrl).toString();
-        return `[${label}](${abs})`;
-      } catch {
-        return label;
-      }
-    });
+    .replace(
+      /<a\b[^>]*\bhref=(?:"([^"]*)"|'([^']*)'|([^\s>"']+))[^>]*>([\s\S]*?)<\/a>/gi,
+      (_, dqHref, sqHref, uHref, inner) => {
+        const href = decodeHtmlEntities(String(dqHref ?? sqHref ?? uHref ?? '')).trim();
+        const label = stripInlineTags(inner);
+        if (!label) return '';
+        if (!includeLinks || !href || href.startsWith('#') || /^(?:javascript|mailto|tel|data):/i.test(href)) {
+          return label;
+        }
+        try {
+          const u = new URL(href, baseUrl);
+          if (u.protocol !== 'http:' && u.protocol !== 'https:') return label;
+          return `[${label}](${u.toString()})`;
+        } catch {
+          return label;
+        }
+      },
+    );
 
   // Blockquotes, list items, GFM tables, paragraphs, line breaks
   content = content
@@ -193,16 +230,16 @@ export function htmlToCleanMarkdown(
     .trim();
 
   // A callback preserves literal dollar signs and blank lines in source code.
-  md = md.replace(/__CODE_BLOCK_(\d+)__/g, (match, index) => codeBlocks[Number(index)] ?? match).trim();
+  md = md.replace(/\u0000CODE_BLOCK_(\d+)\u0000/g, (match, index) => codeBlocks[Number(index)] ?? match).trim();
 
   return { markdown: md, headings };
 }
 
 export function extractLinksFromHtml(html: string, baseUrl: string, limit = 100): string[] {
   const found = new Set<string>();
-  for (const m of html.matchAll(/<a\b[^>]*href=(?:["']([^"'#]+)["']|([^\s>"'#]+))/gi)) {
-    const raw = (m[1] ?? m[2] ?? '').trim();
-    if (!raw || /^(?:javascript|mailto|tel|data):/i.test(raw)) continue;
+  for (const m of html.matchAll(/<a\b[^>]*\bhref=(?:"([^"]*)"|'([^']*)'|([^\s>"']+))/gi)) {
+    const raw = decodeHtmlEntities(String(m[1] ?? m[2] ?? m[3] ?? '')).trim();
+    if (!raw || raw.startsWith('#') || /^(?:javascript|mailto|tel|data):/i.test(raw)) continue;
     try {
       const u = new URL(raw, baseUrl);
       if (u.protocol === 'http:' || u.protocol === 'https:') {
@@ -286,10 +323,16 @@ export async function extractMarkdownPage(
   },
 ): Promise<MarkdownPageRecord | null> {
   const trimmed = params.url.trim();
+  if (!trimmed || (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) && !/^https?:\/\//i.test(trimmed))) {
+    return null;
+  }
   const normalizedUrl = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
   let parsedUrl: URL;
   try {
     parsedUrl = new URL(normalizedUrl);
+    if (!['https:', 'http:'].includes(parsedUrl.protocol) || parsedUrl.username || parsedUrl.password) {
+      return null;
+    }
   } catch {
     return null;
   }
@@ -334,12 +377,10 @@ export async function extractMarkdownPage(
       extractMeta(html, 'og:title') ||
       parsedUrl.hostname;
 
-    const canonicalMatch = html.match(
-      /<link[^>]+rel=["']canonical["'][^>]+href=["']([^"']+)["']/i,
-    );
-    if (canonicalMatch?.[1]) {
+    const canonicalHref = extractCanonicalHref(html);
+    if (canonicalHref) {
       try {
-        const canonical = new URL(decodeHtmlEntities(canonicalMatch[1]), finalUrl);
+        const canonical = new URL(canonicalHref, finalUrl);
         if (canonical.protocol === 'http:' || canonical.protocol === 'https:') canonicalUrl = canonical.href;
       } catch { /* An invalid optional canonical link does not invalidate the page. */ }
     }
@@ -367,14 +408,24 @@ export async function extractMarkdownPage(
   }
   if (markdown.length > params.maxChars) {
     const marker = '\n\n...[truncated]';
-    markdown = markdown.slice(0, params.maxChars - marker.length) + marker;
+    const cutLen = Math.max(0, params.maxChars - marker.length);
+    let prefix = markdown.slice(0, cutLen);
+    if (prefix.length > 0) {
+      const lastCode = prefix.charCodeAt(prefix.length - 1);
+      if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+        prefix = prefix.slice(0, -1);
+      }
+    }
+    markdown = prefix + marker;
   }
 
   let wordCount = 0;
   for (const part of new Intl.Segmenter(undefined, { granularity: 'word' }).segment(markdown)) {
     if (part.isWordLike) wordCount++;
   }
-  const estimatedTokens = Math.ceil(markdown.length / 4);
+  const cjkCount = (markdown.match(/[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\uac00-\ud7af]/g) ?? []).length;
+  const nonCjkLength = markdown.length - cjkCount;
+  const estimatedTokens = Math.max(1, Math.ceil(nonCjkLength / 4 + cjkCount * 1.2));
 
   return {
     url: finalUrl,

@@ -57,13 +57,57 @@ const repoRoot = path.resolve(__dirname, '../../..');
 const cliRequire = createRequire(import.meta.url);
 const tsupDir = path.dirname(cliRequire.resolve('tsup/package.json'));
 const tsupEntry = path.join(tsupDir, cliRequire('tsup/package.json').bin.tsup);
-const buildActor = (cwd: string) => execFileAsync(process.execPath, [tsupEntry], { cwd });
+const buildActor = (cwd: string) =>
+  execFileAsync(process.execPath, [tsupEntry], {
+    cwd,
+    timeout: 120_000,
+    maxBuffer: 10 * 1024 * 1024,
+  });
 const busyActors = new Set<string>();
 const MAX_CONCURRENT_CLOUD_PUSHES = 2;
 let activeCloudPushes = 0;
 
 class RequestError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
+}
+
+function safeDecodeURIComponent(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw new RequestError(400, '非法请求路径参数');
+  }
+}
+
+function assertValidActorSlug(slug: string): void {
+  try {
+    validateActorSlug(slug);
+  } catch (err) {
+    throw new RequestError(400, err instanceof Error ? err.message : '无效的 Actor 标识');
+  }
+}
+
+async function assertLocalActorExists(actorDir: string, slug: string): Promise<void> {
+  const stat = await fs.stat(path.join(actorDir, '.actor', 'actor.json')).catch(() => null);
+  if (!stat || !stat.isFile()) {
+    throw new RequestError(404, `未找到本地项目 actors/${slug}`);
+  }
+}
+
+function createRequestSignal(res: ServerResponse, timeoutMs = 45_000): {
+  signal: AbortSignal;
+  cleanup: () => void;
+} {
+  const disconnectController = new AbortController();
+  const onClose = () => {
+    if (!res.writableEnded) disconnectController.abort();
+  };
+  res.once('close', onClose);
+  const signal = AbortSignal.any([disconnectController.signal, AbortSignal.timeout(timeoutMs)]);
+  return {
+    signal,
+    cleanup: () => res.removeListener('close', onClose),
+  };
 }
 
 async function withActorFiles<T>(slug: string, work: () => Promise<T>): Promise<T> {
@@ -207,7 +251,11 @@ async function fetchStorePage(params: Record<string, string | number>, proxyUrl 
       if (res.statusCode !== 200) {
         throw new Error(`Apify Store API HTTP ${res.statusCode}`);
       }
-      return JSON.parse(res.body) as StoreListResponse;
+      const parsed = JSON.parse(res.body) as StoreListResponse;
+      if (!parsed || typeof parsed !== 'object' || !parsed.data || !Array.isArray(parsed.data.items)) {
+        throw new Error('Apify Store API 返回了无效的数据结构');
+      }
+      return parsed;
     } catch (err) {
       lastErr = err;
       if (attempt < 3) {
@@ -241,6 +289,7 @@ const SEO_PRESETS: Record<
     seoTitle: string;
     seoDescription: string;
     pricingNote: string;
+    categories: string[];
   }
 > = {
   'google-ads-transparency-scraper': {
@@ -248,84 +297,98 @@ const SEO_PRESETS: Record<
     seoDescription:
       'Scrape active competitor Google Search, Display & YouTube Video ads from Google Ads Transparency Center by domain or advertiser ID. Pure HTTP + MCP Server.',
     pricingNote: 'ad-scraped: $2.00/1k (FREE) -> $1.40/1k (GOLD) | ad-detail-enriched: $3.00/1k (FREE)',
+    categories: ['MARKETING', 'LEAD_GENERATION', 'AUTOMATION'],
   },
   'youtube-transcript-extractor': {
     seoTitle: 'YouTube Transcript & Shorts Subtitle Extractor (Fast + MCP)',
     seoDescription:
       'Extract clean LLM-ready full transcripts, millisecond timestamps & multilingual subtitles from YouTube videos and Shorts in <15KB. Free on captionless videos.',
     pricingNote: 'video-transcribed: $2.50/1k (FREE) -> $1.75/1k (GOLD) | 无字幕或私有视频免结果费',
+    categories: ['VIDEOS', 'AI', 'SOCIAL_MEDIA'],
   },
   'apple-app-store-scraper': {
     seoTitle: 'Apple App Store & Customer Reviews Scraper (ASO + MCP API)',
     seoDescription:
       'Extract iOS app metadata, ASO search rankings & 1–5 star customer reviews across 175+ Apple storefronts via fast pure HTTP + Standby MCP Server.',
     pricingNote: 'review-scraped: $0.50/1k (Primary) | app-scraped: $2.50/1k',
+    categories: ['ECOMMERCE', 'AI', 'DEVELOPER_TOOLS'],
   },
   'google-news-rss-scraper': {
     seoTitle: 'Google News Real-Time Scraper & Brand Monitor (Fast + MCP)',
     seoDescription:
       'Monitor real-time Google News headlines, publishers & links by keyword, country & time window (1h/1d/7d/30d). Deduplicated pure HTTP + MCP Server.',
     pricingNote: 'article-scraped: $2.00/1k (FREE) -> $1.40/1k (GOLD) | 跨关键词自动去重',
+    categories: ['NEWS', 'AI', 'AUTOMATION'],
   },
   'shopify-store-products-scraper': {
     seoTitle: 'Shopify Store Products, Prices & Stock Scraper (Fast + MCP)',
     seoDescription:
       'Scrape full Shopify product catalogs, SKU variants, min/max prices, discount percentages & stock availability from any public Shopify store + MCP.',
     pricingNote: 'product-scraped: $2.50/1k (FREE) -> $1.75/1k (GOLD) | 比同类低价一半',
+    categories: ['ECOMMERCE', 'LEAD_GENERATION', 'AUTOMATION'],
   },
   'website-contact-email-scraper': {
     seoTitle: 'Website Email, Phone, Social & Tech Stack Scraper (+ MCP)',
     seoDescription:
       'Extract verified business emails, phones, LinkedIn/X/Instagram links & website tech stack from company domains via fast pure HTTP + Standby MCP Server.',
     pricingNote: 'domain-enriched: $2.50/1k (FREE) -> $1.75/1k (GOLD) | 死链/空站免结果费',
+    categories: ['LEAD_GENERATION', 'BUSINESS', 'AUTOMATION'],
   },
   'google-play-store-scraper': {
     seoTitle: 'Google Play Store & Reviews Scraper (Android ASO + MCP)',
     seoDescription:
       'Scrape Android app metadata, ratings, install counts, ASO search rankings & paginated 1–5 star Google Play customer reviews via pure HTTP + MCP Server.',
     pricingNote: 'review-scraped: $0.50/1k (Primary) | app-scraped: $2.50/1k',
+    categories: ['ECOMMERCE', 'AI', 'DEVELOPER_TOOLS'],
   },
   'youtube-search-comments-scraper': {
     seoTitle: 'YouTube Search & Comments Scraper (Fast Innertube + MCP)',
     seoDescription:
       'Search YouTube videos by keyword & extract paginated viewer comments, likes, channel URLs & view counts via pure HTTP Innertube API + Standby MCP.',
     pricingNote: 'video-scraped: $1.50/1k (Primary) | comment-scraped: $0.50/1k',
+    categories: ['SOCIAL_MEDIA', 'VIDEOS', 'AI'],
   },
   'google-autocomplete-scraper': {
     seoTitle: 'Google Autocomplete & SEO Keyword Expander (A-Z + MCP)',
     seoDescription:
       'Extract deduplicated Google, YouTube, News & Shopping autocomplete long-tail SEO keywords with A–Z & question modifiers via fast pure HTTP + MCP.',
     pricingNote: 'keyword-expanded: $0.80/1k (FREE) -> $0.56/1k (GOLD) | 极速零代理',
+    categories: ['SEO_TOOLS', 'MARKETING', 'AI'],
   },
   'ats-tech-jobs-scraper': {
     seoTitle: 'Greenhouse, Lever & Ashby Tech Jobs Scraper (API + MCP)',
     seoDescription:
       'Scrape live tech job openings, departments, remote status, salaries & apply URLs from Greenhouse, Lever & Ashby company boards via official JSON + MCP.',
     pricingNote: 'job-scraped: $1.80/1k (FREE) -> $1.26/1k (GOLD) | 官方 JSON 永不封禁',
+    categories: ['JOBS', 'LEAD_GENERATION', 'AUTOMATION'],
   },
   'email-verifier-validator': {
     seoTitle: 'Bulk Email Verifier & Validator — Live MX/SPF/DMARC + MCP',
     seoDescription:
       'Verify bulk emails at $0.80/1k via live DNS MX, SPF & DMARC checks, disposable & role detection, mail provider fingerprinting & typo fixes + Standby MCP.',
     pricingNote: 'email-verified: $0.80/1k (FREE) -> $0.56/1k (GOLD) | 实时 DoH DNS 零封禁',
+    categories: ['LEAD_GENERATION', 'AUTOMATION'],
   },
   'youtube-channel-videos-scraper': {
     seoTitle: 'YouTube Channel, Videos & Shorts Scraper — No API Key + MCP',
     seoDescription:
       'Fast pure-HTTP YouTube channel scraper for subscriber stats, bio emails, long-form videos & Shorts with pagination via InnerTube JSON + Standby MCP.',
     pricingNote: 'video-scraped: $1.20/1k (Primary) | channel-scraped: $2.50/1k',
+    categories: ['SOCIAL_MEDIA', 'VIDEOS', 'AI'],
   },
   'linkedin-ad-library-scraper': {
     seoTitle: 'LinkedIn Ad Library Scraper — B2B Ads No Cookies + MCP',
     seoDescription:
       'Scrape B2B competitor ads, full copy, formats, preview images & disclosures from LinkedIn Ad Library without cookies or browsers + Standby MCP.',
     pricingNote: 'ad-scraped: $2.00/1k (FREE) -> $1.40/1k (GOLD) | 免登录抓 B2B 竞品广告',
+    categories: ['SOCIAL_MEDIA', 'LEAD_GENERATION'],
   },
   'website-markdown-rag-scraper': {
     seoTitle: 'Website & Sitemap to LLM Markdown Extractor — RAG + MCP',
     seoDescription:
       'Ultra-fast pure-HTTP webpage & sitemap to clean Markdown converter with headings, metadata & token counts for RAG pipelines & AI agents + Standby MCP.',
     pricingNote: 'page-extracted: $1.50/1k (FREE) -> $1.05/1k (GOLD) | 专为 LLM/RAG 打造',
+    categories: ['AI', 'DEVELOPER_TOOLS', 'AUTOMATION'],
   },
 };
 
@@ -368,9 +431,12 @@ async function scanLocalActors() {
       const distStat = await fs.stat(distPath).catch(() => null);
 
       const seo = SEO_PRESETS[slug] ?? {
-        seoTitle: `${actorJson.title ?? slug} (Pay-Per-Event + MCP)`,
-        seoDescription: actorJson.description ?? '',
+        seoTitle: `${actorJson.title ?? slug} (Pay-Per-Event + MCP)`.slice(0, 60),
+        seoDescription: String(actorJson.description ?? '').slice(0, 160),
         pricingNote: 'Pay-Per-Event (PPE) 阶梯计费',
+        categories: Array.isArray(actorJson.categories) && actorJson.categories.length > 0
+          ? actorJson.categories
+          : ['AUTOMATION', 'AI', 'DEVELOPER_TOOLS'],
       };
 
       const fallbackSummary = summarizeActorInChinese(slug, actorJson.title ?? slug);
@@ -560,7 +626,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
 
     const body = await readJsonBody(req);
     const slug = String(body.slug ?? '').trim();
-    validateActorSlug(slug);
+    assertValidActorSlug(slug);
     const actorDir = path.join(repoRoot, 'actors', slug);
 
     const localActors = await scanLocalActors();
@@ -587,6 +653,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
           description: targetMeta.description,
           seoTitle: targetMeta.seoTitle,
           seoDescription: targetMeta.seoDescription,
+          categories: targetMeta.categories,
           syncMetadata: Boolean(body.syncMetadata),
           proxyUrl: activeProxyUrl || undefined,
         });
@@ -609,7 +676,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
       sendJson(res, 401, { ok: false, error: '未登录 Apify 账号' });
       return;
     }
-    const buildId = decodeURIComponent(route.slice('/api/apify/builds/'.length)).trim();
+    const buildId = safeDecodeURIComponent(route.slice('/api/apify/builds/'.length)).trim();
     if (!/^[A-Za-z0-9]{10,32}$/.test(buildId)) {
       throw new RequestError(400, '无效的云端构建 ID');
     }
@@ -624,12 +691,14 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
 
   // 2. Single Actor Detail Inspection
   if (route.startsWith('/api/actors/') && req.method === 'GET') {
-    const slug = decodeURIComponent(route.slice('/api/actors/'.length));
-    validateActorSlug(slug);
+    const slug = safeDecodeURIComponent(route.slice('/api/actors/'.length));
+    assertValidActorSlug(slug);
     const dir = path.join(repoRoot, 'actors', slug);
-    const [actorJson, inputSchema, datasetSchema, pkgJson, readme] = await Promise.all([
+    await assertLocalActorExists(dir, slug);
+    const [actorJson, inputSchema, outputSchema, datasetSchema, pkgJson, readme] = await Promise.all([
       fs.readFile(path.join(dir, '.actor', 'actor.json'), 'utf8'),
       fs.readFile(path.join(dir, '.actor', 'input_schema.json'), 'utf8'),
+      fs.readFile(path.join(dir, '.actor', 'output_schema.json'), 'utf8').catch(() => '{}'),
       fs.readFile(path.join(dir, '.actor', 'dataset_schema.json'), 'utf8'),
       fs.readFile(path.join(dir, 'package.json'), 'utf8'),
       fs.readFile(path.join(dir, 'README.md'), 'utf8').catch(() => ''),
@@ -639,6 +708,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
       slug,
       actorJson: JSON.parse(actorJson),
       inputSchema: JSON.parse(inputSchema),
+      outputSchema: JSON.parse(outputSchema),
       datasetSchema: JSON.parse(datasetSchema),
       packageJson: JSON.parse(pkgJson),
       readme,
@@ -652,9 +722,20 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
     const candidate = String(body.proxyUrl ?? '').trim();
     if (candidate) {
       if (!URL.canParse(candidate)) throw new RequestError(400, '代理地址无效');
-      const proto = new URL(candidate).protocol;
-      if (!['http:', 'https:', 'socks5:', 'socks5h:'].includes(proto)) {
+      const parsedProxy = new URL(candidate);
+      if (!['http:', 'https:', 'socks5:', 'socks5h:'].includes(parsedProxy.protocol)) {
         throw new RequestError(400, '代理协议仅支持 http / https / socks5 / socks5h');
+      }
+      if (!parsedProxy.hostname || parsedProxy.pathname !== '/' || parsedProxy.search || parsedProxy.hash) {
+        throw new RequestError(400, '代理地址仅允许包含协议、主机与端口');
+      }
+      const lowerHost = parsedProxy.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+      if (
+        lowerHost === 'metadata.google.internal' ||
+        lowerHost.startsWith('169.254.') ||
+        lowerHost.startsWith('fe80:')
+      ) {
+        throw new RequestError(400, '禁止将链路本地或云元数据地址配置为代理');
       }
     }
     const t0 = Date.now();
@@ -753,7 +834,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
 
   // 6. Radar: Competitor Creator Portfolio Teardown
   if (route === '/api/radar/creator' && req.method === 'GET') {
-    const username = (url.searchParams.get('username') ?? '').trim();
+    const username = (url.searchParams.get('username') ?? '').trim().replace(/^@+/, '').trim();
     const skipCache = url.searchParams.get('refresh') === '1';
     if (!username) {
       sendJson(res, 400, { ok: false, error: '请输入对标开发者用户名' });
@@ -768,7 +849,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
 
     const t0 = Date.now();
     const first = await fetchStorePage({ username, limit: 100, offset: 0 });
-    const total = first.data.total ?? 0;
+    const total = Math.min(first.data.total ?? 0, 2000);
     const allItems: StoreActorItem[] = [...(first.data.items ?? [])];
 
     if (total > 100) {
@@ -804,9 +885,20 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
       sendJson(res, 400, { ok: false, error: '请输入域名、广告主名称或 AR 编号' });
       return;
     }
-    const region = String(body.region ?? 'US').trim().toUpperCase();
-    const adFormat = (body.adFormat ?? 'ALL') as AdFormatFilter;
-    const maxAds = Math.min(50, Math.max(1, Number(body.maxAds ?? 6)));
+    const region = String(body.region ?? 'US').trim().toUpperCase() || 'US';
+    if (!/^(?:ALL|[A-Z]{2})$/.test(region)) {
+      throw new RequestError(400, '投放地区代码无效（示例：US、GB、ALL）');
+    }
+    const adFormatRaw = String(body.adFormat ?? 'ALL').trim().toUpperCase();
+    if (!['ALL', 'TEXT', 'IMAGE', 'VIDEO'].includes(adFormatRaw)) {
+      throw new RequestError(400, '广告格式仅支持 ALL / TEXT / IMAGE / VIDEO');
+    }
+    const adFormat = adFormatRaw as AdFormatFilter;
+    const rawMaxAds = Number(body.maxAds ?? 6);
+    if (!Number.isFinite(rawMaxAds)) {
+      throw new RequestError(400, '条数上限必须为有效数字');
+    }
+    const maxAds = Math.min(50, Math.max(1, Math.trunc(rawMaxAds)));
     const enrichDetails = Boolean(body.enrichDetails);
 
     const searchType: 'domain' | 'advertiserId' | 'advertiserName' = /^AR\d+$/i.test(rawQuery)
@@ -815,7 +907,13 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
         ? 'domain'
         : 'advertiserName';
 
-    const httpEngine = new HttpEngine({ maxConcurrency: 4, maxRetries: 2, timeoutMs: 15_000 });
+    const reqSignal = createRequestSignal(res, 45_000);
+    const httpEngine = new HttpEngine({
+      maxConcurrency: 4,
+      maxRetries: 2,
+      timeoutMs: 15_000,
+      signal: reqSignal.signal,
+    });
     const items: unknown[] = [];
     const billing = new BillingGuard({
       actorName: 'google-ads-transparency-scraper',
@@ -844,6 +942,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
       );
 
       for (const c of creatives) {
+        if (reqSignal.signal.aborted) break;
         const { pushed } = await billing.chargeAndPush(c, { eventName: 'ad-scraped' });
         if (pushed) await chargeDeliveredDetails(billing, c);
       }
@@ -854,6 +953,8 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
         payload: { isError: true, errorMessage: msg },
       });
       upstreamWarning = msg;
+    } finally {
+      reqSignal.cleanup();
     }
 
     const telemetry = billing.getTelemetryReport();
@@ -870,7 +971,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
   if (route === '/api/playground/youtube-transcript' && req.method === 'POST') {
     const body = await readJsonBody(req);
     const urlsRaw: string[] = Array.isArray(body.videoUrls)
-      ? body.videoUrls.map(String)
+      ? body.videoUrls.map(String).map((s) => s.trim()).filter(Boolean)
       : String(body.videoUrls ?? '')
           .split(/[\n,]+/)
           .map((s) => s.trim())
@@ -886,7 +987,12 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
     }
     if (urlsRaw.length > 10) throw new RequestError(400, '工作台每次最多调试 10 个视频');
 
-    const httpEngine = new HttpEngine({ maxConcurrency: 4, timeoutMs: 18_000 });
+    const reqSignal = createRequestSignal(res, 60_000);
+    const httpEngine = new HttpEngine({
+      maxConcurrency: 4,
+      timeoutMs: 18_000,
+      signal: reqSignal.signal,
+    });
     const items: unknown[] = [];
     const skipped: Array<{ input: string; code: string; reason: string }> = [];
 
@@ -901,24 +1007,29 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
       getEstimatedProxyCostUsd: () => httpEngine.getEstimatedProxyCostUsd(),
     });
 
-    for (const u of urlsRaw) {
-      const outcome = await extractYoutubeTranscriptForInput(u, {
-        http: httpEngine,
-        preferredLanguage,
-        fallbackToAnyLanguage: true,
-        translateToLanguage: translateToLanguage || undefined,
-        includeSegments: true,
-      });
-
-      if (outcome.ok) {
-        await billing.chargeAndPush(outcome.record, { eventName: 'video-transcribed' });
-      } else {
-        skipped.push({
-          input: outcome.inputUrlOrId,
-          code: outcome.code,
-          reason: outcome.reason,
+    try {
+      for (const u of urlsRaw) {
+        if (reqSignal.signal.aborted) break;
+        const outcome = await extractYoutubeTranscriptForInput(u, {
+          http: httpEngine,
+          preferredLanguage,
+          fallbackToAnyLanguage: true,
+          translateToLanguage: translateToLanguage || undefined,
+          includeSegments: true,
         });
+
+        if (outcome.ok) {
+          await billing.chargeAndPush(outcome.record, { eventName: 'video-transcribed' });
+        } else {
+          skipped.push({
+            input: outcome.inputUrlOrId,
+            code: outcome.code,
+            reason: outcome.reason,
+          });
+        }
       }
+    } finally {
+      reqSignal.cleanup();
     }
 
     const telemetry = billing.getTelemetryReport();
@@ -938,7 +1049,19 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
     const definition = actorsBySlug.get(actorSlug);
     if (!definition) throw new RequestError(400, '未知的调试项目');
     if (!['tools/list', 'tools/call'].includes(body.method)) throw new RequestError(400, '未知的调试方法');
+    if (
+      body.arguments !== undefined &&
+      (!body.arguments || typeof body.arguments !== 'object' || Array.isArray(body.arguments))
+    ) {
+      throw new RequestError(400, 'MCP 工具参数必须为 JSON 对象');
+    }
+    const requestedToolName =
+      body.toolName !== undefined ? String(body.toolName).trim() : definition.mcpTools[0]!.name;
+    if (!definition.mcpTools.some((t) => t.name === requestedToolName)) {
+      throw new RequestError(400, `未知的 MCP 工具名: ${requestedToolName}`);
+    }
 
+    const reqSignal = createRequestSignal(res, 45_000);
     const handle = await startStandbyServer(definition as any, {
       port: 0,
       host: '127.0.0.1',
@@ -948,7 +1071,11 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
     const t0 = Date.now();
     try {
       const probeRes = await fetch(`http://127.0.0.1:${handle.port}/`, {
-        headers: { 'x-apify-container-server-readiness-probe': '1' },
+        headers: {
+          'x-apify-container-server-readiness-probe': '1',
+          connection: 'close',
+        },
+        signal: reqSignal.signal,
       });
       const probeBody = await probeRes.json();
 
@@ -960,7 +1087,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
               id: 2,
               method: 'tools/call',
               params: {
-                name: definition.mcpTools[0]!.name,
+                name: requestedToolName,
                 arguments: body.arguments ?? {},
               },
             };
@@ -970,8 +1097,10 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
         headers: {
           'content-type': 'application/json',
           accept: 'application/json, text/event-stream',
+          connection: 'close',
         },
         body: JSON.stringify(rpcRequest),
+        signal: reqSignal.signal,
       });
       const rpcResponse = await mcpRes.json();
 
@@ -984,7 +1113,9 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
         rpcResponse,
       });
     } finally {
-      await handle.close();
+      reqSignal.cleanup();
+      handle.server.closeAllConnections?.();
+      await handle.close().catch(() => undefined);
     }
     return;
   }
@@ -993,12 +1124,24 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
   if (route === '/api/factory/create-actor' && req.method === 'POST') {
     const body = await readJsonBody(req);
     const slug = String(body.slug ?? '').trim().toLowerCase();
+    assertValidActorSlug(slug);
     const eventName = String(body.eventName ?? 'item-scraped').trim() || 'item-scraped';
     const pricePerThousandUsd = Number(body.pricePerThousandUsd ?? 2.5);
 
     const created = await withActorFiles(slug, async () => {
-      const result = await scaffoldActor({ slug, rootDir: repoRoot, eventName, pricePerThousandUsd });
-      await buildActor(result.actorDir);
+      let result: Awaited<ReturnType<typeof scaffoldActor>>;
+      try {
+        result = await scaffoldActor({ slug, rootDir: repoRoot, eventName, pricePerThousandUsd });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new RequestError(msg.includes('already exists') ? 409 : 400, msg);
+      }
+      try {
+        await buildActor(result.actorDir);
+      } catch (err) {
+        await fs.rm(result.actorDir, { recursive: true, force: true }).catch(() => undefined);
+        throw err;
+      }
       return result;
     });
 
@@ -1015,9 +1158,11 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
   if (route === '/api/factory/build-all' && req.method === 'POST') {
     const body = await readJsonBody(req);
     if (Object.hasOwn(body, 'slug')) {
-      validateActorSlug(String(body.slug));
-      const actorDir = path.join(repoRoot, 'actors', String(body.slug));
-      const { stdout, stderr } = await withActorFiles(String(body.slug), () => buildActor(actorDir));
+      const targetSlug = String(body.slug ?? '').trim();
+      assertValidActorSlug(targetSlug);
+      const actorDir = path.join(repoRoot, 'actors', targetSlug);
+      await assertLocalActorExists(actorDir, targetSlug);
+      const { stdout, stderr } = await withActorFiles(targetSlug, () => buildActor(actorDir));
       const actors = await scanLocalActors();
       sendJson(res, 200, { ok: true, log: `${stdout}\n${stderr}`.trim(), actors });
       return;
@@ -1026,7 +1171,13 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
     const npmCli = process.env.npm_execpath || (process.platform === 'win32'
       ? path.join(path.dirname(process.execPath), 'node_modules/npm/bin/npm-cli.js') : undefined);
     const args = [...(npmCli ? [npmCli] : []), 'run', 'build'];
-    const { stdout, stderr } = await withActorFiles('*', () => execFileAsync(npmCli ? process.execPath : 'npm', args, { cwd: repoRoot }));
+    const { stdout, stderr } = await withActorFiles('*', () =>
+      execFileAsync(npmCli ? process.execPath : 'npm', args, {
+        cwd: repoRoot,
+        timeout: 180_000,
+        maxBuffer: 10 * 1024 * 1024,
+      }),
+    );
     const actors = await scanLocalActors();
     sendJson(res, 200, {
       ok: true,
@@ -1038,14 +1189,15 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
 
   // 12. Factory: Delete Scaffolded Test Actor (protects core flagship Actors)
   if (route.startsWith('/api/factory/actors/') && req.method === 'DELETE') {
-    const slug = decodeURIComponent(route.slice('/api/factory/actors/'.length));
-    validateActorSlug(slug);
+    const slug = safeDecodeURIComponent(route.slice('/api/factory/actors/'.length));
+    assertValidActorSlug(slug);
     if (actorsBySlug.has(slug)) {
       sendJson(res, 400, { ok: false, error: '核心首发主力项目已启用防误删保护' });
       return;
     }
     const dir = path.join(repoRoot, 'actors', slug);
-    await withActorFiles(slug, () => fs.rm(dir, { recursive: true }));
+    await assertLocalActorExists(dir, slug);
+    await withActorFiles(slug, () => fs.rm(dir, { recursive: true, force: true }));
     const actors = await scanLocalActors();
     sendJson(res, 200, { ok: true, deleted: slug, actors });
     return;
@@ -1056,27 +1208,39 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
 
 export function createWebConsoleServer() {
   let changingAccount = false;
-  return http.createServer(async (req, res) => {
+  return http.createServer({
+    headersTimeout: 15_000,
+    requestTimeout: 180_000,
+    keepAliveTimeout: 5_000,
+  }, async (req, res) => {
     try {
+      res.setHeader('content-security-policy', "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+      res.setHeader('x-content-type-options', 'nosniff');
+      res.setHeader('x-frame-options', 'DENY');
+      res.setHeader('referrer-policy', 'no-referrer');
+
       const port = req.socket.localPort;
       const allowedHosts = ['127.0.0.1', 'localhost', '[::1]'].map((h) => port === 80 ? h : `${h}:${port}`);
       const host = req.headers.host?.toLowerCase();
+      const secFetchSite = req.headers['sec-fetch-site'];
       if (!host || !allowedHosts.includes(host) ||
           (req.headers.origin !== undefined && req.headers.origin !== `http://${host}`) ||
-          req.headers['sec-fetch-site'] === 'cross-site') {
+          secFetchSite === 'cross-site' ||
+          secFetchSite === 'same-site') {
         throw new RequestError(403, '工作台只接受本机同源请求');
       }
-      res.setHeader('content-security-policy', "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
-      res.setHeader('x-content-type-options', 'nosniff');
       const url = new URL(req.url ?? '/', `http://${host}`);
 
       if (url.pathname.startsWith('/api/')) {
         if (req.method !== 'GET' && req.method !== 'HEAD') {
           const ct = (req.headers['content-type'] ?? '').toLowerCase();
+          const secFetchMode = req.headers['sec-fetch-mode'];
           if (
             ct.startsWith('application/x-www-form-urlencoded') ||
             ct.startsWith('multipart/form-data') ||
-            req.headers['sec-fetch-mode'] === 'navigate'
+            (secFetchSite !== undefined && ct.startsWith('text/plain')) ||
+            secFetchMode === 'navigate' ||
+            secFetchMode === 'no-cors'
           ) {
             throw new RequestError(415, '工作台接口不接受表单提交');
           }
@@ -1089,12 +1253,14 @@ export function createWebConsoleServer() {
         return;
       }
 
-      let decodedPathname: string;
-      try {
-        decodedPathname = decodeURIComponent(url.pathname);
-      } catch {
-        throw new RequestError(400, '非法请求路径');
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        res.setHeader('Allow', 'GET, HEAD');
+        res.writeHead(405, { 'content-type': 'text/plain; charset=utf-8' });
+        res.end('Method Not Allowed');
+        return;
       }
+
+      const decodedPathname = safeDecodeURIComponent(url.pathname);
       const relPath = decodedPathname === '/' ? 'index.html' : decodedPathname.replace(/^\/+/, '');
       const fullPath = path.resolve(publicDir, relPath);
       const publicPrefix = publicDir.endsWith(path.sep) ? publicDir : `${publicDir}${path.sep}`;
@@ -1104,8 +1270,14 @@ export function createWebConsoleServer() {
         return;
       }
 
-      const content = await fs.readFile(fullPath).catch(() => null);
-      if (!content) {
+      const fileStat = await fs.lstat(fullPath).catch(() => null);
+      if (!fileStat || !fileStat.isFile()) {
+        res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+        res.end('Not Found');
+        return;
+      }
+      const content = req.method === 'HEAD' ? null : await fs.readFile(fullPath).catch(() => null);
+      if (req.method !== 'HEAD' && !content) {
         res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
         res.end('Not Found');
         return;
@@ -1116,7 +1288,7 @@ export function createWebConsoleServer() {
         'content-type': MIME_TYPES[ext] ?? 'application/octet-stream',
         'cache-control': 'no-cache',
       });
-      res.end(content);
+      res.end(req.method === 'HEAD' ? undefined : content!);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       console.error(`[WebConsole Error]: ${message}`);
@@ -1136,9 +1308,10 @@ async function startWebConsole(): Promise<void> {
   await autoDetectLocalProxyIfUnset();
   await restoreApifySessionIfPresent();
   const server = createWebConsoleServer();
+  const displayHost = host.includes(':') ? `[${host}]` : host;
   server.listen(port, host, () => {
     console.log(
-      `\n[Apify Matrix Workbench] Listening on http://localhost:${port} (Proxy: ${activeProxyUrl ? 'enabled' : 'DIRECT'})\n`,
+      `\n[Apify Matrix Workbench] Listening on http://${displayHost}:${port} (Proxy: ${activeProxyUrl ? 'enabled' : 'DIRECT'})\n`,
     );
   });
 }

@@ -19,8 +19,29 @@ function notify(msg) {
 }
 
 async function copyText(text, label = '已复制到剪贴板') {
-  await navigator.clipboard.writeText(text);
-  notify(label);
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      notify(label);
+      return;
+    }
+  } catch {
+    // Fallback to execCommand below
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = String(text ?? '');
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const copied = document.execCommand('copy');
+    document.body.removeChild(ta);
+    notify(copied ? label : '复制失败，请手动选择复制');
+  } catch {
+    notify('复制失败，请手动选择复制');
+  }
 }
 
 function esc(str) {
@@ -536,8 +557,15 @@ async function openActorDrawer(slug, actorsList) {
   $('#drawerBody').innerHTML = '<div style="color:var(--ink-muted)">加载中...</div>';
   $('#actorDrawerBackdrop').classList.add('open');
 
-  const res = await fetch(`/api/actors/${encodeURIComponent(slug)}`);
-  const d = await res.json();
+  let d;
+  try {
+    const res = await fetch(`/api/actors/${encodeURIComponent(slug)}`);
+    d = await res.json();
+  } catch (e) {
+    if (revision !== drawerRevision) return;
+    $('#drawerBody').innerHTML = `<div class="notice notice-err">加载失败: ${esc(e.message)}</div>`;
+    return;
+  }
   if (revision !== drawerRevision) return;
   if (!d.ok) {
     $('#drawerBody').innerHTML = `<div class="notice notice-err">${esc(d.error)}</div>`;
@@ -546,20 +574,23 @@ async function openActorDrawer(slug, actorsList) {
 
   const guide = getActorZhGuide(meta || { slug, title: d.actorJson?.title, description: d.actorJson?.description });
   const mcpSnippet = JSON.stringify(meta?.mcpConfigSnippet ?? {}, null, 2);
+  const categoriesLabel = Array.isArray(meta?.categories) && meta.categories.length
+    ? meta.categories.join(', ')
+    : 'AUTOMATION, AI, DEVELOPER_TOOLS';
   $('#drawerBody').innerHTML = `
     <div>
       <div style="font-size:12px;font-weight:600;margin-bottom:6px">0. 中文功能与商业定位说明</div>
       ${renderActorDocBox(guide)}
     </div>
     <div>
-      <div style="font-size:12px;font-weight:600;margin-bottom:6px">1. Apify Console 后台 SEO 标题 (seoTitle)</div>
+      <div style="font-size:12px;font-weight:600;margin-bottom:6px">1. Apify Console 后台 SEO 标题 (seoTitle · ≤60字符)</div>
       <div class="cmd-inline">
         <span>${esc(meta?.seoTitle || '')}</span>
         <button class="btn btn-default btn-xs drawer-copy" data-text="${esc(meta?.seoTitle || '')}">复制</button>
       </div>
     </div>
     <div>
-      <div style="font-size:12px;font-weight:600;margin-bottom:6px">2. Apify Console 后台 SEO 描述 (seoDescription)</div>
+      <div style="font-size:12px;font-weight:600;margin-bottom:6px">2. Apify Console 后台 SEO 描述 (seoDescription · ≤160字符) &amp; 官方分类 (${esc(categoriesLabel)})</div>
       <div class="cmd-inline">
         <span>${esc(meta?.seoDescription || '')}</span>
         <button class="btn btn-default btn-xs drawer-copy" data-text="${esc(meta?.seoDescription || '')}">复制</button>
@@ -598,27 +629,42 @@ $('#actorDrawerBackdrop').addEventListener('click', (e) => {
   }
 });
 
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  if ($('#authModalBackdrop')?.classList.contains('open')) {
+    $('#authModalBackdrop').classList.remove('open');
+  } else if ($('#actorDrawerBackdrop')?.classList.contains('open')) {
+    stopBuildPolling();
+    $('#actorDrawerBackdrop').classList.remove('open');
+  }
+});
+
 async function loadWorkspaceStatus() {
-  const [statusRes, docsRes] = await Promise.all([
-    fetch('/api/status'),
-    fetch('/actor-docs.zh.json').catch(() => null),
-  ]);
-  if (docsRes && docsRes.ok) {
-    cachedZhDocs = await docsRes.json().catch(() => ({}));
+  try {
+    const [statusRes, docsRes] = await Promise.all([
+      fetch('/api/status'),
+      fetch('/actor-docs.zh.json').catch(() => null),
+    ]);
+    if (docsRes && docsRes.ok) {
+      cachedZhDocs = await docsRes.json().catch(() => ({}));
+    }
+    const d = await statusRes.json();
+    if (!d.ok) throw new Error(d.error || `HTTP ${statusRes.status}`);
+    $('#sidebarNodeInfo').textContent = `Node ${d.nodeVersion} · 共 ${d.actors?.length || 0} 款 Actor`;
+    $('#proxyInput').value = d.proxyUrl || '';
+    const tag = $('#proxyStatusTag');
+    if (d.proxyUrl) {
+      tag.className = 'tag tag-green';
+      tag.innerHTML = '<span class="tag-dot"></span>代理已启用';
+    } else {
+      tag.className = 'tag';
+      tag.innerHTML = '<span class="tag-dot"></span>直连模式';
+    }
+    renderApifyAuthHeader(d.apifyAuth);
+    renderActorsTable(d.actors || []);
+  } catch (e) {
+    notify(`工作台状态加载失败: ${e.message}`);
   }
-  const d = await statusRes.json();
-  $('#sidebarNodeInfo').textContent = `Node ${d.nodeVersion} · 共 ${d.actors?.length || 0} 款 Actor`;
-  $('#proxyInput').value = d.proxyUrl || '';
-  const tag = $('#proxyStatusTag');
-  if (d.proxyUrl) {
-    tag.className = 'tag tag-green';
-    tag.innerHTML = '<span class="tag-dot"></span>代理已启用';
-  } else {
-    tag.className = 'tag';
-    tag.innerHTML = '<span class="tag-dot"></span>直连模式';
-  }
-  renderApifyAuthHeader(d.apifyAuth);
-  renderActorsTable(d.actors || []);
 }
 
 $('#saveProxyBtn').addEventListener('click', async () => {
@@ -640,9 +686,13 @@ $('#saveProxyBtn').addEventListener('click', async () => {
       notify(`Apify 接口连通正常 (${d.latencyMs}ms)`);
     } else {
       tag.className = 'tag tag-red';
-      tag.innerHTML = '<span class="tag-dot"></span>连接超时';
-      notify(`连接失败: ${d.error}`);
+      tag.innerHTML = '<span class="tag-dot"></span>不可用';
+      notify(`连接失败: ${d.error || `HTTP ${res.status}`}`);
     }
+  } catch (e) {
+    tag.className = 'tag tag-red';
+    tag.innerHTML = '<span class="tag-dot"></span>请求异常';
+    notify(`代理检测异常: ${e.message}`);
   } finally {
     btn.disabled = false;
   }
@@ -907,6 +957,9 @@ $('#runMcpBtn').addEventListener('click', async () => {
     let parsedArgs = {};
     if ($('#mcpMethodSelect').value === 'tools/call') {
       parsedArgs = JSON.parse($('#mcpArgsInput').value || '{}');
+      if (!parsedArgs || typeof parsedArgs !== 'object' || Array.isArray(parsedArgs)) {
+        throw new Error('工具调用参数必须为 JSON 对象，例如 {"domain":"shopify.com"}');
+      }
     }
     const res = await fetch('/api/playground/mcp-call', {
       method: 'POST',
@@ -1006,7 +1059,7 @@ async function executeBreakouts(forceRefresh = false) {
               <th class="num">#</th><th>中文业务解读与机会标签</th><th class="num">30天活跃</th><th class="num">7天活跃 (日均折算比)</th><th class="num">月活占累计用户</th><th class="num">总运行次数</th><th class="num">评分</th><th>收费标准</th><th style="text-align:right">操作</th>
             </tr>
           </thead>
-          <tbody>${rows}</tbody>
+          <tbody>${rows || '<tr><td colspan="9" style="text-align:center;color:var(--ink-muted);padding:18px">当前筛选条件下暂无命中项目</td></tr>'}</tbody>
         </table>
       </div>
     `;
@@ -1016,7 +1069,10 @@ async function executeBreakouts(forceRefresh = false) {
         switchView('scaffold');
         $('#genSlugInput').value = `${b.dataset.slug}-ppe`
           .toLowerCase()
-          .replace(/[^a-z0-9-]+/g, '-');
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-+|-+$/g, '')
+          .slice(0, 63)
+          .replace(/-+$/g, '');
       });
     });
   } catch (e) {
@@ -1137,7 +1193,7 @@ $('#runCreatorBtn').addEventListener('click', async () => {
           <thead>
             <tr><th class="num">#</th><th>月活最高的项目 (Top 15)</th><th class="num">30天活跃</th><th class="num">7天活跃</th><th class="num">月活占累计用户</th><th class="num">累计运行</th><th class="num">评分</th><th>定价结构</th></tr>
           </thead>
-          <tbody>${rows}</tbody>
+          <tbody>${rows || '<tr><td colspan="8" style="text-align:center;color:var(--ink-muted);padding:18px">未找到该开发者的公开 Actor</td></tr>'}</tbody>
         </table>
       </div>
     `;

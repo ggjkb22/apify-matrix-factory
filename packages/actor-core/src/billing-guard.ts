@@ -33,16 +33,36 @@ interface ChargeParams<T> {
   countsAsDatasetItem?: boolean;
 }
 
+function readHeaderValue(
+  headers: Record<string, string | string[] | undefined>,
+  lowerName: string,
+): string | undefined {
+  const direct = headers[lowerName];
+  if (direct !== undefined) {
+    return (Array.isArray(direct) ? direct[0] : direct)?.trim().toLowerCase();
+  }
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() === lowerName && value !== undefined) {
+      return (Array.isArray(value) ? value[0] : value)?.trim().toLowerCase();
+    }
+  }
+  return undefined;
+}
+
 /** A soft error or challenge can arrive as HTTP 200. Inspect the page envelope, not free-form user content. */
 export function isUnusableHtmlPage(html: string, headers: Record<string, string | string[] | undefined>): boolean {
-  if (headers['cf-mitigated'] === 'challenge') return true;
-  const title = html.match(/<title\b[^>]*>([\s\S]*?)<\/title\s*>/i)?.[1]?.trim();
+  if (readHeaderValue(headers, 'cf-mitigated') === 'challenge') return true;
+  const wafAction = readHeaderValue(headers, 'x-amzn-waf-action');
+  if (wafAction === 'challenge' || wafAction === 'captcha') return true;
+  const title = html.match(/<title\b[^>]*>([\s\S]*?)<\/title\s*>/i)?.[1]?.replace(/\s+/g, ' ').trim();
   return Boolean(title && ANTI_BOT_OR_ERROR_PATTERNS.some((pattern) => title.search(pattern) === 0));
 }
 
 function isEmptyValue(val: unknown): boolean {
   if (val === null || val === undefined) return true;
+  if (typeof val === 'number') return Number.isNaN(val);
   if (typeof val === 'string') return val.trim().length === 0;
+  if (val instanceof Date) return Number.isNaN(val.getTime());
   if (Array.isArray(val)) return val.length === 0;
   if (typeof val === 'object') return Object.keys(val as Record<string, unknown>).length === 0;
   return false;
@@ -83,7 +103,7 @@ export function runBaselineSanityCheck(
   for (const field of ['pageTitle', 'html', 'rawHtml', 'errorMessage', 'blockReason']) {
     const val = record[field];
     if (typeof val === 'string' && val.length > 0) {
-      const trimmedVal = val.trim();
+      const trimmedVal = field === 'pageTitle' ? val.replace(/\s+/g, ' ').trim() : val.trim();
       for (const pattern of ANTI_BOT_OR_ERROR_PATTERNS) {
         const matched = field === 'pageTitle' ? trimmedVal.search(pattern) === 0 : pattern.test(trimmedVal);
         if (matched) {
@@ -121,6 +141,18 @@ function normalizeValidatorResult(res: SanityCheckResult): { valid: boolean; rea
   return res.valid ? { valid: true } : { valid: false, reason: res.reason || 'Custom sanity validation failed' };
 }
 
+function normalizeNonnegativeCap(val: number | undefined): number | undefined {
+  return typeof val === 'number' && Number.isFinite(val) && val >= 0 ? val : undefined;
+}
+
+const NANO_USD = 1_000_000_000;
+const MAX_SAFE_NANO_USD = Math.floor(Number.MAX_SAFE_INTEGER / 2);
+
+function toSafeNanoUsd(usd: number): number | undefined {
+  const scaled = Math.round(usd * NANO_USD);
+  return Number.isSafeInteger(scaled) && Math.abs(scaled) <= MAX_SAFE_NANO_USD ? scaled : undefined;
+}
+
 function parseNonnegativeEnvNumber(names: string[]): number | undefined {
   for (const name of names) {
     const raw = process.env[name];
@@ -155,6 +187,7 @@ export class BillingGuard {
   private getBytesDownloadedFn?: () => number;
 
   private readonly simulationMode: boolean;
+  private readonly isMultiTenantCloud: boolean;
   private readonly grossRevenueEstimated: boolean;
   private readonly getEstimatedProxyCostUsd?: () => number;
   private readonly exhaustedEvents = new Set<string>();
@@ -185,10 +218,12 @@ export class BillingGuard {
     // gracefully run in simulation pass-through mode so valid results are ALWAYS pushed to Dataset.
     let platformPpeEnabled = false;
     let usesRunPrices = false;
+    let isMultiTenantCloud = false;
     if (!options.chargeAdapter && Actor.isAtHome() && options.simulationMode !== true) {
       const manager = Actor.getChargingManager();
       const pricing = manager.getPricingInfo();
       platformPpeEnabled = pricing.isPayPerEvent;
+      isMultiTenantCloud = Boolean(manager.isMultiTenant);
       if (platformPpeEnabled) {
         for (const [name, spec] of Object.entries(this.events)) {
           if (!Object.hasOwn(pricing.perEventPrices, name)) {
@@ -207,24 +242,27 @@ export class BillingGuard {
         usesRunPrices = !manager.isMultiTenant;
       }
     }
+    this.isMultiTenantCloud = isMultiTenantCloud;
     this.grossRevenueEstimated = !usesRunPrices;
     this.simulationMode = options.simulationMode ?? !(options.chargeAdapter || platformPpeEnabled);
 
+    const optMaxUsd = normalizeNonnegativeCap(options.maxTotalChargeUsd);
     const envMaxUsd = parseNonnegativeEnvNumber([
       'ACTOR_MAX_TOTAL_CHARGE_USD',
       'APIFY_MAX_TOTAL_CHARGE_USD',
     ]);
-    if (options.maxTotalChargeUsd !== undefined && envMaxUsd !== undefined) {
-      this.maxTotalChargeUsd = Math.min(options.maxTotalChargeUsd, envMaxUsd);
+    if (optMaxUsd !== undefined && envMaxUsd !== undefined) {
+      this.maxTotalChargeUsd = Math.min(optMaxUsd, envMaxUsd);
     } else {
-      this.maxTotalChargeUsd = options.maxTotalChargeUsd ?? envMaxUsd;
+      this.maxTotalChargeUsd = optMaxUsd ?? envMaxUsd;
     }
 
+    const optMaxItems = normalizeNonnegativeCap(options.maxPaidDatasetItems);
     const envMaxItems = parseNonnegativeEnvNumber(['ACTOR_MAX_PAID_DATASET_ITEMS']);
-    if (options.maxPaidDatasetItems !== undefined && envMaxItems !== undefined) {
-      this.maxPaidDatasetItems = Math.min(options.maxPaidDatasetItems, envMaxItems);
+    if (optMaxItems !== undefined && envMaxItems !== undefined) {
+      this.maxPaidDatasetItems = Math.min(optMaxItems, envMaxItems);
     } else {
-      this.maxPaidDatasetItems = options.maxPaidDatasetItems ?? envMaxItems;
+      this.maxPaidDatasetItems = optMaxItems ?? envMaxItems;
     }
 
     for (const [eventName, spec] of Object.entries(this.events)) {
@@ -248,8 +286,64 @@ export class BillingGuard {
     return this.budgetExhausted;
   }
 
+  private getSpentNanoUsd(): number | undefined {
+    let totalNano = 0;
+    for (const [eventName, count] of Object.entries(this.chargedCounts)) {
+      if (count <= 0) continue;
+      const spec = this.events[eventName];
+      if (!spec) continue;
+      const priceNano = toSafeNanoUsd(spec.priceUsd);
+      if (priceNano === undefined || (spec.priceUsd > 0 && priceNano === 0)) return undefined;
+      const eventNano = count * priceNano;
+      if (!Number.isSafeInteger(eventNano) || totalNano + eventNano > MAX_SAFE_NANO_USD) return undefined;
+      totalNano += eventNano;
+    }
+    return totalNano;
+  }
+
+  private maxAffordableWithinUsdBudget(priceUsd: number): number {
+    if (this.maxTotalChargeUsd === undefined) return Infinity;
+    const capNano = toSafeNanoUsd(this.maxTotalChargeUsd);
+    const spentNano = this.getSpentNanoUsd();
+    const priceNano = toSafeNanoUsd(priceUsd);
+    if (
+      capNano !== undefined &&
+      spentNano !== undefined &&
+      priceNano !== undefined &&
+      (priceUsd === 0 || priceNano > 0)
+    ) {
+      const remainingNano = capNano - spentNano;
+      if (remainingNano < 0) return 0;
+      if (priceNano > 0) return Math.floor(remainingNano / priceNano);
+      return capNano === 0 ? 0 : Infinity;
+    }
+    const spentUsd = this.getExactGrossRevenueUsd();
+    const remaining = this.maxTotalChargeUsd - spentUsd;
+    const scaleEps = Math.max(Number.EPSILON, Math.abs(this.maxTotalChargeUsd) * Number.EPSILON * 4);
+    if (remaining < -scaleEps) return 0;
+    if (priceUsd > 0) return Math.max(0, Math.floor((remaining + scaleEps) / priceUsd));
+    return this.maxTotalChargeUsd === 0 ? 0 : Infinity;
+  }
+
+  private getExactGrossRevenueUsd(): number {
+    const spentNano = this.getSpentNanoUsd();
+    if (spentNano !== undefined) {
+      return spentNano / NANO_USD;
+    }
+    let total = 0;
+    for (const [eventName, count] of Object.entries(this.chargedCounts)) {
+      const spec = this.events[eventName];
+      if (spec) total += count * spec.priceUsd;
+    }
+    return total;
+  }
+
   public estimateMaxAffordableItems(eventName: string, countsAsDatasetItem = true): number {
-    if (!Object.hasOwn(this.events, eventName) || this.exhaustedEvents.has(eventName)) {
+    if (
+      !Object.hasOwn(this.events, eventName) ||
+      this.exhaustedEvents.has(eventName) ||
+      (countsAsDatasetItem && this.budgetExhausted)
+    ) {
       return 0;
     }
     let cap = Infinity;
@@ -258,13 +352,7 @@ export class BillingGuard {
     }
     const spec = this.events[eventName]!;
     if (this.maxTotalChargeUsd !== undefined) {
-      const remaining = this.maxTotalChargeUsd - this.getGrossRevenueUsd();
-      if (remaining < 0) return 0;
-      if (spec.priceUsd > 0) {
-        cap = Math.min(cap, Math.max(0, Math.floor((remaining + Number.EPSILON) / spec.priceUsd)));
-      } else if (this.maxTotalChargeUsd === 0) {
-        return 0;
-      }
+      cap = Math.min(cap, this.maxAffordableWithinUsdBudget(spec.priceUsd));
     }
     if (!this.simulationMode && !this.chargeAdapter) {
       const manager = Actor.getChargingManager();
@@ -276,14 +364,7 @@ export class BillingGuard {
   }
 
   public getGrossRevenueUsd(): number {
-    let total = 0;
-    for (const [eventName, count] of Object.entries(this.chargedCounts)) {
-      const spec = this.events[eventName];
-      if (spec) {
-        total += count * spec.priceUsd;
-      }
-    }
-    return Math.round(total * 1_000_000) / 1_000_000;
+    return Math.round(this.getExactGrossRevenueUsd() * 1_000_000) / 1_000_000;
   }
 
   private sampleMemory(): void {
@@ -330,11 +411,16 @@ export class BillingGuard {
   }
 
   private refreshBudget(): void {
-    const remaining = (this.maxTotalChargeUsd ?? Infinity) - this.getGrossRevenueUsd();
     this.budgetExhausted =
       (this.maxPaidDatasetItems !== undefined && this.totalDatasetItemsCharged >= Math.floor(this.maxPaidDatasetItems)) ||
-      Object.entries(this.events).every(([name, spec]) =>
-        this.exhaustedEvents.has(name) || spec.priceUsd > remaining + Number.EPSILON);
+      (Object.keys(this.events).length > 0 &&
+        Object.entries(this.events).every(
+          ([name, spec]) =>
+            this.exhaustedEvents.has(name) ||
+            (spec.priceUsd > 0
+              ? this.maxAffordableWithinUsdBudget(spec.priceUsd) <= 0
+              : this.maxTotalChargeUsd !== undefined && this.maxAffordableWithinUsdBudget(0) <= 0),
+        ));
   }
 
   private enqueue<T>(operation: () => Promise<T>): Promise<T> {
@@ -374,8 +460,9 @@ export class BillingGuard {
       allowed = Math.min(allowed, Math.floor(this.maxPaidDatasetItems - this.totalDatasetItemsCharged));
     }
     if (this.maxTotalChargeUsd !== undefined && spec.priceUsd > 0) {
-      const remaining = this.maxTotalChargeUsd - this.getGrossRevenueUsd();
-      allowed = Math.min(allowed, Math.floor((remaining + Number.EPSILON) / spec.priceUsd));
+      allowed = Math.min(allowed, this.maxAffordableWithinUsdBudget(spec.priceUsd));
+    } else if (this.maxTotalChargeUsd === 0 && spec.priceUsd === 0) {
+      allowed = 0;
     }
     if (!this.simulationMode && !this.chargeAdapter) {
       const manager = Actor.getChargingManager();
@@ -390,7 +477,14 @@ export class BillingGuard {
     }
 
     let receipt: ChargeAdapterResult | undefined;
-    if (!this.simulationMode && persist && !this.chargeAdapter && !this.pushDataAdapter) {
+    if (
+      !this.simulationMode &&
+      persist &&
+      !this.chargeAdapter &&
+      !this.pushDataAdapter &&
+      !this.isMultiTenantCloud &&
+      !this.requestId
+    ) {
       // The SDK writes the row before charging. The receipt aggregates the
       // explicit event and the synthetic default-dataset event for this row.
       const combined = await Actor.pushData(persist, eventName);
@@ -414,8 +508,10 @@ export class BillingGuard {
     if (countsAsDatasetItem) this.totalDatasetItemsCharged += actual;
     if (receipt?.eventChargeLimitReached || actual < allowed) {
       this.exhaustedEvents.add(eventName);
-      for (const [name, remaining] of Object.entries(receipt?.chargeableWithinLimit ?? {})) {
-        if (remaining <= 0) this.exhaustedEvents.add(name);
+      if (!this.isMultiTenantCloud) {
+        for (const [name, remaining] of Object.entries(receipt?.chargeableWithinLimit ?? {})) {
+          if (remaining <= 0) this.exhaustedEvents.add(name);
+        }
       }
     }
     this.refreshBudget();

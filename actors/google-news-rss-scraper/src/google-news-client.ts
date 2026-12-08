@@ -20,18 +20,40 @@ export interface GoogleNewsArticleRecord {
 const COUNTRY_TO_DEFAULT_LANG: Record<string, string> = {
   US: 'en-US',
   GB: 'en-GB',
+  IE: 'en-IE',
   CA: 'en-CA',
   AU: 'en-AU',
+  NZ: 'en-NZ',
+  ZA: 'en-ZA',
+  PH: 'en-PH',
+  MY: 'en-MY',
   IN: 'en-IN',
   SG: 'en-SG',
   DE: 'de',
+  AT: 'de-AT',
+  CH: 'de-CH',
   FR: 'fr',
+  BE: 'nl-BE',
+  NL: 'nl',
   ES: 'es',
   IT: 'it',
+  PT: 'pt-PT',
+  PL: 'pl',
+  SE: 'sv',
+  NO: 'no',
+  DK: 'da',
+  FI: 'fi',
+  TR: 'tr',
   JP: 'ja',
   KR: 'ko',
+  ID: 'id',
+  VN: 'vi',
+  TH: 'th',
   BR: 'pt-BR',
   MX: 'es-419',
+  AR: 'es-419',
+  CL: 'es-419',
+  CO: 'es-419',
   TW: 'zh-TW',
   HK: 'zh-HK',
   CN: 'zh-CN',
@@ -41,29 +63,70 @@ const COUNTRY_TO_CEID_LANG: Record<string, string> = {
   TW: 'zh-Hant',
   HK: 'zh-Hant',
   CN: 'zh-Hans',
+  BR: 'pt-419',
+  PT: 'pt-150',
+  MX: 'es-419',
+  AR: 'es-419',
+  CL: 'es-419',
+  CO: 'es-419',
 };
 
-function decodeEntities(raw: string): string {
-  return raw
-    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;|&apos;|&#x27;/gi, "'")
-    .replace(/&#(?:x([0-9a-f]+)|(\d+));/gi, (_, hex: string, decimal: string) => {
-      const code = hex ? parseInt(hex, 16) : Number(decimal);
+const NAMED_ENTITIES: Record<string, string> = {
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  amp: '&',
+  nbsp: ' ',
+  ndash: '–',
+  mdash: '—',
+  rsquo: '’',
+  lsquo: '‘',
+  rdquo: '”',
+  ldquo: '“',
+  hellip: '…',
+};
+
+function decodeSinglePassEntities(raw: string): string {
+  return raw.replace(/&(?:#x([0-9a-fA-F]+)|#(\d+)|([a-zA-Z]+));/g, (full, hex?: string, dec?: string, named?: string) => {
+    if (hex !== undefined || dec !== undefined) {
+      const code = hex !== undefined ? parseInt(hex, 16) : Number(dec);
       return code > 0 && code <= 0x10ffff && (code < 0xd800 || code > 0xdfff)
-        ? String.fromCodePoint(code) : '\uFFFD';
-    })
-    .replace(/&nbsp;/g, ' ')
-    .replace(/&amp;/g, '&')
-    .trim();
+        ? String.fromCodePoint(code)
+        : '\uFFFD';
+    }
+    if (named) {
+      const mapped = NAMED_ENTITIES[named.toLowerCase()];
+      if (mapped !== undefined) return mapped;
+    }
+    return full;
+  });
+}
+
+function decodeXmlContent(raw: string): string {
+  // Preserve literal text inside <![CDATA[...]]> without decoding entities inside it;
+  // decode a single layer of XML/HTML entities outside CDATA blocks.
+  const parts: string[] = [];
+  const cdataRegex = /<!\[CDATA\[([\s\S]*?)\]\]>/g;
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = cdataRegex.exec(raw)) !== null) {
+    if (match.index > lastIndex) {
+      parts.push(decodeSinglePassEntities(raw.slice(lastIndex, match.index)));
+    }
+    parts.push(match[1] ?? '');
+    lastIndex = match.index + match[0].length;
+  }
+  if (lastIndex < raw.length) {
+    parts.push(decodeSinglePassEntities(raw.slice(lastIndex)));
+  }
+  return parts.join('').trim();
 }
 
 function extractXmlTag(block: string, tagName: string): string {
   const re = new RegExp(`<${tagName}\\b[^>]*>([\\s\\S]*?)<\\/${tagName}>`, 'i');
   const m = block.match(re);
-  return m?.[1] ? decodeEntities(m[1]) : '';
+  return m?.[1] ? decodeXmlContent(m[1]) : '';
 }
 
 export function parseGoogleNewsRssXml(
@@ -84,12 +147,12 @@ export function parseGoogleNewsRssXml(
     const guid = extractXmlTag(block, 'guid') || googleNewsUrl;
     const pubDateRaw = extractXmlTag(block, 'pubDate');
     const rawDescriptionMatch = block.match(/<description\b[^>]*>([\s\S]*?)<\/description>/i);
-    const unescapedDescriptionHtml = rawDescriptionMatch?.[1] ? decodeEntities(rawDescriptionMatch[1]) : '';
+    const unescapedDescriptionHtml = rawDescriptionMatch?.[1] ? decodeXmlContent(rawDescriptionMatch[1]) : '';
 
     const sourceMatch = block.match(/<source\b([^>]*)>([\s\S]*?)<\/source>/i);
-    const publisher = sourceMatch?.[2] ? decodeEntities(sourceMatch[2]) : '';
-    const sourceUrlMatch = sourceMatch?.[1]?.match(/url="([^"]+)"/i);
-    const publisherUrl = sourceUrlMatch?.[1] ? decodeEntities(sourceUrlMatch[1]) : null;
+    const publisher = sourceMatch?.[2] ? decodeXmlContent(sourceMatch[2]) : '';
+    const sourceUrlMatch = sourceMatch?.[1]?.match(/url=["']([^"']+)["']/i);
+    const publisherUrl = sourceUrlMatch?.[1] ? decodeSinglePassEntities(sourceUrlMatch[1]).trim() : null;
 
     if (!rawTitle || !googleNewsUrl || seenGuids.has(guid)) continue;
     seenGuids.add(guid);
@@ -108,7 +171,7 @@ export function parseGoogleNewsRssXml(
       }
     }
 
-    const summary = decodeEntities(unescapedDescriptionHtml.replace(/<[^>]+>/g, ' '))
+    const summary = decodeSinglePassEntities(unescapedDescriptionHtml.replace(/<[^>]+>/g, ' '))
       .replace(/\s+/g, ' ')
       .trim();
 
@@ -143,15 +206,18 @@ export async function searchGoogleNewsArticles(
     excludeGuids?: Set<string>;
   },
 ): Promise<GoogleNewsArticleRecord[]> {
-  const country = (params.country || 'US').trim().toUpperCase();
+  if (params.maxArticles !== undefined && params.maxArticles <= 0) return [];
+  const rawCountry = (params.country || 'US').trim().toUpperCase();
+  const country = rawCountry === 'UK' ? 'GB' : rawCountry;
   const language = (params.language || COUNTRY_TO_DEFAULT_LANG[country] || 'en-US').trim();
   const langBase =
-    COUNTRY_TO_CEID_LANG[country] ??
     (/^zh[-_](?:tw|hk|hant)/i.test(language)
       ? 'zh-Hant'
       : /^zh/i.test(language)
         ? 'zh-Hans'
-        : language.split('-')[0]!);
+        : !params.language
+          ? COUNTRY_TO_CEID_LANG[country]
+          : undefined) ?? language.split(/[-_]/)[0]!;
   const timeWindow = params.timeWindow ?? '7d';
   const maxArticles = Math.min(100, Math.max(1, params.maxArticles ?? 20));
 

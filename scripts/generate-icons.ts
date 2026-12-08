@@ -406,8 +406,13 @@ async function main() {
     });
     const pngData = resvg.render();
     const pngBuf = pngData.asPng();
+    if (pngData.width !== 512 || pngData.height !== 512 || pngBuf.byteLength < 1024) {
+      throw new Error(`Rendered icon for ${spec.slug} failed 512x512 integrity check`);
+    }
     const targetPath = path.join(outDir, `${spec.slug}.png`);
-    await fs.writeFile(targetPath, pngBuf);
+    const tempPath = `${targetPath}.${process.pid}.tmp`;
+    await fs.writeFile(tempPath, pngBuf);
+    await fs.rename(tempPath, targetPath);
     console.log(`[OK] ${spec.slug}.png (${(pngBuf.byteLength / 1024).toFixed(1)} KB)`);
   }
   const actorDirs = (await fs.readdir(path.join(repoRoot, 'actors'), { withFileTypes: true }).catch(() => []))

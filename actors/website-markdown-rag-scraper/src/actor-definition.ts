@@ -75,12 +75,18 @@ export const websiteMarkdownRagActorDefinition: DualModeActorDefinition<
     };
 
     for (const seed of input.urls) {
-      if (isAborting()) break;
+      if (isAborting() || billing.estimateMaxAffordableItems('page-extracted') <= 0) break;
       const trimmed = seed.trim();
+      if (!trimmed || (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) && !/^https?:\/\//i.test(trimmed))) {
+        continue;
+      }
       const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
 
       if (!URL.canParse(withProto)) continue;
       const parsed = new URL(withProto);
+      if (!['https:', 'http:'].includes(parsed.protocol) || parsed.username || parsed.password) {
+        continue;
+      }
       if (/\.xml$/i.test(parsed.pathname)) {
         sitemaps.add(parsed.href);
       } else {
@@ -92,12 +98,22 @@ export const websiteMarkdownRagActorDefinition: DualModeActorDefinition<
     }
 
     for (const sitemap of sitemaps) {
-      if (isAborting()) break;
+      if (isAborting() || billing.estimateMaxAffordableItems('page-extracted') <= 0) break;
       const origin = new URL(sitemap).origin;
       let count = discoveredPerSite.get(origin) ?? 0;
       if (count >= input.maxPagesPerSite) continue;
+      const affordable = billing.estimateMaxAffordableItems('page-extracted');
+      const discoverCap =
+        affordable === Infinity
+          ? input.maxPagesPerSite
+          : Math.min(input.maxPagesPerSite, Math.max(1, affordable * 2));
       try {
-        const pages = await discoverSitemapPages(http, sitemap, input.maxPagesPerSite, isAborting);
+        const pages = await discoverSitemapPages(
+          http,
+          sitemap,
+          discoverCap,
+          () => isAborting() || billing.estimateMaxAffordableItems('page-extracted') <= 0,
+        );
         for (const page of pages) {
           if (count >= input.maxPagesPerSite) break;
           if (URL.canParse(page) && enqueue(page)) count++;
@@ -109,8 +125,20 @@ export const websiteMarkdownRagActorDefinition: DualModeActorDefinition<
     }
 
     let pagesExtracted = 0;
+    const emittedFinalUrls = new Set<string>();
+    const normalizeFinalKey = (rawUrl: string): string => {
+      try {
+        const u = new URL(rawUrl);
+        u.hash = '';
+        return u.href;
+      } catch {
+        return rawUrl;
+      }
+    };
+
     for (const url of queue) {
-      if (isAborting()) break;
+      if (isAborting() || billing.estimateMaxAffordableItems('page-extracted') <= 0) break;
+      if (emittedFinalUrls.has(normalizeFinalKey(url))) continue;
       let page: MarkdownPageRecord | null;
       try {
         page = await extractMarkdownPage(http, {
@@ -128,8 +156,13 @@ export const websiteMarkdownRagActorDefinition: DualModeActorDefinition<
         log.warning(`[WebMarkdown] Skipped unreadable page "${url}" — $0.00 charged.`);
         continue;
       }
+      const finalKey = normalizeFinalKey(page.url);
+      if (emittedFinalUrls.has(finalKey)) {
+        continue;
+      }
       const { pushed } = await billing.chargeAndPush(page, { eventName: 'page-extracted' });
       if (pushed) {
+        emittedFinalUrls.add(finalKey);
         pagesExtracted += 1;
         log.info(
           `[WebMarkdown] ${page.url} -> ${page.wordCount} words (~${page.estimatedTokens} tokens).`,
@@ -150,7 +183,14 @@ export const websiteMarkdownRagActorDefinition: DualModeActorDefinition<
         maxChars: z.number().int().min(500).max(100_000).default(25_000),
         includeLinks: z.boolean().default(false),
       },
-      handler: async ({ args, http }) => {
+      handler: async ({ args, http, billing }) => {
+        if (billing.estimateMaxAffordableItems('page-extracted') <= 0) {
+          return {
+            items: [],
+            chargeEventName: 'page-extracted',
+            summaryText: `Budget insufficient to extract Markdown from "${args.url}".`,
+          };
+        }
         const page = await extractMarkdownPage(http, {
           url: args.url,
           maxChars: args.maxChars,

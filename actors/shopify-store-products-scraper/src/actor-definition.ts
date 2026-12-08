@@ -57,6 +57,7 @@ export const shopifyProductsActorDefinition: DualModeActorDefinition<
     maxConcurrency: 8,
     maxRetries: 2,
     timeoutMs: 18_000,
+    maxResponseBytes: 20 * 1024 * 1024, // 250-item Shopify Plus /products.json pages can exceed 5MB
   },
   extractProxyConfig: (input) => input.proxyConfiguration,
   extractMaxChargeUsd: (input) => input.maxTotalChargeUsd,
@@ -146,12 +147,21 @@ export const shopifyProductsActorDefinition: DualModeActorDefinition<
         maxProducts: z.number().int().min(1).max(100).default(15),
         onlyInStock: z.boolean().default(false),
       },
-      handler: async ({ args, http }) => {
+      handler: async ({ args, http, billing }) => {
+        const affordable = billing.estimateMaxAffordableItems('product-scraped');
+        if (affordable <= 0) {
+          return {
+            items: [],
+            chargeEventName: 'product-scraped',
+            summaryText: `Budget insufficient to extract products from Shopify store "${args.storeUrl}".`,
+          };
+        }
         const products = await scrapeShopifyStoreProducts(http, {
           storeUrl: args.storeUrl,
           collectionHandle: args.collectionHandle,
-          maxProducts: args.maxProducts,
+          maxProducts: Math.min(args.maxProducts, affordable),
           onlyInStock: args.onlyInStock,
+          shouldStop: () => billing.isBudgetExhausted(),
         });
         return {
           items: products,

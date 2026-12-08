@@ -76,10 +76,18 @@ export const linkedinAdLibraryActorDefinition: DualModeActorDefinition<
     let adsEmitted = 0;
     const seenIds = new Set<string>();
 
-    const tasks: Array<{ query: string; queryType: 'advertiser' | 'keyword' }> = [
-      ...input.advertisers.map((query) => ({ query, queryType: 'advertiser' as const })),
-      ...input.keywords.map((query) => ({ query, queryType: 'keyword' as const })),
+    const rawTasks: Array<{ query: string; queryType: 'advertiser' | 'keyword' }> = [
+      ...input.advertisers.map((query) => ({ query: query.trim(), queryType: 'advertiser' as const })),
+      ...input.keywords.map((query) => ({ query: query.trim(), queryType: 'keyword' as const })),
     ];
+    const seenTasks = new Set<string>();
+    const tasks = rawTasks.filter((t) => {
+      if (!t.query) return false;
+      const key = `${t.queryType}:${t.query.toLowerCase()}`;
+      if (seenTasks.has(key)) return false;
+      seenTasks.add(key);
+      return true;
+    });
 
     for (const t of tasks) {
       if (isAborting()) break;

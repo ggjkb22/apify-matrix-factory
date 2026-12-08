@@ -5,6 +5,7 @@ export {
   startStandbyServer,
 } from './dual-mode-runner.js';
 export { HttpEngine } from './http-engine.js';
+export { pinPublicTarget, type CachedDnsAnswer } from './public-target.js';
 export {
   analyzeReviewSentiment,
   type ReviewAnalysisResult,

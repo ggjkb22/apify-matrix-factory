@@ -42,14 +42,29 @@ export function normalizeStoreOrigin(raw: string): {
 } | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) && !/^https?:\/\//i.test(trimmed)) {
+    return null;
+  }
   try {
     const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
     const u = new URL(withProto);
-    const colMatch = u.pathname.match(/^\/collections\/([^/?#]+)/i);
+    if (!['https:', 'http:'].includes(u.protocol) || !u.hostname || !u.hostname.includes('.')) {
+      return null;
+    }
+    if (u.username || u.password) return null;
+    const colMatch = u.pathname.match(/^(?:\/[a-z]{2}(?:-[a-z]{2})?)?\/collections\/([^/?#]+)/i);
+    let collectionHandle: string | undefined;
+    if (colMatch?.[1]) {
+      try {
+        collectionHandle = decodeURIComponent(colMatch[1]).trim() || undefined;
+      } catch {
+        collectionHandle = colMatch[1].trim() || undefined;
+      }
+    }
     return {
       origin: `${u.protocol}//${u.host}`,
       domain: u.hostname.replace(/^www\./i, '').toLowerCase(),
-      ...(colMatch?.[1] ? { collectionHandle: decodeURIComponent(colMatch[1]) } : {}),
+      ...(collectionHandle ? { collectionHandle } : {}),
     };
   } catch {
     return null;
@@ -61,20 +76,20 @@ function stripHtml(html: string): string {
     .replace(/<script[\s\S]*?<\/script>/gi, ' ')
     .replace(/<style[\s\S]*?<\/style>/gi, ' ')
     .replace(/<[^>]+>/g, ' ')
-    .replace(/&quot;/g, '"')
+    .replace(/&quot;/gi, '"')
     .replace(/&#39;|&apos;|&#x27;/gi, "'")
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&nbsp;/g, ' ')
-    .replace(/&mdash;/g, '—')
-    .replace(/&ndash;/g, '–')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&mdash;/gi, '—')
+    .replace(/&ndash;/gi, '–')
     .replace(/&#(?:x([0-9a-f]+)|(\d+));/gi, (_, hex: string, dec: string) => {
       const cp = hex ? parseInt(hex, 16) : Number(dec);
       return cp > 0 && cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff)
         ? String.fromCodePoint(cp)
         : '';
     })
-    .replace(/&amp;/g, '&')
+    .replace(/&amp;/gi, '&')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -123,7 +138,18 @@ export function normalizeShopifyProduct(
   const availableVariantCount = variants.filter((v) => v.available).length;
   const allUnavailable = variants.length > 0 && variants.every((v) => v.available === false);
   const images = Array.isArray(raw.images) ? raw.images : [];
-  const primaryImageUrl = typeof images[0]?.src === 'string' ? images[0].src : null;
+  const rawImgSrc =
+    typeof images[0]?.src === 'string' && images[0].src.trim()
+      ? images[0].src.trim()
+      : typeof raw?.image?.src === 'string' && raw.image.src.trim()
+        ? raw.image.src.trim()
+        : '';
+  const primaryImageUrl = rawImgSrc
+    ? rawImgSrc.startsWith('//')
+      ? `https:${rawImgSrc}`
+      : rawImgSrc
+    : null;
+  const imageCount = images.length > 0 ? images.length : primaryImageUrl ? 1 : 0;
 
   const rawTags = Array.isArray(raw.tags)
     ? raw.tags.map((t: unknown) => String(t).trim()).filter(Boolean)
@@ -151,8 +177,8 @@ export function normalizeShopifyProduct(
     totalVariantCount: variants.length,
     variants,
     primaryImageUrl,
-    imageCount: images.length,
-    productUrl: `${storeOrigin}/products/${handle}`,
+    imageCount,
+    productUrl: `${storeOrigin}/products/${encodeURIComponent(handle)}`,
     descriptionText:
       typeof raw.body_html === 'string' ? stripHtml(raw.body_html).slice(0, 1200) : '',
     publishedAt: typeof raw.published_at === 'string' ? raw.published_at : null,
@@ -189,9 +215,13 @@ export async function* streamShopifyStoreProducts(
   let yielded = 0;
   const seenIds = new Set<string>();
   const limit = Math.min(250, Math.max(20, maxProducts));
+  const maxPages = Math.min(
+    80,
+    Math.max(20, Math.ceil((maxProducts * (params.onlyInStock ? 2 : 1)) / 25) + 2),
+  );
   let firstPageRawCount: number | null = null;
 
-  for (let page = 1; page <= 20; page++) {
+  for (let page = 1; page <= maxPages; page++) {
     if (params.shouldStop?.()) return;
     let res;
     try {

@@ -5,13 +5,13 @@ import os from 'node:os';
 import type { AddressInfo } from 'node:net';
 import { gotScraping } from 'got-scraping';
 import { createWebConsoleServer, isSuccessfulDebugRpc } from '../tools/web-console/src/server.js';
-import { runRadarCli } from '../tools/market-radar/src/cli.js';
+import { parseCliArgs, runRadarCli } from '../tools/market-radar/src/cli.js';
 import {
   collectActorSourceFiles, deployActorToApifyCloud, getCloudBuildStatusAndLog,
-  saveApifyAuthFile, clearApifyAuthFile, listMyCloudActors,
+  saveApifyAuthFile, clearApifyAuthFile, listMyCloudActors, maskToken, verifyApifyToken,
 } from '../tools/web-console/src/apify-cloud.js';
 import {
-  analyzeCreatorPortfolio, analyzeNicheDemand, formatPricingSummaryZh, parseRadarFilters,
+  analyzeCreatorPortfolio, analyzeNicheDemand, formatPricingSummaryZh, parseRadarFilters, summarizeActorInChinese,
 } from '../tools/market-radar/src/analyzer.js';
 
 vi.mock('got-scraping', async (original) => ({
@@ -36,10 +36,23 @@ describe('工作台的云端操作', () => {
   it('retains binary source bytes and omits local credentials', async () => {
     await fs.writeFile(path.join(dir, 'asset.bin'), Buffer.from([0xfa, 0xfe]));
     await fs.writeFile(path.join(dir, '.env.local'), 'fixture');
+    await fs.writeFile(path.join(dir, '.envrc'), 'fixture');
     await fs.writeFile(path.join(dir, '.npmrc'), 'fixture');
+    await fs.writeFile(path.join(dir, '.npmrc.prod'), 'fixture');
+    await fs.writeFile(path.join(dir, 'auth.json'), '{"token":"secret"}');
+    await fs.writeFile(path.join(dir, 'tls.crt'), 'fixture');
+    await fs.writeFile(path.join(dir, '.DS_Store'), 'fixture');
     const files = await collectActorSourceFiles(dir);
     expect(files.map((f) => f.name)).toEqual(['.actor/actor.json', 'asset.bin']);
     expect(files[1]).toMatchObject({ format: 'BASE64', content: '+v4=' });
+  });
+
+  it('masks short tokens completely and blocks header-injection characters in verifyApifyToken', async () => {
+    expect(maskToken('short_secret_13')).toBe('********');
+    expect(maskToken('apify_api_1234567890abcdefghijklmnop9876')).toBe('apify_api_...9876');
+    await expect(verifyApifyToken('apify_api_bad\r\nX-Injected: 1')).rejects.toThrow(/格式无效/);
+    await expect(verifyApifyToken('apify_api_with space')).rejects.toThrow(/格式无效/);
+    expect(http).not.toHaveBeenCalled();
   });
 
   it('skips destructive top-level PUT /acts/:id by default and preserves version envVars', async () => {
@@ -90,10 +103,27 @@ describe('工作台的云端操作', () => {
     await expect(getCloudBuildStatusAndLog({ token: 'test', buildId: 'b' })).rejects.toThrow(/403/);
   });
 
-  it('preserves other CLI profiles on login and logout', async () => {
+  it('preserves other CLI profiles on login and logout and prevents symlink or stale-profile leakage', async () => {
     const auth = path.join(dir, 'auth.json');
+    await fs.writeFile(
+      auth,
+      JSON.stringify({
+        current: 'two',
+        profiles: { one: { token: 'stale-shared' }, two: { token: 'second' } },
+      }),
+    );
+    // Clearing a token stored in a non-current profile also scrubs it cleanly
+    await clearApifyAuthFile('stale-shared', auth);
+    expect(JSON.parse(await fs.readFile(auth, 'utf8')).profiles).toEqual({
+      one: {},
+      two: { token: 'second' },
+    });
+
     await fs.writeFile(auth, JSON.stringify({ current: 'one', profiles: { one: {}, two: { token: 'second' } } }));
-    await saveApifyAuthFile('first', { id: '1', username: 'one' }, auth);
+    await Promise.all([
+      saveApifyAuthFile('first-a', { id: '1', username: 'one' }, auth),
+      saveApifyAuthFile('first', { id: '1', username: 'one' }, auth),
+    ]);
     await clearApifyAuthFile('different', auth);
     const saved = JSON.parse(await fs.readFile(auth, 'utf8'));
     expect(saved.profiles.one.token).toBe('first');
@@ -101,6 +131,16 @@ describe('工作台的云端操作', () => {
     const after = JSON.parse(await fs.readFile(auth, 'utf8'));
     expect(after.token).toBeUndefined();
     expect(after.profiles).toEqual({ one: {}, two: { token: 'second' } });
+
+    // Missing auth file on logout does not throw ENOENT
+    await expect(clearApifyAuthFile('nonexistent', path.join(dir, 'missing-auth.json'))).resolves.toBeUndefined();
+
+    // Symlinked auth file is refused
+    const targetFile = path.join(dir, 'target.json');
+    const linkAuth = path.join(dir, 'symlink-auth.json');
+    await fs.writeFile(targetFile, '{}');
+    await fs.symlink(targetFile, linkAuth);
+    await expect(saveApifyAuthFile('tok', { id: '1', username: 'u' }, linkAuth)).rejects.toThrow(/符号链接/);
   });
 });
 
@@ -114,31 +154,86 @@ describe('工作台本地 API', () => {
   afterEach(async () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   });
-  it('accepts same-origin and rejects other browser origins', async () => {
+  it('accepts same-origin and rejects other browser origins and cross-port sec-fetch-site', async () => {
     const status = await fetch(`${origin}/api/status`, { headers: { origin } });
     expect(status.status).toBe(200);
+    const statusBody = (await status.json()) as { actors: Array<{ categories: string[] }> };
+    expect(statusBody.actors.length).toBeGreaterThanOrEqual(14);
+    for (const actor of statusBody.actors) {
+      expect(Array.isArray(actor.categories)).toBe(true);
+      expect(actor.categories.length).toBeGreaterThan(0);
+    }
     const foreign = await fetch(`${origin}/api/status`, { headers: { origin: 'https://example.org' } });
     expect(foreign.status).toBe(403);
+    expect(foreign.headers.get('x-content-type-options')).toBe('nosniff');
+    const crossPort = await fetch(`${origin}/api/status`, { headers: { 'sec-fetch-site': 'same-site' } });
+    expect(crossPort.status).toBe(403);
   });
-  it('rejects malformed build instructions, invalid proxy schemes, form CSRF, and bad build IDs', async () => {
+  it('rejects malformed build instructions, invalid proxy schemes/metadata IPs, browser text/plain CSRF, and bad slugs', async () => {
     const invalid = await fetch(`${origin}/api/factory/build-all`, { method: 'POST', body: '[' });
     expect(invalid.status).toBe(400);
     const unknown = await fetch(`${origin}/api/playground/mcp-call`, {
       method: 'POST', body: JSON.stringify({ actorSlug: 'unknown', method: 'tools/list' }),
     });
     expect(unknown.status).toBe(400);
+    const badMcpArgs = await fetch(`${origin}/api/playground/mcp-call`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ actorSlug: 'google-ads-transparency-scraper', method: 'tools/call', arguments: [] }),
+    });
+    expect(badMcpArgs.status).toBe(400);
+    const badAdsParams = await fetch(`${origin}/api/playground/google-ads`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ query: 'shopify.com', maxAds: 'not-a-number' }),
+    });
+    expect(badAdsParams.status).toBe(400);
     const badProxy = await fetch(`${origin}/api/settings/proxy`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ proxyUrl: 'ftp://127.0.0.1:21' }),
     });
     expect(badProxy.status).toBe(400);
+    const metadataProxy = await fetch(`${origin}/api/settings/proxy`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ proxyUrl: 'http://169.254.169.254:80' }),
+    });
+    expect(metadataProxy.status).toBe(400);
+    const pathProxy = await fetch(`${origin}/api/settings/proxy`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ proxyUrl: 'http://127.0.0.1:7890/evil?x=1' }),
+    });
+    expect(pathProxy.status).toBe(400);
     const formCsrf = await fetch(`${origin}/api/apify/logout`, {
       method: 'POST',
       headers: { 'content-type': 'application/x-www-form-urlencoded' },
       body: 'a=1',
     });
     expect(formCsrf.status).toBe(415);
+    const textPlainCsrf = await fetch(`${origin}/api/apify/logout`, {
+      method: 'POST',
+      headers: { 'sec-fetch-site': 'same-origin', 'content-type': 'text/plain;charset=UTF-8' },
+      body: '{}',
+    });
+    expect(textPlainCsrf.status).toBe(415);
+    const noCorsCsrf = await fetch(`${origin}/api/apify/logout`, {
+      method: 'POST',
+      mode: 'no-cors',
+      headers: { 'sec-fetch-site': 'same-origin' },
+    });
+    expect(noCorsCsrf.status).toBe(415);
+    const badSlug = await fetch(`${origin}/api/actors/INVALID_UPPER`);
+    expect(badSlug.status).toBe(400);
+    const badEncoding = await fetch(`${origin}/api/actors/%E0%A4%A`);
+    expect(badEncoding.status).toBe(400);
+    const missingActor = await fetch(`${origin}/api/actors/non-existent-test-actor`);
+    expect(missingActor.status).toBe(404);
+    const headStatic = await fetch(`${origin}/index.html`, { method: 'HEAD' });
+    expect(headStatic.status).toBe(200);
+    const postStatic = await fetch(`${origin}/index.html`, { method: 'POST' });
+    expect(postStatic.status).toBe(405);
   });
 });
 
@@ -182,19 +277,30 @@ describe('选品雷达的数据口径', () => {
   it('excludes duplicate page entries, TLD stopwords, and unrelated search and portfolio results', () => {
     const other = { ...actor, id: '2', name: 'calendar', title: 'Calendar', username: 'other', description: 'https://apollo.com scraper' };
     const booking = { id: '3', username: 'dev', name: 'booking-scraper', title: 'Booking Hotel Scraper', stats: { totalUsers30Days: 900 } };
+    const xTweet = { id: '4', username: 'indie', name: 'x-tweet-scraper', title: 'X.com Tweet Scraper', stats: { totalUsers30Days: 600, totalUsers: 500 } };
     const sample = [actor, actor, other];
     const niche = analyzeNicheDemand('email', sample, 3);
     expect(niche.top5Users30dSum).toBe(2000);
     expect(niche.verdict).toContain('0/1');
     expect(analyzeNicheDemand('booking.com scraper', [other, booking], 2).topActors.map((a) => a.fullName)).toEqual(['dev/booking-scraper']);
-    expect(analyzeCreatorPortfolio('dev', sample)).toMatchObject({ totalActors: 1, totalUsers30d: 2000 });
+    const xNiche = analyzeNicheDemand('x.com scraper', [other, booking, xTweet], 3);
+    expect(xNiche.topActors.map((a) => a.fullName)).toEqual(['indie/x-tweet-scraper']);
+    expect(xNiche.topActors[0]?.freshnessPct).toBe(100);
+    expect(analyzeCreatorPortfolio('@dev', sample)).toMatchObject({ username: 'dev', totalActors: 1, totalUsers30d: 2000 });
   });
-  it('keeps startup events out of per-result prices and validates scan options', () => {
+  it('keeps startup events out of per-result prices, classifies new niches, and validates CLI flags', () => {
     expect(formatPricingSummaryZh({ pricingModel: 'PAY_PER_EVENT', pricingPerEvent: { actorChargeEvents: {
       'apify-actor-start': { eventPriceUsd: 0.00005 }, result: { eventPriceUsd: 0.002 },
     } } })).toContain('$2.00');
+    expect(summarizeActorInChinese('furry_mead/email-verifier-validator', 'Bulk Email Verifier').difficultyTag).toBe('免登录易做');
+    expect(summarizeActorInChinese('furry_mead/website-markdown-rag-scraper', 'Website Markdown RAG').zhSummary).toContain('Markdown');
+    expect(summarizeActorInChinese('vendor/trustpilot-reviews', 'Trustpilot Reviews').difficultyTag).toBe('社媒强风控');
     expect(() => parseRadarFilters('Infinity', '1', '0')).toThrow();
+    expect(() => parseRadarFilters('10001', '1', '0')).toThrow();
     expect(() => parseRadarFilters('100', '10', '1.1')).toThrow();
     expect(parseRadarFilters('25', '30', '0.35').scanTotal).toBe(25);
+    expect(() => parseCliArgs(['breakouts', '--minUsers', '500'])).toThrow(/Unknown radar option/);
+    expect(() => parseCliArgs(['breakouts', '--scan'])).toThrow(/Missing value/);
+    expect(parseCliArgs(['breakouts', '--scan', '-5']).flags.scan).toBe('-5');
   });
 });

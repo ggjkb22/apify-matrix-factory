@@ -51,22 +51,56 @@ export interface AppStoreReviewRecord {
 }
 
 /**
- * Extracts numeric Apple App Store ID from URL (`https://apps.apple.com/us/app/instagram/id389801252`) or bare numeric string (`389801252`).
+ * Extracts numeric Apple App Store ID from URL (`https://apps.apple.com/us/app/instagram/id389801252`),
+ * prefixed ID (`id389801252`), or bare numeric string (`389801252`).
+ * Rejects non-Apple URLs so unrelated `?id=123456` links are never misclassified.
  */
 export function extractAppStoreId(raw: string): string | null {
   const trimmed = raw.trim();
-  if (/^\d{5,15}$/.test(trimmed)) return trimmed;
-  const m = trimmed.match(/\/id(\d{5,15})(?:[/?#]|$)/i) ?? trimmed.match(/\bid=(\d{5,15})\b/i);
-  return m?.[1] ?? null;
+  if (!trimmed) return null;
+
+  const bareMatch = trimmed.match(/^(?:id)?(\d{5,15})$/i);
+  if (bareMatch?.[1]) return bareMatch[1];
+
+  const looksLikeUrl =
+    /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ||
+    /^(?:www\.)?(?:apps|itunes)\.apple\.com\//i.test(trimmed);
+
+  if (looksLikeUrl) {
+    try {
+      const normalized = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)
+        ? trimmed.replace(/^itms(?:-apps)?:\/\//i, 'https://')
+        : `https://${trimmed}`;
+      const url = new URL(normalized);
+      if (!/(?:^|\.)apple\.com$/i.test(url.hostname)) return null;
+      // Exclude developer/artist profile URLs (/developer/.../id12345) which are not apps
+      if (/\/developer\//i.test(url.pathname)) return null;
+      const pathMatch = url.pathname.match(/\/id(\d{5,15})(?:\/|$)/i);
+      if (pathMatch?.[1]) return pathMatch[1];
+      const queryId = url.searchParams.get('id')?.trim();
+      if (queryId && /^(?:id)?(\d{5,15})$/i.test(queryId)) {
+        return queryId.replace(/^id/i, '');
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
 }
 
 export function normalizeAppStoreResult(
   raw: Record<string, any>,
   country: string,
 ): AppStoreAppRecord | null {
-  const appId = raw?.trackId != null ? String(raw.trackId) : '';
+  if (typeof raw?.kind === 'string' && !/software/i.test(raw.kind)) return null;
+  if (typeof raw?.wrapperType === 'string' && raw.wrapperType !== 'software' && raw.wrapperType !== 'track') {
+    return null;
+  }
+  const appId = raw?.trackId != null ? String(raw.trackId).trim() : '';
   const name = typeof raw?.trackName === 'string' ? raw.trackName.trim() : '';
-  if (!appId || !name) return null;
+  if (!/^\d+$/.test(appId) || !name) return null;
 
   const bytesNum = Number(raw.fileSizeBytes);
   const fileSizeMb =
@@ -91,7 +125,10 @@ export function normalizeAppStoreResult(
       typeof raw.averageUserRating === 'number'
         ? Math.round(raw.averageUserRating * 100) / 100
         : null,
-    ratingCount: typeof raw.userRatingCount === 'number' ? raw.userRatingCount : 0,
+    ratingCount:
+      typeof raw.userRatingCount === 'number' && Number.isFinite(raw.userRatingCount)
+        ? Math.max(0, Math.round(raw.userRatingCount))
+        : 0,
     version: String(raw.version ?? ''),
     releaseDate: typeof raw.releaseDate === 'string' ? raw.releaseDate : null,
     currentVersionReleaseDate:
@@ -100,7 +137,12 @@ export function normalizeAppStoreResult(
     contentRating: typeof raw.trackContentRating === 'string' ? raw.trackContentRating : null,
     fileSizeMb,
     appStoreUrl: String(raw.trackViewUrl ?? `https://apps.apple.com/${country.toLowerCase()}/app/id${appId}`),
-    iconUrl: typeof raw.artworkUrl512 === 'string' ? raw.artworkUrl512 : raw.artworkUrl100 ?? null,
+    iconUrl:
+      typeof raw.artworkUrl512 === 'string' && raw.artworkUrl512
+        ? raw.artworkUrl512
+        : typeof raw.artworkUrl100 === 'string' && raw.artworkUrl100
+          ? raw.artworkUrl100
+          : null,
     description: typeof raw.description === 'string' ? raw.description.trim() : '',
     releaseNotes: typeof raw.releaseNotes === 'string' ? raw.releaseNotes.trim() : null,
     scrapedAt: new Date().toISOString(),
@@ -121,32 +163,41 @@ export function parseAppStoreReviewsFeed(
     // Apple RSS sometimes includes the app metadata as entry[0] without im:rating
     const ratingRaw = e?.['im:rating']?.label;
     if (ratingRaw === undefined) continue;
-    const rating = Number(ratingRaw);
-    const reviewId = String(e?.id?.label ?? '');
-    const content = String(e?.content?.label ?? '').trim();
-    if (!reviewId || !content || !Number.isFinite(rating)) continue;
+    const ratingNum = Number(ratingRaw);
+    const rating = Number.isFinite(ratingNum) ? Math.round(ratingNum) : NaN;
+    const reviewId = String(e?.id?.label ?? '').trim();
+    const contentNode = Array.isArray(e?.content)
+      ? (e.content.find((c: any) => c?.attributes?.type === 'text') ?? e.content[0])
+      : e?.content;
+    const content = String(contentNode?.label ?? '').trim();
+    if (!reviewId || !content || !Number.isFinite(rating) || rating < 1 || rating > 5) continue;
 
     const title = String(e?.title?.label ?? '').trim();
     const nlp = analyzeReviewSentiment(`${title} ${content}`, rating);
 
-    const linkNode = Array.isArray(e?.link) ? e.link[0] : e?.link;
+    const linkList = Array.isArray(e?.link) ? e.link : e?.link ? [e.link] : [];
+    const linkNode = linkList.find((l: any) => l?.attributes?.rel === 'alternate') ?? linkList[0];
+    const authorName = String(e?.author?.name?.label ?? '').trim() || 'App Store User';
     reviews.push({
       recordType: 'review',
       appId,
       country: country.toUpperCase(),
       reviewId,
-      author: String(e?.author?.name?.label ?? 'App Store User'),
+      author: authorName,
       rating,
       title,
       content,
       appVersion: String(e?.['im:version']?.label ?? ''),
-      voteCount: Number(e?.['im:voteCount']?.label ?? 0) || 0,
-      voteSum: Number(e?.['im:voteSum']?.label ?? 0) || 0,
+      voteCount: Math.trunc(Number(e?.['im:voteCount']?.label ?? 0)) || 0,
+      voteSum: Math.trunc(Number(e?.['im:voteSum']?.label ?? 0)) || 0,
       sentiment: nlp.sentiment,
       sentimentScore: nlp.sentimentScore,
       painPointTags: nlp.painPointTags,
       updatedAt: typeof e?.updated?.label === 'string' ? e.updated.label : null,
-      reviewUrl: typeof linkNode?.attributes?.href === 'string' ? linkNode.attributes.href : null,
+      reviewUrl:
+        typeof linkNode?.attributes?.href === 'string' && /^https?:\/\//i.test(linkNode.attributes.href)
+          ? linkNode.attributes.href
+          : null,
       scrapedAt: nowIso,
     });
   }
@@ -200,8 +251,14 @@ export async function lookupAppStoreAppById(
       },
     },
   );
-  const first = res.data?.results?.[0];
-  return first ? normalizeAppStoreResult(first, country) : null;
+  if (res.statusCode !== 200 || !Array.isArray(res.data?.results)) {
+    return null;
+  }
+  for (const candidate of res.data.results) {
+    const normalized = normalizeAppStoreResult(candidate, country);
+    if (normalized) return normalized;
+  }
+  return null;
 }
 
 export const APPLE_STOREFRONT_IDS: Record<string, string> = {
@@ -266,7 +323,8 @@ export function parseMzStoreReviewsResponse(
   for (const r of list) {
     const reviewId = r?.userReviewId !== undefined ? String(r.userReviewId).trim() : '';
     const content = typeof r?.body === 'string' ? r.body.trim() : '';
-    const rating = Number(r?.rating);
+    const ratingNum = Number(r?.rating);
+    const rating = Number.isFinite(ratingNum) ? Math.round(ratingNum) : NaN;
     if (!reviewId || !content || !Number.isFinite(rating) || rating < 1 || rating > 5) continue;
 
     const title = typeof r?.title === 'string' ? r.title.trim() : '';
@@ -282,14 +340,16 @@ export function parseMzStoreReviewsResponse(
       title,
       content,
       appVersion: typeof r?.appVersion === 'string' ? r.appVersion : '',
-      voteCount: Number(r?.voteCount ?? 0) || 0,
-      voteSum: Number(r?.voteSum ?? 0) || 0,
+      voteCount: Math.trunc(Number(r?.voteCount ?? 0)) || 0,
+      voteSum: Math.trunc(Number(r?.voteSum ?? 0)) || 0,
       sentiment: nlp.sentiment,
       sentimentScore: nlp.sentimentScore,
       painPointTags: nlp.painPointTags,
       updatedAt: typeof r?.date === 'string' ? r.date : null,
       reviewUrl:
-        typeof r?.viewUsersUserReviewsUrl === 'string' ? r.viewUsersUserReviewsUrl : null,
+        typeof r?.viewUsersUserReviewsUrl === 'string' && /^https?:\/\//i.test(r.viewUsersUserReviewsUrl)
+          ? r.viewUsersUserReviewsUrl
+          : null,
       scrapedAt: nowIso,
     });
   }
@@ -299,8 +359,9 @@ export function parseMzStoreReviewsResponse(
 
 function extractNextReviewsPageUrl(feedJson: unknown): string | null {
   const links = (feedJson as Record<string, any>)?.feed?.link;
-  if (!Array.isArray(links)) return null;
-  const next = links.find((l) => l?.attributes?.rel === 'next');
+  const linkList = Array.isArray(links) ? links : links ? [links] : [];
+  if (linkList.length === 0) return null;
+  const next = linkList.find((l) => l?.attributes?.rel === 'next');
   const href = typeof next?.attributes?.href === 'string' ? next.attributes.href : null;
   if (!href) return null;
   const normalized = href.replace(/\/xml(\?|$)/i, '/json$1');
@@ -326,18 +387,32 @@ export async function fetchAppStoreReviews(
     shouldStop?: () => boolean;
   },
 ): Promise<AppStoreReviewRecord[]> {
+  if (params.maxReviews <= 0) return [];
   const collected: AppStoreReviewRecord[] = [];
   const seenIds = new Set<string>();
   const cc = params.country.trim().toLowerCase();
   if (!/^[a-z]{2}$/.test(cc)) return [];
+  if (
+    params.minRating !== undefined &&
+    params.maxRating !== undefined &&
+    params.minRating > params.maxRating
+  ) {
+    return [];
+  }
   const storefrontId = APPLE_STOREFRONT_IDS[cc];
+  const hasFilter =
+    params.minRating !== undefined ||
+    params.maxRating !== undefined ||
+    Boolean(params.onlyWithPainPoints);
 
   // Primary engine: Apple's live MZStore JSON endpoint (real-time, deep pagination, zero RSS cache-miss bugs)
   let mzStoreResponded = false;
   if (storefrontId) {
     const sortCode = params.sortBy === 'mosthelpful' ? 1 : 4; // 4 = Most Recent, 1 = Most Helpful
     const pageSize = 100;
-    const maxPages = Math.min(25, Math.ceil((params.maxReviews * 3) / pageSize) + 2);
+    const maxPages = hasFilter
+      ? 25
+      : Math.min(25, Math.ceil((params.maxReviews * 3) / pageSize) + 2);
 
     for (let page = 0; page < maxPages; page++) {
       if (collected.length >= params.maxReviews || params.shouldStop?.()) break;
@@ -355,10 +430,13 @@ export async function fetchAppStoreReviews(
         maxRetries: 2,
       });
 
-      if (res.statusCode !== 200 || !res.data) break;
+      const rawList = (res.data as Record<string, any> | undefined)?.userReviewList;
+      if (res.statusCode !== 200 || !Array.isArray(rawList)) break;
       mzStoreResponded = true;
+      if (rawList.length === 0) break;
+
       const pageReviews = parseMzStoreReviewsResponse(res.data, params.appId, params.country);
-      if (pageReviews.length === 0) break;
+      if (pageReviews.length === 0 && rawList.length < 15) break;
 
       const seenBeforePage = seenIds.size;
       for (const rev of pageReviews) {
@@ -371,7 +449,7 @@ export async function fetchAppStoreReviews(
         collected.push(rev);
       }
 
-      if (pageReviews.length < 15 || seenIds.size === seenBeforePage) {
+      if (rawList.length < 15 || (pageReviews.length > 0 && seenIds.size === seenBeforePage)) {
         break;
       }
     }
@@ -405,8 +483,9 @@ export async function fetchAppStoreReviews(
     const pageReviews = parseAppStoreReviewsFeed(res.data, params.appId, params.country);
     if (pageReviews.length === 0) break;
 
+    const seenBeforePage = seenIds.size;
     for (const rev of pageReviews) {
-      if (collected.length >= params.maxReviews) break;
+      if (collected.length >= params.maxReviews || params.shouldStop?.()) break;
       if (seenIds.has(rev.reviewId)) continue;
       seenIds.add(rev.reviewId);
       if (params.minRating !== undefined && rev.rating < params.minRating) continue;
@@ -414,6 +493,7 @@ export async function fetchAppStoreReviews(
       if (params.onlyWithPainPoints && rev.painPointTags.length === 0) continue;
       collected.push(rev);
     }
+    if (seenIds.size === seenBeforePage) break;
 
     nextUrl = extractNextReviewsPageUrl(res.data);
   }

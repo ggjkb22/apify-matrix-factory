@@ -72,7 +72,56 @@ class Capacity {
     return true;
   }
 
-  release(): void { this.active--; }
+  release(): void {
+    this.active = Math.max(0, this.active - 1);
+  }
+}
+
+function parseMinimumHeaderBudget(raw: string | string[] | undefined): number | undefined {
+  if (raw === undefined) return undefined;
+  const parts = (Array.isArray(raw) ? raw : [raw]).flatMap((entry) => entry.split(','));
+  const valid: number[] = [];
+  for (const part of parts) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const num = Number(trimmed);
+    if (Number.isFinite(num) && num >= 0) {
+      valid.push(num);
+    }
+  }
+  return valid.length > 0 ? Math.min(...valid) : undefined;
+}
+
+function parseHeaderRequestId(raw: string | string[] | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  const parts = (Array.isArray(raw) ? raw : [raw])
+    .flatMap((entry) => entry.split(','))
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+  return parts.length > 0 ? parts[parts.length - 1] : undefined;
+}
+
+function normalizeMcpAcceptHeader(req: IncomingMessage): void {
+  const current = req.headers.accept;
+  const acceptStr = Array.isArray(current) ? current.join(', ') : current;
+  const lower = acceptStr?.toLowerCase();
+  if (lower && lower.includes('application/json') && lower.includes('text/event-stream')) {
+    return;
+  }
+  if (!lower || lower.includes('*/*') || lower.includes('application/*') || lower.includes('application/json')) {
+    const upgraded = 'application/json, text/event-stream';
+    req.headers.accept = upgraded;
+    let replaced = false;
+    for (let i = 0; i < req.rawHeaders.length; i += 2) {
+      if (req.rawHeaders[i]?.toLowerCase() === 'accept') {
+        req.rawHeaders[i + 1] = upgraded;
+        replaced = true;
+      }
+    }
+    if (!replaced) {
+      req.rawHeaders.push('Accept', upgraded);
+    }
+  }
 }
 
 function buildMcpServerInstance<TSchema extends ZodTypeAny>(
@@ -103,21 +152,8 @@ function buildMcpServerInstance<TSchema extends ZodTypeAny>(
         }
         try {
           const httpEngine = new HttpEngine({ ...definition.httpOptions, signal });
-          const headerBudgetRaw = reqHeaders['x-apify-max-total-charge-usd'];
-          const parsedHeaderBudget =
-            typeof headerBudgetRaw === 'string' && headerBudgetRaw.trim() !== ''
-              ? Number(headerBudgetRaw)
-              : NaN;
-          const headerBudget =
-            Number.isFinite(parsedHeaderBudget) && parsedHeaderBudget >= 0
-              ? parsedHeaderBudget
-              : undefined;
-
-          const requestIdRaw = reqHeaders['x-actor-request-id'];
-          const requestId =
-            typeof requestIdRaw === 'string' && requestIdRaw.trim().length > 0
-              ? requestIdRaw.trim()
-              : undefined;
+          const headerBudget = parseMinimumHeaderBudget(reqHeaders['x-apify-max-total-charge-usd']);
+          const requestId = parseHeaderRequestId(reqHeaders['x-actor-request-id']);
 
           const billing = new BillingGuard({
             actorName: definition.name,
@@ -141,8 +177,13 @@ function buildMcpServerInstance<TSchema extends ZodTypeAny>(
           const billableItems: unknown[] = [];
           let partial = false;
           if (result.chargeEventName || result.getChargeEventName) {
-            for (const item of result.items) {
-              if (signal.aborted || billing.isBudgetExhausted()) break;
+            for (let idx = 0; idx < result.items.length; idx++) {
+              const item = result.items[idx];
+              if (signal.aborted) {
+                if (billableItems.length > 0 && idx < result.items.length) partial = true;
+                break;
+              }
+              if (billing.isBudgetExhausted()) break;
               try {
                 const chargeRes = await billing.charge({
                   eventName: result.getChargeEventName?.(item) ?? result.chargeEventName!,
@@ -235,8 +276,14 @@ export async function startStandbyServer<TSchema extends ZodTypeAny>(
   if (!Number.isSafeInteger(limit) || limit < 1) throw new Error('Standby concurrency must be a positive integer');
   const requestCapacity = new Capacity(limit);
   const toolCapacity = new Capacity(limit);
-  const serverOrigins = [process.env.ACTOR_STANDBY_URL, process.env.ACTOR_WEB_SERVER_URL,
-    process.env.APIFY_CONTAINER_URL].filter((value): value is string => Boolean(value)).map(value => new URL(value).origin);
+  const serverOrigins = [
+    process.env.ACTOR_STANDBY_URL,
+    process.env.ACTOR_WEB_SERVER_URL,
+    process.env.APIFY_CONTAINER_URL,
+  ]
+    .map((value) => value?.trim())
+    .filter((value): value is string => Boolean(value))
+    .map((value) => new URL(value).origin);
   const configuredOrigins = options.allowedOrigins ?? (process.env.ACTOR_STANDBY_ALLOWED_ORIGINS ?? '')
     .split(',').map(value => value.trim()).filter(Boolean);
   const trustedOrigins = new Set([...serverOrigins, ...configuredOrigins.map(value => {
@@ -246,25 +293,42 @@ export async function startStandbyServer<TSchema extends ZodTypeAny>(
     }
     return url.origin;
   })]);
-  const serverAuthorities = new Set(serverOrigins.map(origin => new URL(origin).host));
-  const localNames = ['localhost', '127.0.0.1', '[::1]', host.includes(':') ? `[${host}]` : host];
+  const serverAuthorities = new Set(serverOrigins.map(origin => new URL(origin).host.toLowerCase()));
+  const cleanHost = host.replace(/^\[|\]$/g, '').toLowerCase();
+  const formattedHost = cleanHost.includes(':') ? `[${cleanHost}]` : cleanHost;
+  const localNames = Array.from(new Set(['localhost', '127.0.0.1', '[::1]', formattedHost]));
   const server = http.createServer({
     headersTimeout: 15_000, requestTimeout: 30_000, connectionsCheckingInterval: 5_000,
   }, async (req, res) => {
     try {
       const urlObj = new URL(req.url ?? '/', 'http://localhost');
       const pathname = urlObj.pathname;
-      const authority = req.headers.host?.toLowerCase();
-      const localHosts = localNames.map(name => req.socket.localPort === 80 ? name : `${name}:${req.socket.localPort}`);
+      const authority = req.headers.host?.trim().toLowerCase();
+      const localPort = req.socket.localPort;
+      const localHosts = localNames.flatMap((name) =>
+        localPort === 80 ? [name, `${name}:80`] : [`${name}:${localPort}`],
+      );
       if (!cloud && (!authority || (!localHosts.includes(authority) && !serverAuthorities.has(authority)))) {
         sendJson(res, 403, { error: 'Unrecognized Standby host' });
         return;
       }
-      const origin = req.headers.origin;
-      const sameOrigin = origin === `http://${authority}` || (cloud && origin === `https://${authority}`);
-      if (origin !== undefined && !sameOrigin && !trustedOrigins.has(origin)) {
-        sendJson(res, 403, { error: 'Unrecognized Standby origin' });
-        return;
+      const rawOrigin = req.headers.origin;
+      if (rawOrigin !== undefined) {
+        let normalizedOrigin: string | undefined;
+        try {
+          const parsedOrigin = new URL(rawOrigin);
+          if (['http:', 'https:'].includes(parsedOrigin.protocol) && parsedOrigin.origin.toLowerCase() === rawOrigin.trim().toLowerCase()) {
+            normalizedOrigin = parsedOrigin.origin;
+          }
+        } catch {
+          normalizedOrigin = undefined;
+        }
+        const sameOrigin =
+          normalizedOrigin === `http://${authority}` || (cloud && normalizedOrigin === `https://${authority}`);
+        if (!normalizedOrigin || (!sameOrigin && !trustedOrigins.has(normalizedOrigin))) {
+          sendJson(res, 403, { error: 'Unrecognized Standby origin' });
+          return;
+        }
       }
 
       // 1. Apify Standby Container Readiness Probe (MUST return 200 OK immediately!)
@@ -280,7 +344,7 @@ export async function startStandbyServer<TSchema extends ZodTypeAny>(
       }
 
       // 2. Root & Health Informational Endpoints
-      if ((pathname === '/' || pathname === '/health') && req.method === 'GET') {
+      if ((pathname === '/' || pathname === '/health') && (req.method === 'GET' || req.method === 'HEAD')) {
         sendJson(res, 200, {
           status: 'ok',
           actor: definition.name,
@@ -297,7 +361,7 @@ export async function startStandbyServer<TSchema extends ZodTypeAny>(
       }
 
       // 3. Streamable HTTP MCP Endpoint (/mcp)
-      if (pathname === '/mcp') {
+      if (pathname === '/mcp' || pathname === '/mcp/') {
         if (req.method === 'POST') {
           if (req.headers['content-type']?.split(';')[0]?.trim().toLowerCase() !== 'application/json') {
             req.resume();
@@ -310,28 +374,51 @@ export async function startStandbyServer<TSchema extends ZodTypeAny>(
             sendJson(res, 503, { jsonrpc: '2.0', id: null, error: { code: -32000, message: 'Standby capacity reached' } });
             return;
           }
+          let capacityReleased = false;
+          const releaseRequestCapacity = () => {
+            if (!capacityReleased) {
+              capacityReleased = true;
+              requestCapacity.release();
+            }
+          };
           const controller = new AbortController();
+          res.once('finish', releaseRequestCapacity);
           res.once('close', () => {
-            requestCapacity.release();
+            releaseRequestCapacity();
             if (!res.writableFinished) controller.abort();
           });
-          const parsedBody = await readJsonBody(req);
-          const mcpServer = buildMcpServerInstance(definition, req.headers, toolCapacity, controller.signal, {
-            chargeAdapter: options.chargeAdapter,
-            simulationMode: options.simulationMode,
-          });
-          const transport = new StreamableHTTPServerTransport({
-            sessionIdGenerator: undefined,
-            enableJsonResponse: true,
-          });
+          try {
+            const parsedBody = await readJsonBody(req);
+            const originalHeaders = { ...req.headers };
+            normalizeMcpAcceptHeader(req);
+            const mcpServer = buildMcpServerInstance(definition, originalHeaders, toolCapacity, controller.signal, {
+              chargeAdapter: options.chargeAdapter,
+              simulationMode: options.simulationMode,
+            });
+            const transport = new StreamableHTTPServerTransport({
+              sessionIdGenerator: undefined,
+              enableJsonResponse: true,
+            });
 
-          res.on('close', () => {
-            void transport.close().catch(() => undefined);
-            void mcpServer.close().catch(() => undefined);
-          });
+            let mcpClosed = false;
+            const closeMcpResources = () => {
+              if (mcpClosed) return;
+              mcpClosed = true;
+              void transport.close().catch(() => undefined);
+              void mcpServer.close().catch(() => undefined);
+            };
+            res.once('close', closeMcpResources);
 
-          await mcpServer.connect(transport);
-          await transport.handleRequest(req, res, parsedBody);
+            await mcpServer.connect(transport);
+            await transport.handleRequest(req, res, parsedBody);
+            if (res.writableEnded) {
+              releaseRequestCapacity();
+              closeMcpResources();
+            }
+          } catch (innerErr) {
+            releaseRequestCapacity();
+            throw innerErr;
+          }
           return;
         }
 
@@ -373,8 +460,12 @@ export async function startStandbyServer<TSchema extends ZodTypeAny>(
 
   server.maxConnections = 4 * limit + 16;
   await new Promise<void>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(desiredPort, host, () => resolve());
+    const onListenError = (err: Error) => reject(err);
+    server.once('error', onListenError);
+    server.listen(desiredPort, host, () => {
+      server.off('error', onListenError);
+      resolve();
+    });
   });
 
   const addr = server.address();
@@ -383,13 +474,19 @@ export async function startStandbyServer<TSchema extends ZodTypeAny>(
     `[DualModeRunner] Standby MCP server for "${definition.name}" listening on http://${host}:${boundPort}/mcp`,
   );
 
+  let closePromise: Promise<void> | undefined;
   return {
     server,
     port: boundPort,
-    close: () =>
-      new Promise<void>((resolve, reject) => {
+    close: () => {
+      if (closePromise) return closePromise;
+      if (!server.listening) return Promise.resolve();
+      server.closeIdleConnections?.();
+      closePromise = new Promise<void>((resolve, reject) => {
         server.close((err) => (err ? reject(err) : resolve()));
-      }),
+      });
+      return closePromise;
+    },
   };
 }
 
@@ -423,11 +520,12 @@ export async function runDualModeActor<TSchema extends ZodTypeAny>(
   // Standard Batch Execution Flow
   let aborting = false;
   const abortController = new AbortController();
-  Actor.on('aborting', () => {
+  const onBatchAborting = () => {
     aborting = true;
     abortController.abort();
     log.warning(`[DualModeRunner] Received aborting signal — stopping in-flight requests cleanly.`);
-  });
+  };
+  Actor.on('aborting', onBatchAborting);
 
   let httpEngine: HttpEngine | undefined;
   let billing: BillingGuard | undefined;
@@ -465,25 +563,30 @@ export async function runDualModeActor<TSchema extends ZodTypeAny>(
     const telemetry = billing.printMarginReport();
     await Actor.setValue('RUN_SUMMARY', {
       ...telemetry,
+      ...(aborting ? { aborted: true } : {}),
       httpStats: httpEngine.getStats(),
       ...(customSummary ?? {}),
     });
 
     await Actor.exit();
   } catch (err) {
-    if (aborting && billing && httpEngine) {
+    if (aborting) {
       log.warning(`[DualModeRunner] Run aborted cleanly during execution.`);
-      const telemetry = billing.printMarginReport();
-      await Actor.setValue('RUN_SUMMARY', {
-        ...telemetry,
-        aborted: true,
-        httpStats: httpEngine.getStats(),
-      }).catch(() => undefined);
+      if (billing && httpEngine) {
+        const telemetry = billing.printMarginReport();
+        await Actor.setValue('RUN_SUMMARY', {
+          ...telemetry,
+          aborted: true,
+          httpStats: httpEngine.getStats(),
+        }).catch(() => undefined);
+      }
       await Actor.exit();
       return;
     }
     const message = err instanceof Error ? err.message : String(err);
     log.error(`[DualModeRunner] Batch run failed: ${message}`);
     await Actor.fail(message);
+  } finally {
+    Actor.off('aborting', onBatchAborting);
   }
 }

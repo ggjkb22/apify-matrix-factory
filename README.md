@@ -34,6 +34,7 @@ apify-matrix-factory/
 ├── scripts/
 │   ├── generate-icons.ts                   # Reproducible SVG -> 512x512 PNG studio icon generator for all 14 Actors
 │   ├── smoke-live.ts                       # Full 14-Actor real-network canary verification & >=70% estimated net margin gate
+│   ├── publish-batch.ts                    # Store readiness preflight (PPE, SEO, icon, categories, build) & batch publisher
 │   ├── publish-batch-2.ts                  # One-click public release script for Batch 2 (#6–#10)
 │   └── publish-batch-3.ts                  # One-click public release script for Batch 3 (#11–#14)
 ├── tests/                                  # Vitest suite (BillingGuard, Standby MCP, 14-Actor Bundle Isolation, Parsers)
@@ -47,7 +48,7 @@ apify-matrix-factory/
 Use Node.js 20.19+ on the 20.x line or 22.12+ and run `npm ci` from the repository root. Build all Actors before running the bundle-integrity tests. In local Fake-IP mode, the HTTP engine sends public target hostnames to the HTTPS DNS resolver you explicitly configure.
 
 ```bash
-# 1. Start local visual Matrix Workbench (http://localhost:3300)
+# 1. Start local visual Matrix Workbench (http://127.0.0.1:3300)
 npm run web
 
 # 2. Build core & all 14 standalone Actor bundles (inlines @factory/actor-core into actors/*/dist/main.js)
@@ -61,14 +62,17 @@ npm run test:live
 # Local Clash Fake-IP mode requires a trusted HTTPS DNS JSON resolver.
 HTTPS_PROXY=http://127.0.0.1:7890 ACTOR_PUBLIC_DNS_RESOLVER_URL=https://dns.google/resolve npm run test:live
 
-# 5. Regenerate unified 512x512 PNG Store cover icons for all Actors
+npm run publish:dry-run
+npm run publish:remaining
+
+# 6. Regenerate unified 512x512 PNG Store cover icons for all Actors
 npm run generate-icons
 
-# 6. Quantitative Market Radar
+# 7. Quantitative Market Radar
 HTTPS_PROXY=http://127.0.0.1:7890 npm run radar -- breakouts --scan 500
 HTTPS_PROXY=http://127.0.0.1:7890 npm run radar -- niche "email verifier"
 
-# 7. Scaffold a new standalone commercial Actor in <1 second
+# 8. Scaffold a new standalone commercial Actor in <1 second
 npm run create-actor -- my-new-scraper --event item-scraped --price 2.5
 ```
 

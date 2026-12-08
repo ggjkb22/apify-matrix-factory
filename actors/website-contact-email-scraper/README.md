@@ -54,7 +54,7 @@ Click **Start** right away using the pre-filled domains (`https://apify.com`, `h
   "tiktok": null,
   "github": "https://github.com/apify",
   "discord": "https://discord.com/invite/jyEM2PRvMU",
-  "techStack": ["Next.js", "Intercom", "Google Tag Manager", "Cloudflare"],
+  "techStack": ["Next.js", "Intercom", "Google Analytics / GTM", "Cloudflare"],
   "pagesCrawled": 3,
   "crawledUrls": [
     "https://apify.com/",

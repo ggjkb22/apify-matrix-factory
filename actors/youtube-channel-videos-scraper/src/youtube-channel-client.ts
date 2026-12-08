@@ -49,6 +49,18 @@ const YT_CONTEXT = {
 const VIDEOS_TAB_PARAMS = 'EgZ2aWRlb3PyBgQKAjoA';
 const SHORTS_TAB_PARAMS = 'EgZzaG9ydHPyBgUKA5oBAA==';
 
+const NON_CHANNEL_YT_SEGMENTS = new Set([
+  'watch',
+  'shorts',
+  'playlist',
+  'feed',
+  'results',
+  'embed',
+  'live',
+  'clip',
+  'hashtag',
+]);
+
 export function normalizeChannelInput(raw: string): { browseId?: string; resolveUrl?: string } | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
@@ -64,7 +76,7 @@ export function normalizeChannelInput(raw: string): { browseId?: string; resolve
 
   if (trimmed.startsWith('@')) {
     const handleOnly = trimmed.split(/[/?#]/)[0] ?? trimmed;
-    if (/^@[a-zA-Z0-9._-]{2,60}$/.test(handleOnly)) {
+    if (/^@[\p{L}\p{N}\p{M}._-]{2,60}$/u.test(handleOnly)) {
       return { resolveUrl: `https://www.youtube.com/${handleOnly}` };
     }
     return null;
@@ -73,19 +85,30 @@ export function normalizeChannelInput(raw: string): { browseId?: string; resolve
   if (/^(?:https?:\/\/)?(?:www\.|m\.)?youtube\.com\//i.test(trimmed)) {
     try {
       const u = new URL(/^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`);
+      const rawSegments = u.pathname.split('/').filter(Boolean);
+      if (rawSegments.length === 0) return null;
+      const firstSeg = rawSegments[0]!.toLowerCase();
+      if (NON_CHANNEL_YT_SEGMENTS.has(firstSeg)) return null;
+
       u.search = '';
       u.hash = '';
-      // Strip trailing /videos, /shorts, /about, /streams so resolve_url cleanly returns the channel browseId
-      const cleaned = u
-        .toString()
-        .replace(/\/(?:videos|shorts|streams|playlists|community|about|featured)(?:\/.*)?$/i, '');
-      return { resolveUrl: cleaned };
+      // Strip trailing /videos, /shorts, /about, /streams only when appearing as a channel sub-tab
+      let cleanPath = u.pathname.replace(/\/+$/, '');
+      if (rawSegments.length >= 2) {
+        cleanPath = cleanPath.replace(
+          /\/(?:videos|shorts|streams|playlists|community|about|featured|releases|podcasts)(?:\/.*)?$/i,
+          '',
+        );
+      }
+      if (!cleanPath || cleanPath === '/') return null;
+      u.pathname = cleanPath;
+      return { resolveUrl: u.toString() };
     } catch {
       return null;
     }
   }
 
-  if (/^[a-zA-Z0-9._-]{2,60}$/.test(trimmed)) {
+  if (/^[\p{L}\p{N}\p{M}._-]{2,60}$/u.test(trimmed)) {
     return { resolveUrl: `https://www.youtube.com/@${trimmed}` };
   }
 
@@ -94,7 +117,7 @@ export function normalizeChannelInput(raw: string): { browseId?: string; resolve
 
 export function parseCompactViewCount(text?: string | null): number | null {
   if (!text) return null;
-  const m = text.replace(/,/g, '').match(/([\d.]+)\s*([KMB])?/i);
+  const m = text.replace(/,/g, '').match(/(\d+(?:\.\d+)?)\s*([KMB])?(?![a-zA-Z])/i);
   if (!m?.[1]) return null;
   const base = Number(m[1]);
   if (!Number.isFinite(base)) return null;
@@ -282,13 +305,19 @@ export function parseChannelItemsFromGrid(
       let title = textFromRuns(sv?.overlayMetadata?.primaryText);
       let viewsText = textFromRuns(sv?.overlayMetadata?.secondaryText) || null;
       if (!title && typeof sv?.accessibilityText === 'string') {
-        const parts = sv.accessibilityText.replace(/\s*-\s*play Short$/i, '').split(/,\s*(?=[\d.,KMB]+\s+views)/i);
+        const parts = sv.accessibilityText
+          .replace(/\s*-\s*play Short$/i, '')
+          .split(/,\s*(?=(?:[\d.,]+\s*[KMB]?\s+|No\s+)views?\b)/i);
         title = (parts[0] ?? '').trim();
         if (!viewsText && parts[1]) viewsText = parts[1].trim();
       }
       if (!videoId || !title) continue;
 
-      const thumbs = sv?.onTap?.innertubeCommand?.reelWatchEndpoint?.thumbnail?.thumbnails ?? [];
+      const thumbs =
+        sv?.onTap?.innertubeCommand?.reelWatchEndpoint?.thumbnail?.thumbnails ??
+        sv?.thumbnail?.sources ??
+        sv?.thumbnailViewModel?.thumbnailViewModel?.image?.sources ??
+        [];
       const thumbnailUrl = thumbs.slice(-1)?.[0]?.url ?? `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
 
       videos.push({
@@ -391,10 +420,16 @@ export function extractSelectedTabGridItems(payload: any, expectedTab: 'videos' 
 }
 
 function extractContinuationItems(payload: any): any[] {
-  const actions = payload?.onResponseReceivedActions ?? [];
+  const actions = [
+    ...(payload?.onResponseReceivedActions ?? []),
+    ...(payload?.onResponseReceivedEndpoints ?? []),
+  ];
   const collected: any[] = [];
   for (const act of actions) {
-    const items = act?.appendContinuationItemsAction?.continuationItems ?? [];
+    const items =
+      act?.appendContinuationItemsAction?.continuationItems ??
+      act?.reloadContinuationItemsCommand?.continuationItems ??
+      [];
     collected.push(...items);
   }
   return collected;
@@ -409,6 +444,7 @@ export async function scrapeYouTubeChannel(
     maxVideos: number;
     includeShorts: boolean;
     maxShorts: number;
+    maxCombinedMedia?: number;
     shouldStop?: () => boolean;
   },
 ): Promise<{
@@ -435,10 +471,13 @@ export async function scrapeYouTubeChannel(
   const channelTitle = profile?.channelTitle ?? browseId;
   const handle = profile?.handle ?? null;
 
+  const combinedCap = params.maxCombinedMedia ?? Infinity;
+  const videosLimit = Math.min(params.maxVideos, combinedCap);
+
   const videos: YouTubeChannelVideoRecord[] = [];
   const seenVideoIds = new Set<string>();
 
-  if (params.includeVideos && params.maxVideos > 0 && !params.shouldStop?.()) {
+  if (params.includeVideos && videosLimit > 0 && !params.shouldStop?.()) {
     let parsed = parseChannelItemsFromGrid(extractSelectedTabGridItems(firstPayload, 'videos'), {
       channelId: browseId,
       channelTitle,
@@ -446,7 +485,7 @@ export async function scrapeYouTubeChannel(
       defaultShort: false,
     });
     for (const v of parsed.videos) {
-      if (videos.length >= params.maxVideos) break;
+      if (videos.length >= videosLimit) break;
       if (seenVideoIds.has(v.videoId)) continue;
       seenVideoIds.add(v.videoId);
       videos.push(v);
@@ -454,7 +493,8 @@ export async function scrapeYouTubeChannel(
 
     let token = parsed.continuationToken;
     const seenVideoTokens = new Set<string>();
-    for (let page = 0; page < 15 && token && videos.length < params.maxVideos; page++) {
+    const maxVideoPages = Math.min(30, Math.ceil(videosLimit / 20) + 2);
+    for (let page = 0; page < maxVideoPages && token && videos.length < videosLimit; page++) {
       if (params.shouldStop?.() || seenVideoTokens.has(token)) break;
       seenVideoTokens.add(token);
       const nextData = await innertubePost(http, 'browse', {
@@ -471,7 +511,7 @@ export async function scrapeYouTubeChannel(
       if (parsed.videos.length === 0) break;
       let addedOnPage = 0;
       for (const v of parsed.videos) {
-        if (videos.length >= params.maxVideos) break;
+        if (videos.length >= videosLimit) break;
         if (seenVideoIds.has(v.videoId)) continue;
         seenVideoIds.add(v.videoId);
         addedOnPage += 1;
@@ -482,8 +522,9 @@ export async function scrapeYouTubeChannel(
     }
   }
 
+  const shortsLimit = Math.min(params.maxShorts, Math.max(0, combinedCap - videos.length));
   const shorts: YouTubeChannelVideoRecord[] = [];
-  if (params.includeShorts && params.maxShorts > 0 && !params.shouldStop?.()) {
+  if (params.includeShorts && shortsLimit > 0 && !params.shouldStop?.()) {
     const shortsPayload = await innertubePost(http, 'browse', {
       context: YT_CONTEXT,
       browseId,
@@ -497,14 +538,15 @@ export async function scrapeYouTubeChannel(
         defaultShort: true,
       });
       for (const s of parsed.videos) {
-        if (shorts.length >= params.maxShorts) break;
+        if (shorts.length >= shortsLimit) break;
         if (seenVideoIds.has(s.videoId)) continue;
         seenVideoIds.add(s.videoId);
         shorts.push(s);
       }
       let token = parsed.continuationToken;
       const seenShortsTokens = new Set<string>();
-      for (let page = 0; page < 10 && token && shorts.length < params.maxShorts; page++) {
+      const maxShortsPages = Math.min(20, Math.ceil(shortsLimit / 20) + 2);
+      for (let page = 0; page < maxShortsPages && token && shorts.length < shortsLimit; page++) {
         if (params.shouldStop?.() || seenShortsTokens.has(token)) break;
         seenShortsTokens.add(token);
         const nextData = await innertubePost(http, 'browse', {
@@ -521,7 +563,7 @@ export async function scrapeYouTubeChannel(
         if (parsed.videos.length === 0) break;
         let addedOnPage = 0;
         for (const s of parsed.videos) {
-          if (shorts.length >= params.maxShorts) break;
+          if (shorts.length >= shortsLimit) break;
           if (seenVideoIds.has(s.videoId)) continue;
           seenVideoIds.add(s.videoId);
           addedOnPage += 1;

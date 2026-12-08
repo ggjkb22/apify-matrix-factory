@@ -17,7 +17,7 @@ Click **Start** right away using the pre-filled sample (`com.instagram.android`)
 | `country` | `string` | `"US"` | 2-letter ISO storefront country code (`US`, `GB`, `DE`, `JP`, `BR`, `IN`...) |
 | `language` | `string` | `"en"` | Storefront language code (`en`, `es`, `de`, `ja`, `pt`...) |
 | `includeReviews` | `boolean` | `true` | Fetch paginated customer reviews for targeted package IDs |
-| `maxAppsPerSearch` | `integer` | `10` | Maximum apps returned per ASO search keyword (`1`–`100`) |
+| `maxAppsPerSearch` | `integer` | `8` | Maximum apps returned per ASO search keyword (`1`–`30`) |
 | `maxReviewsPerApp` | `integer` | `25` | Maximum reviews to fetch per app (up to `2,000` with cursor pagination) |
 | `reviewSortBy` | `enum` | `"newest"` | Sort reviews by `"newest"` or `"relevant"` |
 | `minRating` | `integer` | *(optional)* | Minimum star rating filter (`1`–`5`) |
