@@ -855,6 +855,7 @@ var HttpEngine = class {
   proxyTierCounts = {
     direct: 0,
     datacenter: 0,
+    residential: 0,
     custom: 0
   };
   apifyProxyCache = /* @__PURE__ */ new Map();
@@ -890,7 +891,13 @@ var HttpEngine = class {
   getEstimatedProxyCostUsd() {
     return this.estimatedProxyCostUsd;
   }
+  getDefaultProxyTier() {
+    return this.defaultProxyTier;
+  }
   getEstimatedProxyCostPerGbUsd() {
+    if (this.proxyTierCounts.residential > 0) {
+      return 8;
+    }
     if (this.proxyTierCounts.custom > 0) {
       const usesResidential = this.proxyConfigInput?.apifyProxyGroups?.some(
         (g) => /residential/i.test(g)
@@ -915,21 +922,21 @@ var HttpEngine = class {
     this.profileCursor += 1;
     return profile;
   }
-  async resolveProxyUrl(tier, targetUrl) {
+  async resolveProxyUrl(tier, targetUrl, proxySessionId) {
     if (tier === "direct") {
       return getEnvProxyUrl(targetUrl);
     }
     if (tier === "custom" && this.customProxyUrls.length > 0) {
-      const idx = (Math.max(1, this.totalRequests) - 1) % this.customProxyUrls.length;
+      const idx = proxySessionId ? Array.from(proxySessionId).reduce((acc, ch) => acc * 31 + ch.charCodeAt(0) >>> 0, 0) % this.customProxyUrls.length : (Math.max(1, this.totalRequests) - 1) % this.customProxyUrls.length;
       return this.customProxyUrls[idx];
     }
-    if (this.customDatacenterResolver) {
+    if (tier === "datacenter" && this.customDatacenterResolver) {
       const resolved = await this.customDatacenterResolver();
       if (resolved) return resolved;
     }
     if (Actor2.isAtHome() || Boolean(process.env.APIFY_PROXY_PASSWORD)) {
       const configuredGroups = this.proxyConfigInput?.apifyProxyGroups?.filter(Boolean);
-      const selectedGroups = tier === "custom" ? configuredGroups : configuredGroups?.filter((group) => !/residential/i.test(group));
+      const selectedGroups = tier === "residential" ? ["RESIDENTIAL"] : tier === "custom" ? configuredGroups : configuredGroups?.filter((group) => !/residential/i.test(group));
       const groups = selectedGroups && selectedGroups.length > 0 ? selectedGroups : void 0;
       const countryCode = this.proxyConfigInput?.apifyProxyCountry?.trim().toUpperCase() || void 0;
       const cacheKey = `${groups ? groups.join(",") : "__AUTO__"}::${countryCode ?? "__ANY__"}`;
@@ -953,7 +960,8 @@ var HttpEngine = class {
       }
       const proxyCfg = await pending;
       if (proxyCfg) {
-        return await proxyCfg.newUrl(`sess_${(Math.max(1, this.totalRequests) - 1) % 32}`);
+        const sessionId = proxySessionId ? proxySessionId.replace(/[^a-zA-Z0-9._~]/g, "_").slice(0, 50) : `sess_${(Math.max(1, this.totalRequests) - 1) % 32}`;
+        return await proxyCfg.newUrl(sessionId);
       }
     }
     return getEnvProxyUrl(targetUrl);
@@ -1002,7 +1010,7 @@ var HttpEngine = class {
         this.retriedRequests += 1;
       }
       const profile = this.nextBrowserProfile();
-      const proxyUrl = await this.resolveProxyUrl(currentTier, initialUrl);
+      const proxyUrl = await this.resolveProxyUrl(currentTier, initialUrl, options.proxySessionId);
       this.proxyTierCounts[currentTier] += 1;
       const customHeaderKeys = new Set(
         Object.keys(options.headers ?? {}).map((h) => h.toLowerCase())
@@ -1162,7 +1170,7 @@ var HttpEngine = class {
           }
         });
         const residential = this.proxyConfigInput?.apifyProxyGroups?.some((group) => /residential/i.test(group));
-        const proxyRate = !proxyUrl || currentTier === "direct" ? 0 : currentTier === "custom" ? residential ? 8 : 0.5 : 0.1;
+        const proxyRate = !proxyUrl || currentTier === "direct" ? 0 : currentTier === "residential" ? 8 : currentTier === "custom" ? residential ? 8 : 0.5 : 0.1;
         for await (const data of stream) {
           const chunk = Buffer.isBuffer(data) ? data : Buffer.from(data);
           rawBytes += chunk.length;

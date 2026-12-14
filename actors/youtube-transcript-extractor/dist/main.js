@@ -836,6 +836,7 @@ var HttpEngine = class {
   proxyTierCounts = {
     direct: 0,
     datacenter: 0,
+    residential: 0,
     custom: 0
   };
   apifyProxyCache = /* @__PURE__ */ new Map();
@@ -871,7 +872,13 @@ var HttpEngine = class {
   getEstimatedProxyCostUsd() {
     return this.estimatedProxyCostUsd;
   }
+  getDefaultProxyTier() {
+    return this.defaultProxyTier;
+  }
   getEstimatedProxyCostPerGbUsd() {
+    if (this.proxyTierCounts.residential > 0) {
+      return 8;
+    }
     if (this.proxyTierCounts.custom > 0) {
       const usesResidential = this.proxyConfigInput?.apifyProxyGroups?.some(
         (g) => /residential/i.test(g)
@@ -896,21 +903,21 @@ var HttpEngine = class {
     this.profileCursor += 1;
     return profile;
   }
-  async resolveProxyUrl(tier, targetUrl) {
+  async resolveProxyUrl(tier, targetUrl, proxySessionId) {
     if (tier === "direct") {
       return getEnvProxyUrl(targetUrl);
     }
     if (tier === "custom" && this.customProxyUrls.length > 0) {
-      const idx = (Math.max(1, this.totalRequests) - 1) % this.customProxyUrls.length;
+      const idx = proxySessionId ? Array.from(proxySessionId).reduce((acc, ch) => acc * 31 + ch.charCodeAt(0) >>> 0, 0) % this.customProxyUrls.length : (Math.max(1, this.totalRequests) - 1) % this.customProxyUrls.length;
       return this.customProxyUrls[idx];
     }
-    if (this.customDatacenterResolver) {
+    if (tier === "datacenter" && this.customDatacenterResolver) {
       const resolved = await this.customDatacenterResolver();
       if (resolved) return resolved;
     }
     if (Actor2.isAtHome() || Boolean(process.env.APIFY_PROXY_PASSWORD)) {
       const configuredGroups = this.proxyConfigInput?.apifyProxyGroups?.filter(Boolean);
-      const selectedGroups = tier === "custom" ? configuredGroups : configuredGroups?.filter((group) => !/residential/i.test(group));
+      const selectedGroups = tier === "residential" ? ["RESIDENTIAL"] : tier === "custom" ? configuredGroups : configuredGroups?.filter((group) => !/residential/i.test(group));
       const groups = selectedGroups && selectedGroups.length > 0 ? selectedGroups : void 0;
       const countryCode = this.proxyConfigInput?.apifyProxyCountry?.trim().toUpperCase() || void 0;
       const cacheKey = `${groups ? groups.join(",") : "__AUTO__"}::${countryCode ?? "__ANY__"}`;
@@ -934,7 +941,8 @@ var HttpEngine = class {
       }
       const proxyCfg = await pending;
       if (proxyCfg) {
-        return await proxyCfg.newUrl(`sess_${(Math.max(1, this.totalRequests) - 1) % 32}`);
+        const sessionId = proxySessionId ? proxySessionId.replace(/[^a-zA-Z0-9._~]/g, "_").slice(0, 50) : `sess_${(Math.max(1, this.totalRequests) - 1) % 32}`;
+        return await proxyCfg.newUrl(sessionId);
       }
     }
     return getEnvProxyUrl(targetUrl);
@@ -983,7 +991,7 @@ var HttpEngine = class {
         this.retriedRequests += 1;
       }
       const profile = this.nextBrowserProfile();
-      const proxyUrl = await this.resolveProxyUrl(currentTier, initialUrl);
+      const proxyUrl = await this.resolveProxyUrl(currentTier, initialUrl, options.proxySessionId);
       this.proxyTierCounts[currentTier] += 1;
       const customHeaderKeys = new Set(
         Object.keys(options.headers ?? {}).map((h) => h.toLowerCase())
@@ -1143,7 +1151,7 @@ var HttpEngine = class {
           }
         });
         const residential = this.proxyConfigInput?.apifyProxyGroups?.some((group) => /residential/i.test(group));
-        const proxyRate = !proxyUrl || currentTier === "direct" ? 0 : currentTier === "custom" ? residential ? 8 : 0.5 : 0.1;
+        const proxyRate = !proxyUrl || currentTier === "direct" ? 0 : currentTier === "residential" ? 8 : currentTier === "custom" ? residential ? 8 : 0.5 : 0.1;
         for await (const data of stream) {
           const chunk = Buffer.isBuffer(data) ? data : Buffer.from(data);
           rawBytes += chunk.length;
@@ -1813,17 +1821,6 @@ var YOUTUBE_PLAYER_ENDPOINT = "https://www.youtube.com/youtubei/v1/player?pretty
 var PLAYER_FIELD_MASK = "playabilityStatus(status,reason),videoDetails(videoId,title,author,channelId,lengthSeconds,viewCount,isPrivate,isLiveContent),captions.playerCaptionsTracklistRenderer.captionTracks";
 var INNERTUBE_CLIENTS = [
   {
-    name: "ANDROID_VR",
-    userAgent: "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 14; en_US; Quest 3; Build/UP1A.231005.007.A1) gzip",
-    clientContext: {
-      clientName: "ANDROID_VR",
-      clientVersion: "1.60.19",
-      osName: "Android",
-      osVersion: "14",
-      androidSdkVersion: 34
-    }
-  },
-  {
     name: "ANDROID",
     userAgent: "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
     clientContext: {
@@ -2056,58 +2053,81 @@ async function extractYoutubeTranscriptForInput(rawInput, options) {
   let playerData;
   let winningUserAgent = INNERTUBE_CLIENTS[0].userAgent;
   let winningProxyTier;
+  let winningSessionId;
   let lastPlayabilityReason = "Video unavailable";
   let sawBotCheck = false;
-  for (const client of INNERTUBE_CLIENTS) {
-    try {
-      const res = await options.http.postJson(
-        YOUTUBE_PLAYER_ENDPOINT,
-        {
-          context: {
-            client: {
-              ...client.clientContext,
-              hl: "en",
-              gl: "US"
-            }
+  const baseTier = typeof options.http.getDefaultProxyTier === "function" ? options.http.getDefaultProxyTier() : "direct";
+  const canUseApifyCloudProxies = Boolean(
+    process.env.APIFY_IS_AT_HOME || process.env.APIFY_PROXY_PASSWORD
+  );
+  const tiersToTry = baseTier === "custom" || baseTier === "residential" ? [baseTier] : baseTier === "datacenter" ? canUseApifyCloudProxies ? ["datacenter", "residential"] : ["datacenter"] : canUseApifyCloudProxies ? ["direct", "datacenter", "residential"] : ["direct", "datacenter"];
+  outerTierLoop: for (let tierIdx = 0; tierIdx < tiersToTry.length; tierIdx++) {
+    const tier = tiersToTry[tierIdx];
+    const sessionId = `yt_${videoId}_${tierIdx}_${Math.random().toString(36).slice(2, 8)}`;
+    let tierSawBotCheck = false;
+    for (const client of INNERTUBE_CLIENTS) {
+      try {
+        const res = await options.http.postJson(
+          YOUTUBE_PLAYER_ENDPOINT,
+          {
+            context: {
+              client: {
+                ...client.clientContext,
+                hl: "en",
+                gl: "US"
+              }
+            },
+            videoId,
+            contentCheckOk: true,
+            racyCheckOk: true
           },
-          videoId,
-          contentCheckOk: true,
-          racyCheckOk: true
-        },
-        {
-          useBrowserHeaders: false,
-          headers: {
-            "user-agent": client.userAgent,
-            "x-goog-fieldmask": PLAYER_FIELD_MASK
-          },
-          ...sawBotCheck ? { proxyTier: "datacenter" } : {}
-        }
-      );
-      bytesForVideo += res.bytes;
-      if (res.statusCode !== 200 || !res.data) {
-        continue;
-      }
-      const status = res.data?.playabilityStatus?.status;
-      if (res.data?.playabilityStatus?.reason) {
-        lastPlayabilityReason = String(res.data.playabilityStatus.reason);
-        if (/not a bot/i.test(lastPlayabilityReason)) {
+          {
+            useBrowserHeaders: false,
+            headers: {
+              "user-agent": client.userAgent,
+              "x-goog-fieldmask": PLAYER_FIELD_MASK
+            },
+            proxySessionId: sessionId,
+            ...tierIdx > 0 ? { proxyTier: tier } : {}
+          }
+        );
+        bytesForVideo += res.bytes;
+        if (res.statusCode === 403 || res.statusCode === 429) {
+          tierSawBotCheck = true;
           sawBotCheck = true;
+          continue;
         }
+        if (res.statusCode !== 200 || !res.data) {
+          continue;
+        }
+        const status = res.data?.playabilityStatus?.status;
+        if (res.data?.playabilityStatus?.reason) {
+          lastPlayabilityReason = String(res.data.playabilityStatus.reason);
+          if (/not a bot|unusual traffic/i.test(lastPlayabilityReason)) {
+            tierSawBotCheck = true;
+            sawBotCheck = true;
+          }
+        }
+        const tracks = res.data?.captions?.playerCaptionsTracklistRenderer?.captionTracks ?? [];
+        if (status === "OK" && Array.isArray(tracks) && tracks.length > 0) {
+          playerData = res.data;
+          winningUserAgent = client.userAgent;
+          winningProxyTier = res.proxyTierUsed;
+          winningSessionId = sessionId;
+          break outerTierLoop;
+        }
+        if (status === "OK" && !playerData) {
+          playerData = res.data;
+          winningUserAgent = client.userAgent;
+          winningProxyTier = res.proxyTierUsed;
+          winningSessionId = sessionId;
+        }
+      } catch (err) {
+        if (isAbortError(err)) throw err;
       }
-      const tracks = res.data?.captions?.playerCaptionsTracklistRenderer?.captionTracks ?? [];
-      if (status === "OK" && Array.isArray(tracks) && tracks.length > 0) {
-        playerData = res.data;
-        winningUserAgent = client.userAgent;
-        winningProxyTier = res.proxyTierUsed;
-        break;
-      }
-      if (status === "OK" && !playerData) {
-        playerData = res.data;
-        winningUserAgent = client.userAgent;
-        winningProxyTier = res.proxyTierUsed;
-      }
-    } catch (err) {
-      if (isAbortError(err)) throw err;
+    }
+    if (playerData || !tierSawBotCheck) {
+      break;
     }
   }
   if (!playerData || playerData?.playabilityStatus?.status !== "OK" || playerData?.videoDetails?.isPrivate) {
@@ -2219,7 +2239,8 @@ async function extractYoutubeTranscriptForInput(rawInput, options) {
       http2: false,
       useBrowserHeaders: false,
       headers: { "user-agent": winningUserAgent },
-      ...winningProxyTier ? { proxyTier: winningProxyTier } : {}
+      ...winningProxyTier ? { proxyTier: winningProxyTier } : {},
+      ...winningSessionId ? { proxySessionId: winningSessionId } : {}
     });
   } catch (err) {
     if (isAbortError(err)) throw err;
