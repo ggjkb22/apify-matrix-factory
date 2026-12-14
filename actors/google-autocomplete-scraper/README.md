@@ -61,7 +61,7 @@ Overlapping suggestions across modifiers are **automatically deduplicated before
 
 | Event Name | FREE Tier | BRONZE | SILVER | GOLD | Trigger Condition |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `keyword-expanded` *(Primary)* | **$0.80 / 1,000** | **$0.72 / 1,000** | **$0.64 / 1,000** | **$0.56 / 1,000** | Per unique autocomplete keyword suggestion returned |
+| `keyword-expanded` *(Primary)* | **$0.25 / 1,000** | **$0.22 / 1,000** | **$0.20 / 1,000** | **$0.18 / 1,000** | Per unique autocomplete keyword suggestion returned |
 
 ---
 

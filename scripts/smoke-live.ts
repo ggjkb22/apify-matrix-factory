@@ -239,13 +239,19 @@ async function main(): Promise<void> {
     },
     {
       slug: 'website-contact-email-scraper',
-      scenario: 'apify.com emails, socials, company name & tech stack',
+      scenario: 'apify.com + shopify.com emails, socials, company name & tech stack (2 domains)',
       run: async () => {
         const { http, pushed, billing } = makeHarness('website-contact-email-scraper', websiteContactsActorDefinition.events);
         const t0 = Date.now();
-        const rec = await extractContactsForDomain(http, { urlOrDomain: 'https://apify.com', maxPagesPerDomain: 2 });
-        if (!rec) throw new Error('Failed to enrich apify.com');
-        await billing.chargeAndPush(rec, { eventName: 'domain-enriched' });
+        const records = await Promise.all(
+          ['https://apify.com', 'https://www.shopify.com'].map((urlOrDomain) =>
+            extractContactsForDomain(http, { urlOrDomain, maxPagesPerDomain: 2 }),
+          ),
+        );
+        for (const rec of records) {
+          if (rec) await billing.chargeAndPush(rec, { eventName: 'domain-enriched' });
+        }
+        if (pushed.length < 2) throw new Error(`Expected >=2 enriched domains, got ${pushed.length}`);
         return { pushedCount: pushed.length, report: billing.getTelemetryReport(), elapsed: Date.now() - t0 };
       },
     },

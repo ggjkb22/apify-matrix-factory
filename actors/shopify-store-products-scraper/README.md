@@ -81,7 +81,7 @@ Protected by `BillingGuard`: non-Shopify domains, password-locked stores, or out
 
 | Event Name | FREE Tier | BRONZE | SILVER | GOLD | Trigger Condition |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `product-scraped` *(Primary)* | **$2.50 / 1,000** | **$2.25 / 1,000** | **$2.00 / 1,000** | **$1.75 / 1,000** | Per verified Shopify product catalog record returned |
+| `product-scraped` *(Primary)* | **$0.50 / 1,000** | **$0.45 / 1,000** | **$0.40 / 1,000** | **$0.35 / 1,000** | Per verified Shopify product catalog record returned |
 
 ---
 

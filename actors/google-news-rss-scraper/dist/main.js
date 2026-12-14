@@ -1849,8 +1849,8 @@ var googleNewsActorDefinition = {
   inputSchema: GoogleNewsInputSchema,
   events: {
     "article-scraped": {
-      priceUsd: 2e-3,
-      // $2.00 / 1,000 news articles
+      priceUsd: 4e-4,
+      // $0.40 / 1,000 news articles
       title: "News Article Scraped",
       description: "Charged once per verified deduplicated Google News article returned.",
       requiredFields: ["headline", "publisher", "googleNewsUrl"],

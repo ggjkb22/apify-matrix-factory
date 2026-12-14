@@ -51,7 +51,7 @@ export const googleAutocompleteActorDefinition: DualModeActorDefinition<
   inputSchema: GoogleAutocompleteInputSchema,
   events: {
     'keyword-expanded': {
-      priceUsd: 0.0008, // $0.80 / 1,000 expanded keywords
+      priceUsd: 0.00025, // $0.25 / 1,000 expanded keywords
       title: 'Autocomplete Keyword Expanded',
       description: 'Charged once per unique autocomplete keyword suggestion returned.',
       requiredFields: ['seedKeyword', 'suggestion'],

@@ -1,8 +1,8 @@
 {
   "actorSpecification": 1,
   "name": "google-autocomplete-scraper",
-  "title": "Google Autocomplete & SEO Keyword Expander (A-Z + MCP)",
-  "description": "Ultra-fast (<1KB/req) pure-HTTP Google, YouTube, Shopping & News autocomplete long-tail keyword scraper with A–Z alphabet & question modifier expansion + Standby MCP Server.",
+  "title": "Google & YouTube Autocomplete Keywords ($0.25/1k, MCP)",
+  "description": "Ultra-fast (<1KB/req) pure-HTTP Google, YouTube, Shopping & News autocomplete long-tail SEO keyword scraper (A-Z & buyer questions) for n8n & Standby MCP. Just $0.25/1k, deduplicated pre-charge.",
   "version": "1.0",
   "buildTag": "latest",
   "usesStandbyMode": true,

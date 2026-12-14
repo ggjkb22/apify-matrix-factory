@@ -314,24 +314,24 @@ const SEO_PRESETS: Record<
     categories: ['ECOMMERCE', 'AI', 'DEVELOPER_TOOLS'],
   },
   'google-news-rss-scraper': {
-    seoTitle: 'Google News Real-Time Scraper & Brand Monitor (Fast + MCP)',
+    seoTitle: 'Google News Scraper & Real-Time RSS JSON ($0.40/1k MCP)',
     seoDescription:
-      'Monitor real-time Google News headlines, publishers & links by keyword, country & time window (1h/1d/7d/30d). Deduplicated pure HTTP + MCP Server.',
-    pricingNote: 'article-scraped: $2.00/1k (FREE) -> $1.40/1k (GOLD) | 跨关键词自动去重',
+      'Real-time Google News keyword, brand & stock ticker scraper (1h/24h/7d/30d, 50+ countries) to clean JSON for AI agents, n8n & MCP. Deduped at $0.40/1k.',
+    pricingNote: 'article-scraped: $0.40/1k (FREE) -> $0.28/1k (GOLD) | 跨关键词自动去重',
     categories: ['NEWS', 'AI', 'AUTOMATION'],
   },
   'shopify-store-products-scraper': {
-    seoTitle: 'Shopify Store Products, Prices & Stock Scraper (Fast + MCP)',
+    seoTitle: 'Shopify Store Products, Prices & Stock ($0.50/1k + MCP)',
     seoDescription:
-      'Scrape full Shopify product catalogs, SKU variants, min/max prices, discount percentages & stock availability from any public Shopify store + MCP.',
-    pricingNote: 'product-scraped: $2.50/1k (FREE) -> $1.75/1k (GOLD) | 比同类低价一半',
+      'Extract full Shopify product catalogs, SKU variants, discounts & live stock status via fast pure HTTP for e-commerce tracking, n8n & MCP. Just $0.50/1k.',
+    pricingNote: 'product-scraped: $0.50/1k (FREE) -> $0.35/1k (GOLD) | 冷启动破冰地板价',
     categories: ['ECOMMERCE', 'LEAD_GENERATION', 'AUTOMATION'],
   },
   'website-contact-email-scraper': {
-    seoTitle: 'Website Email, Phone, Social & Tech Stack Scraper (+ MCP)',
+    seoTitle: 'Website Contact, Email & Tech Stack Finder ($0.80/1k MCP)',
     seoDescription:
-      'Extract verified business emails, phones, LinkedIn/X/Instagram links & website tech stack from company domains via fast pure HTTP + Standby MCP Server.',
-    pricingNote: 'domain-enriched: $2.50/1k (FREE) -> $1.75/1k (GOLD) | 死链/空站免结果费',
+      'Bulk B2B domain lead enricher: extract verified emails (Cloudflare decoded), phones, LinkedIn/X links & 33+ tech stack signals for n8n & MCP at $0.80/1k.',
+    pricingNote: 'domain-enriched: $0.80/1k (FREE) -> $0.56/1k (GOLD) | 死链/空站免结果费',
     categories: ['LEAD_GENERATION', 'BUSINESS', 'AUTOMATION'],
   },
   'google-play-store-scraper': {
@@ -349,10 +349,10 @@ const SEO_PRESETS: Record<
     categories: ['SOCIAL_MEDIA', 'VIDEOS', 'AI'],
   },
   'google-autocomplete-scraper': {
-    seoTitle: 'Google Autocomplete & SEO Keyword Expander (A-Z + MCP)',
+    seoTitle: 'Google & YouTube Autocomplete Keywords ($0.25/1k, MCP)',
     seoDescription:
-      'Extract deduplicated Google, YouTube, News & Shopping autocomplete long-tail SEO keywords with A–Z & question modifiers via fast pure HTTP + MCP.',
-    pricingNote: 'keyword-expanded: $0.80/1k (FREE) -> $0.56/1k (GOLD) | 极速零代理',
+      'Expand Google, YouTube, Shopping & News autocomplete long-tail SEO keywords (A-Z & buyer questions) via pure HTTP + n8n/MCP. $0.25/1k, deduped pre-charge.',
+    pricingNote: 'keyword-expanded: $0.25/1k (FREE) -> $0.18/1k (GOLD) | 极速零代理破冰价',
     categories: ['SEO_TOOLS', 'MARKETING', 'AI'],
   },
   'ats-tech-jobs-scraper': {

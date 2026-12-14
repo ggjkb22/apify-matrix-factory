@@ -43,7 +43,7 @@ export const shopifyProductsActorDefinition: DualModeActorDefinition<
   inputSchema: ShopifyProductsInputSchema,
   events: {
     'product-scraped': {
-      priceUsd: 0.0025, // $2.50 / 1,000 products (undercutting $5/1k competitors cleanly)
+      priceUsd: 0.0005, // $0.50 / 1,000 products (penetration floor pricing)
       title: 'Shopify Product Scraped',
       description: 'Charged once per verified Shopify product catalog record returned.',
       requiredFields: ['storeDomain', 'productId', 'title', 'productUrl'],

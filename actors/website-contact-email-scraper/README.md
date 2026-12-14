@@ -75,7 +75,7 @@ Protected by `BillingGuard`: unreachable domains, DNS errors, and 4xx/5xx dead s
 
 | Event Name | FREE Tier | BRONZE | SILVER | GOLD | Trigger Condition |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `domain-enriched` *(Primary)* | **$2.50 / 1,000** | **$2.25 / 1,000** | **$2.00 / 1,000** | **$1.75 / 1,000** | Per reachable company domain enriched with contacts & tech stack |
+| `domain-enriched` *(Primary)* | **$0.80 / 1,000** | **$0.72 / 1,000** | **$0.64 / 1,000** | **$0.56 / 1,000** | Per reachable company domain enriched with contacts & tech stack |
 
 ---
 

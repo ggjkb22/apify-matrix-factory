@@ -36,7 +36,7 @@
     "inputs": "一个或多个 Shopify 独立站域名/链接（如 allbirds.com）、可选商品集合（collectionHandle 如 best-sellers）、条数上限、是否仅看有货（onlyInStock）",
     "outputs": "商品标题、品牌/类目/标签、价格区间、原价与自动计算的折扣百分比、总体库存及全部 SKU 变体（尺码/颜色/SKU/单价/有货状态）、主图与纯文本描述",
     "useCases": "跨境独立站与 Dropshipping 选品、竞品上新/调价/断货自动化监控、电商比价数据库与 AI 购物导购 Agent",
-    "highlights": "纯 HTTP 无需浏览器 · 非 Shopify 站或空店铺 $0 扣费 · $2.50/1k 比同类竞品低一半",
+    "highlights": "纯 HTTP 无需浏览器 · 非 Shopify 站或空店铺 $0 扣费 · $0.50/1k 地板破冰价",
     "mcpTool": "scrape_shopify_store_products"
   },
   "youtube-transcript-extractor": {
@@ -86,7 +86,7 @@
     "inputs": "核心种子词列表（如 ai agent、shopify）、裂变模式（NONE/QUESTIONS/ALPHABET_AZ/BOTH）、引擎来源（web/youtube/news/shopping）、国家与语言",
     "outputs": "按裂变修饰词分类的去重长尾搜索建议词及实时下拉排位",
     "useCases": "SEO 独立站批量找低竞争长尾词、跨境电商找买家真实搜索意图词、YouTube 标题优化与 AI 内容规划 Agent",
-    "highlights": "单次请求 <1 KB 极速零代理 · 支持 4 大 Google 引擎 · $0.80/1k 极具价格优势",
+    "highlights": "单次请求 <1 KB 极速零代理 · 支持 4 大 Google 引擎 · $0.25/1k 地板破冰价",
     "mcpTool": "expand_google_autocomplete_keywords"
   },
   "ats-tech-jobs-scraper": {

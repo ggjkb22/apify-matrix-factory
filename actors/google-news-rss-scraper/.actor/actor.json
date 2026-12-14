@@ -1,8 +1,8 @@
 {
   "actorSpecification": 1,
   "name": "google-news-rss-scraper",
-  "title": "Google News Real-Time Scraper & AI Monitor (Fast + MCP)",
-  "description": "Fast, pure-HTTP Google News scraper for real-time keyword, brand, competitor, and market news monitoring with 1h/1d/7d/30d filters, deduplication, and Standby MCP Server.",
+  "title": "Google News Scraper & Real-Time RSS JSON ($0.40/1k MCP)",
+  "description": "Real-time Google News keyword, brand & stock ticker scraper (1h/24h/7d/30d, 50+ countries) to clean deduplicated JSON for AI agents, n8n & Standby MCP at $0.40/1k.",
   "version": "1.0",
   "buildTag": "latest",
   "usesStandbyMode": true,

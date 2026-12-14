@@ -1770,8 +1770,8 @@ var googleAutocompleteActorDefinition = {
   inputSchema: GoogleAutocompleteInputSchema,
   events: {
     "keyword-expanded": {
-      priceUsd: 8e-4,
-      // $0.80 / 1,000 expanded keywords
+      priceUsd: 25e-5,
+      // $0.25 / 1,000 expanded keywords
       title: "Autocomplete Keyword Expanded",
       description: "Charged once per unique autocomplete keyword suggestion returned.",
       requiredFields: ["seedKeyword", "suggestion"],

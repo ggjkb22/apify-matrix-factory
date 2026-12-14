@@ -65,7 +65,7 @@ Overlapping articles across multiple queries are **deduplicated by `guid` before
 
 | Event Name | FREE Tier | BRONZE | SILVER | GOLD | Trigger Condition |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `article-scraped` *(Primary)* | **$2.00 / 1,000** | **$1.80 / 1,000** | **$1.60 / 1,000** | **$1.40 / 1,000** | Per verified deduplicated news article returned |
+| `article-scraped` *(Primary)* | **$0.40 / 1,000** | **$0.36 / 1,000** | **$0.32 / 1,000** | **$0.28 / 1,000** | Per verified deduplicated news article returned |
 
 ---
 

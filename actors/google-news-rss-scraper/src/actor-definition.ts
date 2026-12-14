@@ -52,7 +52,7 @@ export const googleNewsActorDefinition: DualModeActorDefinition<typeof GoogleNew
   inputSchema: GoogleNewsInputSchema,
   events: {
     'article-scraped': {
-      priceUsd: 0.002, // $2.00 / 1,000 news articles
+      priceUsd: 0.0004, // $0.40 / 1,000 news articles
       title: 'News Article Scraped',
       description: 'Charged once per verified deduplicated Google News article returned.',
       requiredFields: ['headline', 'publisher', 'googleNewsUrl'],

@@ -44,7 +44,7 @@ export const websiteContactsActorDefinition: DualModeActorDefinition<
   inputSchema: WebsiteContactsInputSchema,
   events: {
     'domain-enriched': {
-      priceUsd: 0.0025, // $2.50 / 1,000 enriched domains
+      priceUsd: 0.0008, // $0.80 / 1,000 enriched domains
       title: 'Domain Contact Enriched',
       description: 'Charged once per reachable company domain enriched with contacts/metadata.',
       requiredFields: ['domain', 'title'],

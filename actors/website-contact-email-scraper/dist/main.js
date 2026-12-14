@@ -2092,8 +2092,8 @@ var websiteContactsActorDefinition = {
   inputSchema: WebsiteContactsInputSchema,
   events: {
     "domain-enriched": {
-      priceUsd: 25e-4,
-      // $2.50 / 1,000 enriched domains
+      priceUsd: 8e-4,
+      // $0.80 / 1,000 enriched domains
       title: "Domain Contact Enriched",
       description: "Charged once per reachable company domain enriched with contacts/metadata.",
       requiredFields: ["domain", "title"],

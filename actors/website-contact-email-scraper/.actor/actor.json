@@ -1,8 +1,8 @@
 {
   "actorSpecification": 1,
   "name": "website-contact-email-scraper",
-  "title": "Website Contact, Email, Social & Tech Stack Scraper (+ MCP)",
-  "description": "Fast pure-HTTP B2B lead enrichment: extract verified business emails, phone numbers, LinkedIn/X/Instagram/Facebook/TikTok links, and tech stack from any list of company domains + Standby MCP Server.",
+  "title": "Website Contact, Email & Tech Stack Finder ($0.80/1k MCP)",
+  "description": "Fast pure-HTTP B2B domain lead enricher: extract verified business emails (Cloudflare decoded), phones, LinkedIn/X links & 33+ tech stack signals for n8n & Standby MCP at $0.80/1k.",
   "version": "1.0",
   "buildTag": "latest",
   "usesStandbyMode": true,

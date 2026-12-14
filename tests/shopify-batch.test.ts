@@ -72,7 +72,10 @@ describe('Shopify batch outcomes', () => {
 
   it('stops mid-store at the budget and skips later stores and pages', async () => {
     const http = vi.fn().mockResolvedValue(catalog([product(1), product(2)]));
-    const { run, pushData } = harness(http, { storeUrls: ['first.example', 'skipped.example'], maxTotalChargeUsd: 0.0025 });
+    const { run, pushData } = harness(http, {
+      storeUrls: ['first.example', 'skipped.example'],
+      maxTotalChargeUsd: shopifyProductsActorDefinition.events['product-scraped']!.priceUsd,
+    });
     expect(await run()).toMatchObject({
       storesAttempted: 1, storesProcessed: 0, storesNotAttempted: 1, storesInterrupted: 1, storesFailed: 0, stopReason: 'budget',
       storeResults: [{ domain: 'first.example', status: 'interrupted', productsEmitted: 1, reason: 'budget' }],
