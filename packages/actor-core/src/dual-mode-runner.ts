@@ -172,6 +172,7 @@ function buildMcpServerInstance<TSchema extends ZodTypeAny>(
             billing,
             log,
             requestHeaders: reqHeaders,
+            isAborting: () => signal.aborted || billing.isBudgetExhausted(),
           });
 
           const billableItems: unknown[] = [];
@@ -323,8 +324,16 @@ export async function startStandbyServer<TSchema extends ZodTypeAny>(
         } catch {
           normalizedOrigin = undefined;
         }
-        const sameOrigin =
-          normalizedOrigin === `http://${authority}` || (cloud && normalizedOrigin === `https://${authority}`);
+        let sameOrigin = false;
+        if (authority && normalizedOrigin) {
+          try {
+            const httpOrigin = new URL(`http://${authority}`).origin;
+            const httpsOrigin = cloud ? new URL(`https://${authority}`).origin : undefined;
+            sameOrigin = normalizedOrigin === httpOrigin || (httpsOrigin !== undefined && normalizedOrigin === httpsOrigin);
+          } catch {
+            sameOrigin = false;
+          }
+        }
         if (!normalizedOrigin || (!sameOrigin && !trustedOrigins.has(normalizedOrigin))) {
           sendJson(res, 403, { error: 'Unrecognized Standby origin' });
           return;
@@ -561,32 +570,104 @@ export async function runDualModeActor<TSchema extends ZodTypeAny>(
     });
 
     const telemetry = billing.printMarginReport();
-    await Actor.setValue('RUN_SUMMARY', {
-      ...telemetry,
-      ...(aborting ? { aborted: true } : {}),
-      httpStats: httpEngine.getStats(),
-      ...(customSummary ?? {}),
-    });
+    await saveRunSummaryBounded(
+      {
+        ...telemetry,
+        ...(aborting ? { aborted: true } : {}),
+        httpStats: httpEngine.getStats(),
+        ...(customSummary ?? {}),
+      },
+      log,
+    );
 
-    await Actor.exit();
+    abortController.abort();
+    await exitActorBounded(0);
   } catch (err) {
     if (aborting) {
       log.warning(`[DualModeRunner] Run aborted cleanly during execution.`);
       if (billing && httpEngine) {
         const telemetry = billing.printMarginReport();
-        await Actor.setValue('RUN_SUMMARY', {
-          ...telemetry,
-          aborted: true,
-          httpStats: httpEngine.getStats(),
-        }).catch(() => undefined);
+        await saveRunSummaryBounded(
+          {
+            ...telemetry,
+            aborted: true,
+            httpStats: httpEngine.getStats(),
+          },
+          log,
+        );
       }
-      await Actor.exit();
+      abortController.abort();
+      await exitActorBounded(0);
       return;
     }
     const message = err instanceof Error ? err.message : String(err);
     log.error(`[DualModeRunner] Batch run failed: ${message}`);
-    await Actor.fail(message);
+    if (billing && httpEngine) {
+      const telemetry = billing.printMarginReport();
+      await saveRunSummaryBounded(
+        {
+          ...telemetry,
+          failed: true,
+          error: message,
+          httpStats: httpEngine.getStats(),
+        },
+        log,
+      );
+    }
+    abortController.abort();
+    await failActorBounded(message);
   } finally {
     Actor.off('aborting', onBatchAborting);
+  }
+}
+
+async function saveRunSummaryBounded(
+  payload: Record<string, unknown>,
+  log: ActorLogger,
+  timeoutMs = 8_000,
+): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      Actor.setValue('RUN_SUMMARY', payload),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`RUN_SUMMARY write timed out after ${timeoutMs}ms`)), timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } catch (err) {
+    log.warning(
+      `[DualModeRunner] Skipping RUN_SUMMARY persistence: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function exitActorBounded(exitCode: number, timeoutMs = 10_000): Promise<void> {
+  const watchdog = Actor.isAtHome()
+    ? setTimeout(() => {
+        process.exit(exitCode);
+      }, timeoutMs)
+    : undefined;
+  watchdog?.unref?.();
+  try {
+    await Actor.exit();
+  } finally {
+    if (watchdog) clearTimeout(watchdog);
+  }
+}
+
+async function failActorBounded(message: string, timeoutMs = 10_000): Promise<void> {
+  const watchdog = Actor.isAtHome()
+    ? setTimeout(() => {
+        process.exit(1);
+      }, timeoutMs)
+    : undefined;
+  watchdog?.unref?.();
+  try {
+    await Actor.fail(message);
+  } finally {
+    if (watchdog) clearTimeout(watchdog);
   }
 }

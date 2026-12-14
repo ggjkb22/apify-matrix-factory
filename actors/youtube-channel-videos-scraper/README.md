@@ -6,6 +6,15 @@ Supports `@handles`, full channel URLs, and `UC...` channel IDs with automatic I
 
 ---
 
+## Why Use YouTube Channel & Videos Scraper & Key Use Cases
+
+- **Creator Discovery & Influencer Vetting**: Extract channel subscriber counts, descriptions, public business emails, external links, and RSS feeds without YouTube Data API quota limits.
+- **Content Strategy & Shorts Benchmarking**: Paginate both long-form Videos and vertical Shorts with view counts, durations, thumbnails, and publish timing.
+- **Automated Competitor Upload Tracking**: Schedule recurring n8n or webhook runs to monitor rival channels and spot viral breakout topics early.
+- **AI Creator Research Agents (Standby MCP)**: Let Claude or Cursor pull a creator's channel profile and latest videos/Shorts on demand via `/mcp`.
+
+---
+
 ## 1. Input Configuration
 
 Click **Start** right away using the pre-filled channel (`"@Apify"`), or pass any YouTube `@handle`, channel URL, or `UC...` ID:

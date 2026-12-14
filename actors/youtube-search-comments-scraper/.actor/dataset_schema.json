@@ -1,113 +1,135 @@
 {
+  "$schema": "https://apify.com/schemas/v1/dataset.ide.json",
   "actorSpecification": 1,
+  "title": "YouTube Search Videos & Viewer Comments Dataset",
+  "description": "Ranked YouTube keyword search video results and paginated viewer comment threads.",
   "fields": {
     "type": "object",
     "properties": {
       "recordType": {
         "type": "string",
-        "title": "Type"
+        "title": "Type",
+        "description": "Discriminator indicating the record schema variant (e.g., app vs review, channel vs video, or video vs comment)."
       },
       "videoId": {
         "type": "string",
-        "title": "Video ID"
+        "title": "Video ID",
+        "description": "11-character YouTube video identifier."
       },
       "title": {
         "type": "string",
-        "title": "Title"
+        "title": "Title",
+        "description": "Primary headline, title, or display heading of the extracted record."
       },
       "channelName": {
         "type": "string",
-        "title": "Channel / Author"
+        "title": "Channel / Author",
+        "description": "YouTube channel name or comment author display name."
       },
       "viewCountText": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Views"
+        "title": "Views",
+        "description": "Formatted view count label returned by YouTube search."
       },
       "text": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Comment Text"
+        "title": "Comment Text",
+        "description": "Plain-text body of the viewer comment."
       },
       "likeCountText": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Likes"
+        "title": "Likes",
+        "description": "Formatted like count on the comment."
       },
       "publishedTimeText": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Published"
+        "title": "Published",
+        "description": "Relative publication age text (e.g., 2 weeks ago)."
       },
       "videoUrl": {
         "type": "string",
-        "title": "Video Link"
+        "title": "Video Link",
+        "description": "Canonical YouTube watch or Shorts URL."
       },
       "query": {
         "type": "string",
-        "title": "Search Query"
+        "title": "Search Query",
+        "description": "Input keyword or advertiser query that produced this record."
       },
       "channelId": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Channel ID"
+        "title": "Channel ID",
+        "description": "Unique YouTube UC... channel identifier."
       },
       "channelUrl": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Channel URL"
+        "title": "Channel URL",
+        "description": "Canonical YouTube channel URL."
       },
       "durationText": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Duration"
+        "title": "Duration",
+        "description": "Formatted video length string (e.g., 12:34 or SHORT)."
       },
       "descriptionSnippet": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Description Snippet"
+        "title": "Description Snippet",
+        "description": "Search result description preview snippet."
       },
       "thumbnailUrl": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Thumbnail URL"
+        "title": "Thumbnail URL",
+        "description": "Highest-resolution preview thumbnail URL for the video."
       },
       "commentId": {
         "type": "string",
-        "title": "Comment ID"
+        "title": "Comment ID",
+        "description": "Unique YouTube comment thread identifier."
       },
       "authorChannelId": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Author Channel ID"
+        "title": "Author Channel ID",
+        "description": "YouTube UC... channel ID of the comment author."
       },
       "replyCount": {
         "type": "integer",
-        "title": "Reply Count"
+        "title": "Reply Count",
+        "description": "Parsed numeric count of replies on the comment thread."
       },
       "scrapedAt": {
         "type": "string",
-        "title": "Scraped At"
+        "title": "Scraped At",
+        "description": "ISO-8601 UTC timestamp when this record was scraped."
       }
     }
   },
@@ -164,6 +186,100 @@
           },
           "videoUrl": {
             "label": "URL",
+            "format": "link"
+          }
+        }
+      }
+    },
+    "videos": {
+      "title": "Search Videos",
+      "transformation": {
+        "fields": [
+          "videoId",
+          "title",
+          "channelName",
+          "viewCountText",
+          "publishedTimeText",
+          "durationText",
+          "videoUrl"
+        ]
+      },
+      "display": {
+        "component": "table",
+        "properties": {
+          "videoId": {
+            "label": "Video ID",
+            "format": "text"
+          },
+          "title": {
+            "label": "Title",
+            "format": "text"
+          },
+          "channelName": {
+            "label": "Channel",
+            "format": "text"
+          },
+          "viewCountText": {
+            "label": "Views",
+            "format": "text"
+          },
+          "publishedTimeText": {
+            "label": "Published",
+            "format": "text"
+          },
+          "durationText": {
+            "label": "Duration",
+            "format": "text"
+          },
+          "videoUrl": {
+            "label": "Video URL",
+            "format": "link"
+          }
+        }
+      }
+    },
+    "comments": {
+      "title": "Viewer Comments",
+      "transformation": {
+        "fields": [
+          "videoId",
+          "channelName",
+          "text",
+          "likeCountText",
+          "replyCount",
+          "publishedTimeText",
+          "videoUrl"
+        ]
+      },
+      "display": {
+        "component": "table",
+        "properties": {
+          "videoId": {
+            "label": "Video ID",
+            "format": "text"
+          },
+          "channelName": {
+            "label": "Author",
+            "format": "text"
+          },
+          "text": {
+            "label": "Comment",
+            "format": "text"
+          },
+          "likeCountText": {
+            "label": "Likes",
+            "format": "text"
+          },
+          "replyCount": {
+            "label": "Replies",
+            "format": "number"
+          },
+          "publishedTimeText": {
+            "label": "Posted",
+            "format": "text"
+          },
+          "videoUrl": {
+            "label": "Video URL",
             "format": "link"
           }
         }

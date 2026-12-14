@@ -1,5 +1,7 @@
 {
+  "$schema": "https://apify.com/schemas/v1/input.ide.json",
   "title": "Greenhouse, Lever & Ashby Jobs Scraper Input",
+  "description": "Specify Greenhouse, Lever, or Ashby company boards (slugs or URLs), optional role/location/remote filters, and USD budget cap. Pre-filled to run immediately.",
   "type": "object",
   "schemaVersion": 1,
   "properties": {
@@ -9,8 +11,17 @@
       "description": "Use prefix format (greenhouse:anthropic, lever:spotify, ashby:openai), career board URLs, or bare company slugs. Pre-filled so clicking Start works immediately.",
       "editor": "stringList",
       "minItems": 1,
-      "default": ["greenhouse:anthropic", "lever:spotify"],
-      "prefill": ["greenhouse:anthropic", "lever:spotify"]
+      "default": [
+        "greenhouse:anthropic",
+        "lever:spotify"
+      ],
+      "prefill": [
+        "greenhouse:anthropic",
+        "lever:spotify"
+      ],
+      "items": {
+        "type": "string"
+      }
     },
     "keywordFilter": {
       "title": "Title / Department Keyword Filter (Optional)",
@@ -43,7 +54,7 @@
       "title": "Max Total Charge (USD Cap)",
       "type": "number",
       "description": "Optional hard spend ceiling in USD. Execution stops cleanly once limit is reached.",
-      "minimum": 0.01,
+      "minimum": 0.0001,
       "sectionCaption": "Cost Control & Proxy Settings"
     },
     "proxyConfiguration": {
@@ -52,5 +63,8 @@
       "description": "Works out-of-the-box with $0 direct official JSON API calls. Optional proxy override.",
       "editor": "proxy"
     }
-  }
+  },
+  "required": [
+    "boards"
+  ]
 }

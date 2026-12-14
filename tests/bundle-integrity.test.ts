@@ -6,7 +6,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { scaffoldActor, validateActorSlug } from '../tools/create-actor/src/generator.js';
-import { collectActorSourceFiles } from '../tools/web-console/src/apify-cloud.js';
+import { buildExampleRunInputFromSchema, collectActorSourceFiles } from '../tools/web-console/src/apify-cloud.js';
+import { SEO_PRESETS, VALID_APIFY_CATEGORIES } from '../tools/web-console/src/server.js';
+import { BATCH_2_TARGETS } from '../scripts/publish-batch-2.js';
+import { BATCH_3_TARGETS } from '../scripts/publish-batch-3.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
@@ -48,6 +51,19 @@ describe('Cloud Independent Packaging Iron Rule & create-actor Scaffolder', () =
       expect(pkg.dependencies).toHaveProperty('got-scraping');
       expect(pkg.dependencies).toHaveProperty('@modelcontextprotocol/sdk');
       expect(pkg.dependencies).toHaveProperty('zod');
+      expect((pkg as Record<string, any>).overrides).toHaveProperty('@crawlee/core');
+
+      // 1b. SEO_PRESETS & valid Apify Store categories parity
+      const seo = SEO_PRESETS[slug];
+      expect(seo).toBeDefined();
+      expect(seo!.seoTitle.length).toBeGreaterThan(10);
+      expect(seo!.seoTitle.length).toBeLessThanOrEqual(60);
+      expect(seo!.seoDescription.length).toBeGreaterThan(40);
+      expect(seo!.seoDescription.length).toBeLessThanOrEqual(160);
+      expect(seo!.categories.length).toBeGreaterThan(0);
+      for (const cat of seo!.categories) {
+        expect(VALID_APIFY_CATEGORIES.has(cat)).toBe(true);
+      }
 
       // 2. dist/main.js MUST exist and inline @factory/actor-core completely
       const bundleJs = await fs.readFile(path.join(actorDir, 'dist', 'main.js'), 'utf8');
@@ -72,21 +88,37 @@ describe('Cloud Independent Packaging Iron Rule & create-actor Scaffolder', () =
       const outputSchema = JSON.parse(
         await fs.readFile(path.join(actorDir, '.actor', 'output_schema.json'), 'utf8'),
       );
+      expect(outputSchema.$schema).toBe('https://apify.com/schemas/v1/output.ide.json');
       expect(outputSchema.actorOutputSchemaVersion).toBe(1);
       expect(outputSchema.properties?.results?.template).toBe(
         '{{links.apiDefaultDatasetUrl}}/items',
+      );
+      expect(outputSchema.properties?.runSummary?.template).toBe(
+        '{{links.apiDefaultKeyValueStoreUrl}}/records/RUN_SUMMARY',
       );
 
       const datasetSchema = JSON.parse(
         await fs.readFile(path.join(actorDir, '.actor', 'dataset_schema.json'), 'utf8'),
       );
+      expect(datasetSchema.$schema).toBe('https://apify.com/schemas/v1/dataset.ide.json');
       expect(datasetSchema.actorSpecification).toBe(1);
-      expect(Object.keys(datasetSchema.fields?.properties ?? {}).length).toBeGreaterThan(0);
+      expect(typeof datasetSchema.title).toBe('string');
+      expect(typeof datasetSchema.description).toBe('string');
+      const dsProps = Object.values(datasetSchema.fields?.properties ?? {}) as Array<Record<string, any>>;
+      expect(dsProps.length).toBeGreaterThan(0);
+      for (const dsProp of dsProps) {
+        expect(typeof dsProp.description).toBe('string');
+        expect(dsProp.description.length).toBeGreaterThan(0);
+      }
 
       // 5. .actor/input_schema.json MUST have pre-filled Start-ready defaults and Apify-required descriptions
       const inputSchema = JSON.parse(
         await fs.readFile(path.join(actorDir, '.actor', 'input_schema.json'), 'utf8'),
       );
+      expect(inputSchema.$schema).toBe('https://apify.com/schemas/v1/input.ide.json');
+      expect(typeof inputSchema.description).toBe('string');
+      expect(inputSchema.description.length).toBeGreaterThan(10);
+      expect(inputSchema.properties?.maxTotalChargeUsd?.minimum).toBe(0.0001);
       const propValues = Object.values(inputSchema.properties ?? {}) as Array<Record<string, any>>;
       const hasSampleInput = propValues.some(
         (p) => [p.prefill, p.default].some((sample) => Array.isArray(sample) && sample.length > 0),
@@ -97,7 +129,16 @@ describe('Cloud Independent Packaging Iron Rule & create-actor Scaffolder', () =
         expect(prop.title.length).toBeGreaterThan(0);
         expect(typeof prop.description).toBe('string');
         expect(prop.description.length).toBeGreaterThan(0);
+        if (prop.type === 'array') {
+          expect(prop.items?.type).toBe('string');
+        }
+        if (prop.type === 'string' && Array.isArray(prop.enum)) {
+          expect(prop.editor).toBe('select');
+        }
       }
+      const exampleInput = await buildExampleRunInputFromSchema(actorDir);
+      expect(exampleInput?.body).toBeTruthy();
+      expect(exampleInput?.body).not.toContain('helloWorld');
 
       // 6. Store README, icon & Chinese docs catalog parity
       const readme = await fs.readFile(path.join(actorDir, 'README.md'), 'utf8');
@@ -105,6 +146,7 @@ describe('Cloud Independent Packaging Iron Rule & create-actor Scaffolder', () =
       expect(readme).not.toContain('<YOUR-APIFY-USERNAME>');
       expect(readme).toContain(`https://furry-mead--${slug}.apify.actor/mcp`);
       expect(readme).toContain('apify-actor-start');
+      expect(readme).toMatch(/^##\s+.*Use Cases/m);
       for (const sec of ['## 1.', '## 2.', '## 3.', '## 4.', '## 5.']) {
         expect(readme).toContain(sec);
       }
@@ -143,9 +185,11 @@ describe('Cloud Independent Packaging Iron Rule & create-actor Scaffolder', () =
         '--import', 'tsx', path.join(cliDir, 'cli.ts'), 'test-actor',
         '--event', 'row-verified', '--price', '2.5',
       ], { cwd: repoRoot });
+      const actorDef = await fs.readFile(path.join(tempRoot, 'actors/test-actor/src/actor-definition.ts'), 'utf8');
       const main = await fs.readFile(path.join(tempRoot, 'actors/test-actor/src/main.ts'), 'utf8');
-      expect(main).toContain("'row-verified'");
-      expect(main).toContain('priceUsd: 0.0025');
+      expect(actorDef).toContain("'row-verified'");
+      expect(actorDef).toContain('priceUsd: 0.0025');
+      expect(main).toContain('./actor-definition.js');
       for (const options of [{ pricePerThousandUsd: NaN }, { pricePerThousandUsd: -1 }, { eventName: 'apify-actor-start' }]) {
         await expect(scaffoldActor({ ...options, rootDir: tempRoot, slug: 'invalid-input' })).rejects.toThrow();
       }
@@ -192,6 +236,17 @@ describe('Cloud Independent Packaging Iron Rule & create-actor Scaffolder', () =
       await promisify(execFile)(process.execPath, [compiler, '--noEmit', '-p', path.join(actorDir, 'tsconfig.json')]);
     } finally {
       await fs.rm(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps publish-batch-2 and publish-batch-3 targets aligned with flagship slugs and non-empty IDs/events', () => {
+    const allBatchTargets = [...BATCH_2_TARGETS, ...BATCH_3_TARGETS];
+    const slugs = allBatchTargets.map((t) => t.slug);
+    expect(new Set(slugs).size).toBe(allBatchTargets.length);
+    for (const target of allBatchTargets) {
+      expect(flagshipActors).toContain(target.slug);
+      expect(target.id).toMatch(/^[A-Za-z0-9]{10,24}$/);
+      expect(target.events.length).toBeGreaterThan(0);
     }
   });
 });

@@ -1,4 +1,4 @@
-import type { BillingGuard, HttpEngine } from '@factory/actor-core';
+import { isAbortError, type BillingGuard, type HttpEngine } from '@factory/actor-core';
 
 const RPC_BASE = 'https://adstransparency.google.com/anji/_/rpc';
 const TRANSPARENCY_ORIGIN = 'https://adstransparency.google.com';
@@ -339,8 +339,8 @@ export function parsePreviewJsContent(jsSource: string): {
   }
 
   const unescaped = jsSource.replace(
-    /((?:\\x[0-9a-fA-F]{2})+)|\\u([0-9a-fA-F]{4})|\\(\/)/g,
-    (_, hexSeq: string | undefined, unicodeHex: string | undefined, slash: string | undefined) => {
+    /((?:\\x[0-9a-fA-F]{2})+)|\\u([0-9a-fA-F]{4})|\\(["'\\/nrt])/g,
+    (_, hexSeq: string | undefined, unicodeHex: string | undefined, esc: string | undefined) => {
       if (hexSeq) {
         const rawHex = hexSeq.replace(/\\x/g, '');
         return Buffer.from(rawHex, 'hex').toString('utf8');
@@ -348,7 +348,10 @@ export function parsePreviewJsContent(jsSource: string): {
       if (unicodeHex) {
         return String.fromCharCode(parseInt(unicodeHex, 16));
       }
-      return slash ?? '';
+      if (esc === 'n') return '\n';
+      if (esc === 'r') return '\r';
+      if (esc === 't') return '\t';
+      return esc ?? '';
     },
   );
 
@@ -367,23 +370,45 @@ export function parsePreviewJsContent(jsSource: string): {
   const htmlEnd = endMatch?.index ?? -1;
   const htmlBody = htmlStart >= 0 && htmlEnd > htmlStart ? unescaped.slice(htmlStart, htmlEnd + 7) : '';
 
-  // Extract external destination URL if embedded in adurl= or href
-  let landingPageUrl: string | null = null;
-  for (const match of unescaped.matchAll(/(?:adurl=|dest_url=)([^"&'\\\s<>]+)/gi)) {
+  const pickExternalLandingUrl = (rawCandidate: string): string | null => {
     try {
-      const candidate = decodeURIComponent(match[1]!);
+      const candidate = rawCandidate.replace(/&amp;/gi, '&').trim();
       const parsed = new URL(candidate);
       const host = parsed.hostname.toLowerCase();
       const isAdServerHost =
-        /(?:^|\.)(?:googleadservices\.com|googlesyndication\.com|doubleclick\.net|googleusercontent\.com|adstransparency\.google\.com)$/i.test(
+        /(?:^|\.)(?:googleadservices\.com|googlesyndication\.com|doubleclick\.net|googleusercontent\.com|adstransparency\.google\.com|support\.google\.com|policies\.google\.com)$/i.test(
           host,
         ) || (/(?:^|\.)google\./i.test(host) && /^\/(?:aclk|pagead|url)\b/i.test(parsed.pathname));
       if ((parsed.protocol === 'https:' || parsed.protocol === 'http:') && !isAdServerHost) {
-        landingPageUrl = candidate;
+        return candidate;
+      }
+    } catch {
+      // ignore malformed URL
+    }
+    return null;
+  };
+
+  // Extract external destination URL if embedded in adurl= / dest_url= or direct <a href="...">
+  let landingPageUrl: string | null = null;
+  for (const match of unescaped.matchAll(/(?:adurl=|dest_url=)([^"&'\\\s<>]+)/gi)) {
+    try {
+      const decoded = decodeURIComponent(match[1]!);
+      const picked = pickExternalLandingUrl(decoded);
+      if (picked) {
+        landingPageUrl = picked;
         break;
       }
     } catch {
       // ignore malformed URI escape
+    }
+  }
+  if (!landingPageUrl && htmlBody) {
+    for (const match of htmlBody.matchAll(/<a\b[^>]*\bhref=["'](https?:\/\/[^"']+)["']/gi)) {
+      const picked = pickExternalLandingUrl(match[1]!);
+      if (picked) {
+        landingPageUrl = picked;
+        break;
+      }
     }
   }
 
@@ -454,7 +479,7 @@ export function parseCreativeDetailResponse(
   const rawRegions = Array.isArray(item?.['17']) ? item['17'] : [];
 
   const regionalBreakdown = rawRegions
-    .filter((r: any) => typeof r?.['1'] === 'number')
+    .filter((r: any) => r?.['1'] !== undefined && r?.['1'] !== null && Number.isFinite(Number(r['1'])))
     .map((r: any) => {
       const geoId = Number(r['1']);
       const lowerBound = r['3'] !== undefined ? Number(r['3']) : null;
@@ -587,7 +612,8 @@ export async function enrichCreativeRecord(
 
     const parsed = parseCreativeDetailResponse(rpcData, jsSource);
     return hasMeaningfulEnrichment(parsed) ? parsed : null;
-  } catch {
+  } catch (err) {
+    if (isAbortError(err)) throw err;
     return null;
   }
 }
@@ -614,8 +640,20 @@ export async function scrapeGoogleAdsForTarget(
   } = options;
 
   const affordableAds = billing ? billing.estimateMaxAffordableItems('ad-scraped') : Infinity;
-  const effectiveMaxAds = Math.min(maxAds, affordableAds);
+  const affordableEnriched =
+    enrichDetails && billing
+      ? billing.estimateMaxAffordableBundle({ 'ad-scraped': 1, 'ad-detail-enriched': 1 })
+      : enrichDetails
+        ? Infinity
+        : 0;
+  // When enrichDetails is requested and affordable, cap fetching to the combined $0.005/ad budget
+  // so we never waste RPCs or leak unpaid enrichment.
+  const effectiveMaxAds = Math.min(
+    maxAds,
+    enrichDetails && affordableEnriched > 0 ? affordableEnriched : affordableAds,
+  );
   if (effectiveMaxAds <= 0) return [];
+  let enrichSlotsRemaining = affordableEnriched;
 
   const normalizedRegion = region.trim().toUpperCase();
   const geoCode =
@@ -696,29 +734,45 @@ export async function scrapeGoogleAdsForTarget(
     if (parsed.creatives.length === 0) break;
 
     const sizeBeforePage = seenCreatives.size;
+    const pageCandidates: GoogleAdCreativeRecord[] = [];
     for (const creative of parsed.creatives) {
-      if (results.length >= effectiveMaxAds || isAborting?.() || billing?.isBudgetExhausted()) break;
+      if (results.length + pageCandidates.length >= effectiveMaxAds || isAborting?.() || billing?.isBudgetExhausted()) {
+        break;
+      }
       const id = `${creative.advertiserId}/${creative.creativeId}`;
       if (seenCreatives.has(id)) continue;
       seenCreatives.add(id);
       if (excludeCreativeKeys?.has(id)) continue;
+      pageCandidates.push(creative);
+    }
 
-      if (
-        enrichDetails &&
-        (!billing || billing.estimateMaxAffordableItems('ad-detail-enriched', false) > 0)
-      ) {
-        const details = await enrichCreativeRecord(http, creative, geoCode ?? 2840);
-        if (details) {
-          creative.enrichedDetails = details;
-          if (details.landingPageUrl) {
-            creative.landingPageUrl = details.landingPageUrl;
-            if (!creative.domain) {
-              creative.domain = normalizeDomain(details.landingPageUrl) || null;
+    if (enrichDetails && enrichSlotsRemaining > 0 && pageCandidates.length > 0) {
+      const ENRICH_WAVE_SIZE = 3;
+      const toEnrich = pageCandidates.slice(0, enrichSlotsRemaining);
+      for (let i = 0; i < toEnrich.length; i += ENRICH_WAVE_SIZE) {
+        if (isAborting?.() || billing?.isBudgetExhausted() || enrichSlotsRemaining <= 0) break;
+        const wave = toEnrich.slice(i, i + Math.min(ENRICH_WAVE_SIZE, enrichSlotsRemaining));
+        const waveDetails = await Promise.all(
+          wave.map((creative) => enrichCreativeRecord(http, creative, geoCode ?? 2840)),
+        );
+        for (let j = 0; j < wave.length; j++) {
+          const details = waveDetails[j];
+          const creative = wave[j]!;
+          if (details && enrichSlotsRemaining > 0) {
+            enrichSlotsRemaining -= 1;
+            creative.enrichedDetails = details;
+            if (details.landingPageUrl) {
+              creative.landingPageUrl = details.landingPageUrl;
+              if (!creative.domain) {
+                creative.domain = normalizeDomain(details.landingPageUrl) || null;
+              }
             }
           }
         }
       }
+    }
 
+    for (const creative of pageCandidates) {
       results.push(creative);
     }
 

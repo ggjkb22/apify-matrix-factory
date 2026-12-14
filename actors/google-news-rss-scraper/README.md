@@ -6,6 +6,15 @@ Supports Google News search operators (`"exact phrase"`, `OR`, `-exclude`, `site
 
 ---
 
+## Why Use Google News RSS Scraper & Key Use Cases
+
+- **Real-Time Brand, PR & Crisis Monitoring**: Track breaking headlines for brands, executives, or competitors across 50+ country editions with `1h`, `1d`, `7d`, and `30d` recency windows.
+- **Financial & Market Intelligence Feeds**: Monitor stock tickers, M&A announcements, and sector shifts with clean JSON output and cross-query deduplication at $0.40 / 1,000 articles.
+- **Automated Daily Newsletters & Digests**: Pipe deduplicated headlines, publishers, and timestamps into n8n, Slack, Discord, or LLM summarizers.
+- **Live News Grounding for AI Agents (Standby MCP)**: Equip Claude, Cursor, or research agents with up-to-the-minute verified headlines via `/mcp`.
+
+---
+
 ## 1. Input Configuration
 
 Click **Start** right away using the pre-filled topics (`"artificial intelligence"`, `"Shopify"`), or pass your own keywords and boolean queries:

@@ -35,7 +35,7 @@ function runBaselineSanityCheck(item, requiredFields) {
     return { valid: false, reason: "Payload object has zero keys" };
   }
   const statusCandidate = record.statusCode ?? record.httpStatus ?? record.status;
-  if (typeof statusCandidate === "number" && statusCandidate >= 400 && statusCandidate <= 599) {
+  if (typeof statusCandidate === "number" && (statusCandidate >= 400 && statusCandidate <= 599 || statusCandidate === 999)) {
     return { valid: false, reason: `Upstream returned error HTTP status ${statusCandidate}` };
   }
   if (record.isBlocked === true || record.isError === true) {
@@ -254,6 +254,85 @@ var BillingGuard = class {
       }
     }
     return cap;
+  }
+  /**
+   * Estimates how many times a multi-event bundle can be charged within the remaining budget,
+   * optionally after reserving one-time events (such as channel or app metadata lookups).
+   */
+  estimateMaxAffordableBundle(bundleEvents, options) {
+    const entries = Object.entries(bundleEvents).filter(([, count]) => Number.isFinite(count) && count > 0);
+    if (entries.length === 0) return 0;
+    const datasetItemsPerBundle = options?.datasetItemsPerBundle ?? 1;
+    const reserveDatasetItems = Math.max(0, Math.floor(options?.reserveDatasetItems ?? 0));
+    const reserveEvents = options?.reserveEvents ?? {};
+    if (datasetItemsPerBundle > 0 && this.budgetExhausted) return 0;
+    let bundlePriceUsd = 0;
+    for (const [name, count] of entries) {
+      if (!Object.hasOwn(this.events, name) || this.exhaustedEvents.has(name)) {
+        return 0;
+      }
+      bundlePriceUsd += this.events[name].priceUsd * count;
+    }
+    let reservePriceUsd = 0;
+    for (const [name, count] of Object.entries(reserveEvents)) {
+      if (!Number.isFinite(count) || count <= 0) continue;
+      if (!Object.hasOwn(this.events, name) || this.exhaustedEvents.has(name)) {
+        return 0;
+      }
+      reservePriceUsd += this.events[name].priceUsd * count;
+    }
+    let cap = Infinity;
+    if (datasetItemsPerBundle > 0 && this.maxPaidDatasetItems !== void 0) {
+      const remainingItems = Math.max(
+        0,
+        Math.floor(this.maxPaidDatasetItems) - this.totalDatasetItemsCharged - reserveDatasetItems
+      );
+      cap = Math.min(cap, Math.floor(remainingItems / datasetItemsPerBundle));
+    }
+    if (this.maxTotalChargeUsd !== void 0) {
+      const capNano = toSafeNanoUsd(this.maxTotalChargeUsd);
+      const spentNano = this.getSpentNanoUsd();
+      const reserveNano = toSafeNanoUsd(reservePriceUsd);
+      const bundleNano = toSafeNanoUsd(bundlePriceUsd);
+      if (capNano !== void 0 && spentNano !== void 0 && reserveNano !== void 0 && bundleNano !== void 0 && (bundlePriceUsd === 0 || bundleNano > 0)) {
+        const remainingNano = capNano - spentNano - reserveNano;
+        if (remainingNano < 0) return 0;
+        if (bundleNano > 0) {
+          cap = Math.min(cap, Math.floor(remainingNano / bundleNano));
+        } else if (capNano === 0) {
+          return 0;
+        }
+      } else {
+        const remaining = this.maxTotalChargeUsd - this.getExactGrossRevenueUsd() - reservePriceUsd;
+        const scaleEps = Math.max(Number.EPSILON, Math.abs(this.maxTotalChargeUsd) * Number.EPSILON * 4);
+        if (remaining < -scaleEps) return 0;
+        if (bundlePriceUsd > 0) {
+          cap = Math.min(cap, Math.max(0, Math.floor((remaining + scaleEps) / bundlePriceUsd)));
+        } else if (this.maxTotalChargeUsd === 0) {
+          return 0;
+        }
+      }
+    }
+    if (!this.simulationMode && !this.chargeAdapter) {
+      const manager = Actor.getChargingManager();
+      if (!manager.isMultiTenant) {
+        let minEstimatedRemainingUsd = Infinity;
+        for (const [name, count] of entries) {
+          const eventLimit = Math.max(0, manager.calculateMaxEventChargeCountWithinLimit(name));
+          const reservedForEvent = Math.max(0, reserveEvents[name] ?? 0);
+          cap = Math.min(cap, Math.floor(Math.max(0, eventLimit - reservedForEvent) / count));
+          const price = this.events[name].priceUsd;
+          if (price > 0 && Number.isFinite(eventLimit)) {
+            minEstimatedRemainingUsd = Math.min(minEstimatedRemainingUsd, (eventLimit + 1) * price);
+          }
+        }
+        if (Number.isFinite(minEstimatedRemainingUsd) && this.maxTotalChargeUsd === void 0 && bundlePriceUsd > 0) {
+          const remAfterReserve = Math.max(0, minEstimatedRemainingUsd - reservePriceUsd);
+          cap = Math.min(cap, Math.floor(remAfterReserve / bundlePriceUsd));
+        }
+      }
+    }
+    return Math.max(0, cap);
   }
   getGrossRevenueUsd() {
     return Math.round(this.getExactGrossRevenueUsd() * 1e6) / 1e6;
@@ -584,7 +663,12 @@ async function pinPublicTarget(origin, localProxyUrl, cache) {
   if (family) {
     addresses = [{ address: host, family }];
   } else if (resolverUrl && localProxyUrl) {
-    const resolver = new URL(resolverUrl);
+    let resolver;
+    try {
+      resolver = new URL(resolverUrl);
+    } catch {
+      throw new Error("[TargetGuard] Invalid ACTOR_PUBLIC_DNS_RESOLVER_URL");
+    }
     if (resolver.protocol !== "https:") throw new Error("[TargetGuard] Public DNS resolver must use HTTPS");
     addresses = await resolvePublicDns(name, localProxyUrl, resolver, cache);
   } else {
@@ -635,7 +719,7 @@ var BROWSER_PROFILES = [
   }
 ];
 var RETRIABLE_STATUS_CODES = /* @__PURE__ */ new Set([408, 425, 429, 500, 502, 503, 504]);
-var BLOCK_ESCALATION_CODES = /* @__PURE__ */ new Set([403, 429]);
+var BLOCK_ESCALATION_CODES = /* @__PURE__ */ new Set([403, 429, 999]);
 var AsyncSemaphore = class {
   constructor(maxConcurrency) {
     this.maxConcurrency = maxConcurrency;
@@ -740,6 +824,7 @@ var HttpEngine = class {
   defaultProxyTier;
   escalateToDatacenterOnBlock;
   proxyConfigInput;
+  customProxyUrls;
   customDatacenterResolver;
   semaphore;
   publicDnsCache = /* @__PURE__ */ new Map();
@@ -764,11 +849,12 @@ var HttpEngine = class {
     this.rejectMediaStreams = options.rejectMediaStreams ?? true;
     this.escalateToDatacenterOnBlock = options.escalateToDatacenterOnBlock ?? true;
     this.proxyConfigInput = options.proxyConfiguration;
+    this.customProxyUrls = options.proxyConfiguration?.proxyUrls?.map((u) => u.trim()).filter(Boolean) ?? [];
     this.customDatacenterResolver = options.datacenterProxyUrlResolver;
     this.semaphore = new AsyncSemaphore(this.maxConcurrency);
     if (options.defaultProxyTier) {
       this.defaultProxyTier = options.defaultProxyTier;
-    } else if (options.proxyConfiguration?.proxyUrls?.length || options.proxyConfiguration?.apifyProxyGroups?.some((g) => /residential/i.test(g))) {
+    } else if (this.customProxyUrls.length > 0 || options.proxyConfiguration?.apifyProxyGroups?.some((g) => /residential/i.test(g))) {
       crawleeLog2.warning(
         "[HttpEngine][CostGuard] Residential/custom proxy detected in input ($8+/GB risk). Media streams & oversize responses remain strictly blocked."
       );
@@ -814,9 +900,9 @@ var HttpEngine = class {
     if (tier === "direct") {
       return getEnvProxyUrl(targetUrl);
     }
-    if (tier === "custom" && this.proxyConfigInput?.proxyUrls?.length) {
-      const idx = (Math.max(1, this.totalRequests) - 1) % this.proxyConfigInput.proxyUrls.length;
-      return this.proxyConfigInput.proxyUrls[idx];
+    if (tier === "custom" && this.customProxyUrls.length > 0) {
+      const idx = (Math.max(1, this.totalRequests) - 1) % this.customProxyUrls.length;
+      return this.customProxyUrls[idx];
     }
     if (this.customDatacenterResolver) {
       const resolved = await this.customDatacenterResolver();
@@ -826,12 +912,16 @@ var HttpEngine = class {
       const configuredGroups = this.proxyConfigInput?.apifyProxyGroups?.filter(Boolean);
       const selectedGroups = tier === "custom" ? configuredGroups : configuredGroups?.filter((group) => !/residential/i.test(group));
       const groups = selectedGroups && selectedGroups.length > 0 ? selectedGroups : void 0;
-      const cacheKey = groups ? groups.join(",") : "__AUTO__";
+      const countryCode = this.proxyConfigInput?.apifyProxyCountry?.trim().toUpperCase() || void 0;
+      const cacheKey = `${groups ? groups.join(",") : "__AUTO__"}::${countryCode ?? "__ANY__"}`;
       let pending = this.apifyProxyCache.get(cacheKey);
       if (!pending) {
         pending = (async () => {
           try {
-            const cfg = groups ? await Actor2.createProxyConfiguration({ groups }) : await Actor2.createProxyConfiguration();
+            const proxyOpts = {};
+            if (groups) proxyOpts.groups = groups;
+            if (countryCode) proxyOpts.countryCode = countryCode;
+            const cfg = Object.keys(proxyOpts).length > 0 ? await Actor2.createProxyConfiguration(proxyOpts) : await Actor2.createProxyConfiguration();
             return cfg ?? null;
           } catch (err) {
             crawleeLog2.warning(
@@ -1257,7 +1347,8 @@ function buildMcpServerInstance(definition, reqHeaders, toolCapacity, signal, op
             http: httpEngine,
             billing,
             log,
-            requestHeaders: reqHeaders
+            requestHeaders: reqHeaders,
+            isAborting: () => signal.aborted || billing.isBudgetExhausted()
           });
           const billableItems = [];
           let partial = false;
@@ -1385,7 +1476,16 @@ async function startStandbyServer(definition, options = {}) {
         } catch {
           normalizedOrigin = void 0;
         }
-        const sameOrigin = normalizedOrigin === `http://${authority}` || cloud && normalizedOrigin === `https://${authority}`;
+        let sameOrigin = false;
+        if (authority && normalizedOrigin) {
+          try {
+            const httpOrigin = new URL(`http://${authority}`).origin;
+            const httpsOrigin = cloud ? new URL(`https://${authority}`).origin : void 0;
+            sameOrigin = normalizedOrigin === httpOrigin || httpsOrigin !== void 0 && normalizedOrigin === httpsOrigin;
+          } catch {
+            sameOrigin = false;
+          }
+        }
         if (!normalizedOrigin || !sameOrigin && !trustedOrigins.has(normalizedOrigin)) {
           sendJson(res, 403, { error: "Unrecognized Standby origin" });
           return;
@@ -1590,42 +1690,123 @@ async function runDualModeActor(definition) {
       isAborting: () => aborting || billing.isBudgetExhausted()
     });
     const telemetry = billing.printMarginReport();
-    await Actor3.setValue("RUN_SUMMARY", {
-      ...telemetry,
-      ...aborting ? { aborted: true } : {},
-      httpStats: httpEngine.getStats(),
-      ...customSummary ?? {}
-    });
-    await Actor3.exit();
+    await saveRunSummaryBounded(
+      {
+        ...telemetry,
+        ...aborting ? { aborted: true } : {},
+        httpStats: httpEngine.getStats(),
+        ...customSummary ?? {}
+      },
+      log
+    );
+    abortController.abort();
+    await exitActorBounded(0);
   } catch (err) {
     if (aborting) {
       log.warning(`[DualModeRunner] Run aborted cleanly during execution.`);
       if (billing && httpEngine) {
         const telemetry = billing.printMarginReport();
-        await Actor3.setValue("RUN_SUMMARY", {
-          ...telemetry,
-          aborted: true,
-          httpStats: httpEngine.getStats()
-        }).catch(() => void 0);
+        await saveRunSummaryBounded(
+          {
+            ...telemetry,
+            aborted: true,
+            httpStats: httpEngine.getStats()
+          },
+          log
+        );
       }
-      await Actor3.exit();
+      abortController.abort();
+      await exitActorBounded(0);
       return;
     }
     const message = err instanceof Error ? err.message : String(err);
     log.error(`[DualModeRunner] Batch run failed: ${message}`);
-    await Actor3.fail(message);
+    if (billing && httpEngine) {
+      const telemetry = billing.printMarginReport();
+      await saveRunSummaryBounded(
+        {
+          ...telemetry,
+          failed: true,
+          error: message,
+          httpStats: httpEngine.getStats()
+        },
+        log
+      );
+    }
+    abortController.abort();
+    await failActorBounded(message);
   } finally {
     Actor3.off("aborting", onBatchAborting);
   }
 }
+async function saveRunSummaryBounded(payload, log, timeoutMs = 8e3) {
+  let timer;
+  try {
+    await Promise.race([
+      Actor3.setValue("RUN_SUMMARY", payload),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`RUN_SUMMARY write timed out after ${timeoutMs}ms`)), timeoutMs);
+        timer.unref?.();
+      })
+    ]);
+  } catch (err) {
+    log.warning(
+      `[DualModeRunner] Skipping RUN_SUMMARY persistence: ${err instanceof Error ? err.message : String(err)}`
+    );
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+async function exitActorBounded(exitCode, timeoutMs = 1e4) {
+  const watchdog = Actor3.isAtHome() ? setTimeout(() => {
+    process.exit(exitCode);
+  }, timeoutMs) : void 0;
+  watchdog?.unref?.();
+  try {
+    await Actor3.exit();
+  } finally {
+    if (watchdog) clearTimeout(watchdog);
+  }
+}
+async function failActorBounded(message, timeoutMs = 1e4) {
+  const watchdog = Actor3.isAtHome() ? setTimeout(() => {
+    process.exit(1);
+  }, timeoutMs) : void 0;
+  watchdog?.unref?.();
+  try {
+    await Actor3.fail(message);
+  } finally {
+    if (watchdog) clearTimeout(watchdog);
+  }
+}
 
 // ../../packages/actor-core/src/types.ts
+import { z } from "zod";
+var ProxyConfigurationSchema = z.object({
+  useApifyProxy: z.boolean().optional(),
+  apifyProxyGroups: z.array(z.string()).optional(),
+  apifyProxyCountry: z.string().trim().regex(/^[a-zA-Z]{2}$/, "Must be a 2-letter ISO country code").transform((s) => s.toUpperCase()).optional(),
+  proxyUrls: z.array(z.string()).optional()
+}).optional();
+function cleanStringList(minItems = 0) {
+  const base = minItems > 0 ? z.array(z.string().min(1)).min(minItems) : z.array(z.string().min(1)).default([]);
+  return z.preprocess(
+    (v) => Array.isArray(v) ? v.map((x) => typeof x === "string" ? x.trim() : x).filter((x) => x !== "") : v,
+    base
+  );
+}
 function defineMcpTool(tool) {
   return tool;
 }
 
+// ../../packages/actor-core/src/index.ts
+function isAbortError(err) {
+  if (!(err instanceof Error)) return false;
+  return err.name === "AbortError" || /\baborted\b/i.test(err.message);
+}
+
 // src/actor-definition.ts
-import { z } from "zod";
+import { z as z2 } from "zod";
 
 // src/youtube-client.ts
 var YOUTUBE_PLAYER_ENDPOINT = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
@@ -1925,7 +2106,8 @@ async function extractYoutubeTranscriptForInput(rawInput, options) {
         winningUserAgent = client.userAgent;
         winningProxyTier = res.proxyTierUsed;
       }
-    } catch {
+    } catch (err) {
+      if (isAbortError(err)) throw err;
     }
   }
   if (!playerData || playerData?.playabilityStatus?.status !== "OK" || playerData?.videoDetails?.isPrivate) {
@@ -1971,15 +2153,40 @@ async function extractYoutubeTranscriptForInput(rawInput, options) {
       bytesFetchedForVideo: bytesForVideo
     };
   }
-  let trackUrl = selectedTrack.baseUrl;
-  let outputLangCode = selectedTrack.languageCode;
-  let outputLangName = getTrackDisplayName(selectedTrack);
+  let activeTrack = selectedTrack;
+  let trackUrl = activeTrack.baseUrl;
+  let outputLangCode = activeTrack.languageCode;
+  let outputLangName = getTrackDisplayName(activeTrack);
   const translateTo = options.translateToLanguage?.trim();
-  if (translateTo && selectedTrack.isTranslatable && selectedTrack.languageCode.toLowerCase() !== translateTo.toLowerCase()) {
-    const sep = trackUrl.includes("?") ? "&" : "?";
-    trackUrl = `${trackUrl}${sep}tlang=${encodeURIComponent(translateTo)}`;
-    outputLangCode = translateTo;
-    outputLangName = `${outputLangName} -> ${translateTo}`;
+  if (translateTo) {
+    const normalizedTranslateTo = normalizeLangTag(translateTo);
+    if (normalizeLangTag(activeTrack.languageCode) !== normalizedTranslateTo) {
+      const nativeCandidate = selectBestCaptionTrack(rawTracks, translateTo, false);
+      if (nativeCandidate && normalizeLangTag(nativeCandidate.languageCode) === normalizedTranslateTo) {
+        activeTrack = nativeCandidate;
+        trackUrl = activeTrack.baseUrl;
+        outputLangCode = activeTrack.languageCode;
+        outputLangName = getTrackDisplayName(activeTrack);
+      } else {
+        if (!activeTrack.isTranslatable) {
+          const sameBaseTranslatable = rawTracks.find(
+            (t) => t.isTranslatable && normalizeLangTag(t.languageCode).split("-")[0] === normalizeLangTag(activeTrack.languageCode).split("-")[0]
+          );
+          const anyTranslatable = sameBaseTranslatable ?? rawTracks.find((t) => t.isTranslatable && t.kind !== "asr") ?? rawTracks.find((t) => t.isTranslatable);
+          if (anyTranslatable) {
+            activeTrack = anyTranslatable;
+            trackUrl = activeTrack.baseUrl;
+            outputLangName = getTrackDisplayName(activeTrack);
+          }
+        }
+        if (activeTrack.isTranslatable && normalizeLangTag(activeTrack.languageCode) !== normalizedTranslateTo) {
+          const sep = trackUrl.includes("?") ? "&" : "?";
+          trackUrl = `${trackUrl}${sep}tlang=${encodeURIComponent(translateTo)}`;
+          outputLangCode = translateTo;
+          outputLangName = `${outputLangName} -> ${translateTo}`;
+        }
+      }
+    }
   }
   let parsedTrackUrl;
   try {
@@ -2014,7 +2221,8 @@ async function extractYoutubeTranscriptForInput(rawInput, options) {
       headers: { "user-agent": winningUserAgent },
       ...winningProxyTier ? { proxyTier: winningProxyTier } : {}
     });
-  } catch {
+  } catch (err) {
+    if (isAbortError(err)) throw err;
     return {
       ok: false,
       inputUrlOrId: rawInput,
@@ -2075,7 +2283,7 @@ async function extractYoutubeTranscriptForInput(rawInput, options) {
       viewCount: viewCountRaw !== null && Number.isFinite(viewCountRaw) ? Math.max(0, Math.round(viewCountRaw)) : null,
       languageCode: outputLangCode,
       languageName: outputLangName,
-      isAutoGenerated: selectedTrack.kind === "asr",
+      isAutoGenerated: activeTrack.kind === "asr",
       availableLanguages,
       segmentCount: segments.length,
       wordCount,
@@ -2098,18 +2306,14 @@ function uniqueVideos(urls) {
     return true;
   });
 }
-var YoutubeTranscriptInputSchema = z.object({
-  videoUrls: z.array(z.string().trim().min(1)).min(1).default(["https://www.youtube.com/watch?v=dQw4w9WgXcQ"]).describe("YouTube watch URLs, Shorts links, youtu.be links, or 11-character video IDs"),
-  preferredLanguage: z.string().trim().min(1).default("en").describe('Preferred ISO language code (e.g., "en", "es", "zh-Hans", "ja", "de", "fr", or "auto")'),
-  fallbackToAnyLanguage: z.boolean().default(true).describe("If preferred language is unavailable, automatically fall back to the video primary subtitle track"),
-  translateToLanguage: z.string().optional().describe("Optional target language code to auto-translate translatable subtitle tracks into"),
-  includeSegments: z.boolean().default(true).describe("Include millisecond-level timestamped segments array alongside merged fullText"),
-  maxTotalChargeUsd: z.number().positive().optional().describe("Optional hard USD spend ceiling for this run"),
-  proxyConfiguration: z.object({
-    useApifyProxy: z.boolean().optional(),
-    apifyProxyGroups: z.array(z.string()).optional(),
-    proxyUrls: z.array(z.string()).optional()
-  }).optional()
+var YoutubeTranscriptInputSchema = z2.object({
+  videoUrls: cleanStringList(1).default(["https://www.youtube.com/watch?v=dQw4w9WgXcQ"]).describe("YouTube watch URLs, Shorts links, youtu.be links, or 11-character video IDs"),
+  preferredLanguage: z2.string().trim().min(1).default("en").describe('Preferred ISO language code (e.g., "en", "es", "zh-Hans", "ja", "de", "fr", or "auto")'),
+  fallbackToAnyLanguage: z2.boolean().default(true).describe("If preferred language is unavailable, automatically fall back to the video primary subtitle track"),
+  translateToLanguage: z2.string().optional().describe("Optional target language code to auto-translate translatable subtitle tracks into"),
+  includeSegments: z2.boolean().default(true).describe("Include millisecond-level timestamped segments array alongside merged fullText"),
+  maxTotalChargeUsd: z2.number().positive().optional().describe("Optional hard USD spend ceiling for this run"),
+  proxyConfiguration: ProxyConfigurationSchema
 });
 function validateTranscriptRecord(item) {
   if (!item.videoId || !/^[A-Za-z0-9_-]{11}$/.test(item.videoId)) {
@@ -2207,19 +2411,19 @@ var youtubeTranscriptActorDefinition = {
       name: "extract_youtube_transcript",
       description: "Extract clean merged full-text transcript, millisecond-level timestamped segments, language metadata, and video details from one or more YouTube / YouTube Shorts URLs or video IDs.",
       inputShape: {
-        videoUrls: z.array(z.string().trim().min(1)).min(1).max(25).describe("One or more YouTube video URLs, Shorts URLs, or 11-char video IDs"),
-        preferredLanguage: z.string().trim().min(1).default("en").describe('Preferred subtitle language code (e.g., "en", "zh-Hans", "es", "ja")'),
-        fallbackToAnyLanguage: z.boolean().default(true),
-        translateToLanguage: z.string().optional(),
-        includeSegments: z.boolean().default(true).describe("Set false to omit segment-by-segment timestamps and save LLM context tokens")
+        videoUrls: z2.array(z2.string().trim().min(1)).min(1).max(25).describe("One or more YouTube video URLs, Shorts URLs, or 11-char video IDs"),
+        preferredLanguage: z2.string().trim().min(1).default("en").describe('Preferred subtitle language code (e.g., "en", "zh-Hans", "es", "ja")'),
+        fallbackToAnyLanguage: z2.boolean().default(true),
+        translateToLanguage: z2.string().optional(),
+        includeSegments: z2.boolean().default(true).describe("Set false to omit segment-by-segment timestamps and save LLM context tokens")
       },
-      handler: async ({ args, http: http2, billing }) => {
+      handler: async ({ args, http: http2, billing, isAborting }) => {
         const items = [];
         const errors = [];
         const targets = uniqueVideos(args.videoUrls);
         const maxAffordable = billing.estimateMaxAffordableItems("video-transcribed");
         for (const rawUrl of targets) {
-          if (items.length >= maxAffordable || billing.isBudgetExhausted()) break;
+          if (isAborting?.() || items.length >= maxAffordable || billing.isBudgetExhausted()) break;
           const outcome = await extractYoutubeTranscriptForInput(rawUrl, {
             http: http2,
             preferredLanguage: args.preferredLanguage,

@@ -6,6 +6,15 @@ Built for SEO keyword research, programmatic content planning, PPC negative/long
 
 ---
 
+## Why Use Google Autocomplete Scraper & Key Use Cases
+
+- **Long-Tail SEO & Content Brief Ideation**: Expand any seed keyword using buyer-intent question modifiers (`how`, `best`, `vs`, `alternative`) and A–Z suffixes at just $0.25 / 1,000 deduplicated keywords.
+- **Multi-Vertical Demand Research**: Switch between Google `web`, `youtube`, `news`, and `shopping` autocomplete engines across any country and language.
+- **Programmatic SEO Pipelines**: Connect directly to n8n, Airtable, or Google Sheets to build fresh keyword clusters with automatic pre-charge deduplication.
+- **AI SEO Copilots (Standby MCP)**: Let Claude or Cursor expand keyword clusters in real time during content drafting via `/mcp`.
+
+---
+
 ## 1. Input Configuration
 
 Click **Start** right away using the pre-filled seed keywords (`"ai agent"`, `"shopify"`), or supply your own niche seeds:

@@ -1,4 +1,4 @@
-import { isUnusableHtmlPage, type HttpEngine } from '@factory/actor-core';
+import { isAbortError, isUnusableHtmlPage, type HttpEngine } from '@factory/actor-core';
 
 export interface MarkdownPageRecord {
   [key: string]: unknown;
@@ -39,6 +39,18 @@ function decodeHtmlEntities(s: string): string {
 
 function stripInlineTags(html: string): string {
   return decodeHtmlEntities(html.replace(/<[^>]+>/g, ' '))
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Strips real HTML tags while keeping decoded `<` and `>` re-escaped as `&lt;` / `&gt;`
+ * so subsequent tag-stripping passes never swallow literal type generics or code examples.
+ */
+function stripInlineTagsKeepEscapedAngles(html: string): string {
+  return decodeHtmlEntities(html.replace(/<[^>]+>/g, ' '))
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -86,17 +98,64 @@ function extractCanonicalHref(html: string): string | null {
 }
 
 function selectPrimaryContentHtml(html: string): string {
-  // Prefer semantic <main> or <article> container when substantial; fallback to <body>
+  // Prefer semantic <main> or a single <article> container when substantial; fallback to <body>
   const mainMatch = html.match(/<main\b[^>]*>([\s\S]*?)<\/main>/i);
   if (mainMatch?.[1] && mainMatch[1].replace(/<[^>]+>/g, '').trim().length > 250) {
     return mainMatch[1];
   }
-  const articleMatch = html.match(/<article\b[^>]*>([\s\S]*?)<\/article>/i);
-  if (articleMatch?.[1] && articleMatch[1].replace(/<[^>]+>/g, '').trim().length > 250) {
-    return articleMatch[1];
+  const articleMatches = [...html.matchAll(/<article\b[^>]*>([\s\S]*?)<\/article>/gi)];
+  if (
+    articleMatches.length === 1 &&
+    articleMatches[0]?.[1] &&
+    articleMatches[0][1].replace(/<[^>]+>/g, '').trim().length > 250
+  ) {
+    return articleMatches[0][1];
   }
   const bodyMatch = html.match(/<body\b[^>]*>([\s\S]*?)<\/body>/i);
   return bodyMatch?.[1] ?? html;
+}
+
+function extractJsonLdArticleMeta(html: string): { author: string | null; publishedAt: string | null } {
+  let author: string | null = null;
+  let publishedAt: string | null = null;
+  for (const m of html.matchAll(/<script\b[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)) {
+    const raw = (m[1] ?? '').trim();
+    if (!raw || raw.length > 250_000) continue;
+    try {
+      const parsed = JSON.parse(raw);
+      const nodes = Array.isArray(parsed)
+        ? parsed
+        : Array.isArray(parsed?.['@graph'])
+          ? parsed['@graph']
+          : [parsed];
+      for (const node of nodes) {
+        if (!node || typeof node !== 'object') continue;
+        if (!author && node.author) {
+          const authObj = Array.isArray(node.author) ? node.author[0] : node.author;
+          const authName =
+            typeof authObj === 'string'
+              ? authObj
+              : typeof authObj?.name === 'string'
+                ? authObj.name
+                : '';
+          if (authName.trim()) author = decodeHtmlEntities(authName).trim().slice(0, 120);
+        }
+        if (!publishedAt) {
+          const dt =
+            typeof node.datePublished === 'string'
+              ? node.datePublished
+              : typeof node.dateModified === 'string'
+                ? node.dateModified
+                : '';
+          if (dt.trim()) publishedAt = dt.trim();
+        }
+        if (author && publishedAt) return { author, publishedAt };
+      }
+    } catch {
+      // Ignore malformed JSON-LD
+    }
+  }
+  return { author, publishedAt };
 }
 
 /**
@@ -143,35 +202,46 @@ export function htmlToCleanMarkdown(
     },
   );
 
+  // Preserve inline <code> spans with placeholders BEFORE headings/links/lists/tag-stripping
+  // so generics like `Promise<Record<string, any>>` are never mangled by `<[^>]+>` removal!
+  const inlineCodes: string[] = [];
+  content = content.replace(/<code\b[^>]*>([\s\S]*?)<\/code>/gi, (_, inner) => {
+    const t = stripInlineTags(String(inner));
+    if (!t) return '';
+    const idx = inlineCodes.length;
+    inlineCodes.push(t.includes('`') ? `\`\` ${t} \`\`` : `\`${t}\``);
+    return `\u0000INLINE_CODE_${idx}\u0000`;
+  });
+
+  const restoreInlineCodes = (str: string) =>
+    str.replace(/\u0000INLINE_CODE_(\d+)\u0000/g, (match, index) => inlineCodes[Number(index)] ?? match);
+
   // Extract headings and convert to Markdown ATX headings
   const headings: string[] = [];
   content = content.replace(/<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1>/gi, (_, levelStr, inner) => {
     const level = Math.min(6, Math.max(1, Number(levelStr)));
-    const text = stripInlineTags(inner);
-    if (!text) return '\n';
-    if (headings.length < 40) headings.push(text);
-    return `\n\n${'#'.repeat(level)} ${text}\n\n`;
+    const textSafe = stripInlineTagsKeepEscapedAngles(String(inner));
+    if (!textSafe) return '\n';
+    const headingPlain = restoreInlineCodes(decodeHtmlEntities(textSafe)).replace(/`/g, '').trim();
+    if (headingPlain && headings.length < 40) headings.push(headingPlain);
+    return `\n\n${'#'.repeat(level)} ${textSafe}\n\n`;
   });
 
-  // Inline code, bold, italic, links
+  // Bold, italic, links
   content = content
-    .replace(/<code\b[^>]*>([\s\S]*?)<\/code>/gi, (_, inner) => {
-      const t = stripInlineTags(inner);
-      return t ? `\`${t}\`` : '';
-    })
     .replace(/<(?:strong|b)\b[^>]*>([\s\S]*?)<\/(?:strong|b)>/gi, (_, inner) => {
-      const t = stripInlineTags(inner);
+      const t = stripInlineTagsKeepEscapedAngles(String(inner));
       return t ? `**${t}**` : '';
     })
     .replace(/<(?:em|i)\b[^>]*>([\s\S]*?)<\/(?:em|i)>/gi, (_, inner) => {
-      const t = stripInlineTags(inner);
+      const t = stripInlineTagsKeepEscapedAngles(String(inner));
       return t ? `*${t}*` : '';
     })
     .replace(
       /<a\b[^>]*\bhref=(?:"([^"]*)"|'([^']*)'|([^\s>"']+))[^>]*>([\s\S]*?)<\/a>/gi,
       (_, dqHref, sqHref, uHref, inner) => {
         const href = decodeHtmlEntities(String(dqHref ?? sqHref ?? uHref ?? '')).trim();
-        const label = stripInlineTags(inner);
+        const label = stripInlineTagsKeepEscapedAngles(String(inner));
         if (!label) return '';
         if (!includeLinks || !href || href.startsWith('#') || /^(?:javascript|mailto|tel|data):/i.test(href)) {
           return label;
@@ -186,21 +256,41 @@ export function htmlToCleanMarkdown(
       },
     );
 
-  // Blockquotes, list items, GFM tables, paragraphs, line breaks
+  // Blockquotes
+  content = content.replace(/<blockquote\b[^>]*>([\s\S]*?)<\/blockquote>/gi, (_, inner) => {
+    const t = stripInlineTagsKeepEscapedAngles(String(inner));
+    return t ? `\n\n> ${t}\n\n` : '\n';
+  });
+
+  // Iteratively convert innermost <li> elements outward so nested lists preserve hierarchy
+  for (let depth = 0; depth < 6 && /<li\b/i.test(content); depth++) {
+    const next = content.replace(/<li\b[^>]*>((?:(?!<li\b)[\s\S])*?)<\/li>/gi, (_, inner) => {
+      const rawLines = String(inner).split('\n');
+      const outLines: string[] = [];
+      for (const rawLine of rawLines) {
+        if (/^\s*- /.test(rawLine)) {
+          outLines.push(`  ${rawLine}`);
+        } else {
+          const cleaned = stripInlineTagsKeepEscapedAngles(rawLine);
+          if (cleaned) outLines.push(cleaned);
+        }
+      }
+      if (outLines.length === 0) return '';
+      const first = outLines[0]!;
+      const rest = outLines.slice(1).map((l) => (/^\s*- /.test(l) ? l : `  ${l}`));
+      return rest.length > 0 ? `\n- ${first}\n${rest.join('\n')}` : `\n- ${first}`;
+    });
+    if (next === content) break;
+    content = next;
+  }
+
+  // GFM tables, paragraphs, line breaks
   content = content
-    .replace(/<blockquote\b[^>]*>([\s\S]*?)<\/blockquote>/gi, (_, inner) => {
-      const t = stripInlineTags(inner);
-      return t ? `\n\n> ${t}\n\n` : '\n';
-    })
-    .replace(/<li\b[^>]*>([\s\S]*?)<\/li>/gi, (_, inner) => {
-      const t = stripInlineTags(inner);
-      return t ? `\n- ${t}` : '';
-    })
     .replace(/<table\b[^>]*>([\s\S]*?)<\/table>/gi, (_, tableInner) => {
       const rows = Array.from(String(tableInner).matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi))
         .map((rm) =>
           Array.from(String(rm[1] ?? '').matchAll(/<t[hd]\b[^>]*>([\s\S]*?)<\/t[hd]>/gi)).map((cm) =>
-            stripInlineTags(cm[1] ?? '').replace(/\|/g, '\\|'),
+            stripInlineTagsKeepEscapedAngles(cm[1] ?? '').replace(/\|/g, '\\|'),
           ),
         )
         .filter((cells) => cells.length > 0);
@@ -214,7 +304,7 @@ export function htmlToCleanMarkdown(
     })
     .replace(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi, (_, inner) => {
       const cells = Array.from(String(inner).matchAll(/<t[hd]\b[^>]*>([\s\S]*?)<\/t[hd]>/gi)).map(
-        (m) => stripInlineTags(m[1] ?? '').replace(/\|/g, '\\|'),
+        (m) => stripInlineTagsKeepEscapedAngles(m[1] ?? '').replace(/\|/g, '\\|'),
       );
       return cells.length > 0 ? `\n| ${cells.join(' | ')} |` : '\n';
     })
@@ -225,11 +315,12 @@ export function htmlToCleanMarkdown(
   let md = decodeHtmlEntities(content)
     .replace(/\r\n/g, '\n')
     .replace(/[ \t]+\n/g, '\n')
-    .replace(/\n[ \t]+/g, '\n')
+    .replace(/\n[ \t]+(?![ \t]*(?:[-*+] |\d+\. ))/g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 
-  // A callback preserves literal dollar signs and blank lines in source code.
+  // Restore protected inline code and fenced code blocks AFTER final tag-strip & entity decoding.
+  md = restoreInlineCodes(md);
   md = md.replace(/\u0000CODE_BLOCK_(\d+)\u0000/g, (match, index) => codeBlocks[Number(index)] ?? match).trim();
 
   return { markdown: md, headings };
@@ -237,19 +328,26 @@ export function htmlToCleanMarkdown(
 
 export function extractLinksFromHtml(html: string, baseUrl: string, limit = 100): string[] {
   const found = new Set<string>();
-  for (const m of html.matchAll(/<a\b[^>]*\bhref=(?:"([^"]*)"|'([^']*)'|([^\s>"']+))/gi)) {
-    const raw = decodeHtmlEntities(String(m[1] ?? m[2] ?? m[3] ?? '')).trim();
-    if (!raw || raw.startsWith('#') || /^(?:javascript|mailto|tel|data):/i.test(raw)) continue;
-    try {
-      const u = new URL(raw, baseUrl);
-      if (u.protocol === 'http:' || u.protocol === 'https:') {
-        u.hash = '';
-        found.add(u.toString());
-        if (found.size >= limit) break;
+  const collectFrom = (fragment: string) => {
+    for (const m of fragment.matchAll(/<a\b[^>]*\bhref=(?:"([^"]*)"|'([^']*)'|([^\s>"']+))/gi)) {
+      if (found.size >= limit) return;
+      const raw = decodeHtmlEntities(String(m[1] ?? m[2] ?? m[3] ?? '')).trim();
+      if (!raw || raw.startsWith('#') || /^(?:javascript|mailto|tel|data):/i.test(raw)) continue;
+      try {
+        const u = new URL(raw, baseUrl);
+        if (u.protocol === 'http:' || u.protocol === 'https:') {
+          u.hash = '';
+          found.add(u.toString());
+        }
+      } catch {
+        // Skip invalid URL
       }
-    } catch {
-      // Skip invalid URL
     }
+  };
+  const primary = selectPrimaryContentHtml(html).replace(/<(nav|footer|aside)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ');
+  collectFrom(primary);
+  if (found.size < limit) {
+    collectFrom(html);
   }
   return Array.from(found);
 }
@@ -282,6 +380,7 @@ export async function discoverSitemapPages(
     try {
       res = await http.request({ url: sitemap, publicTarget: true, http2: false, maxRetries: 0, timeoutMs: 12_000 });
     } catch (error) {
+      if (isAbortError(error)) throw error;
       if (sitemap === seed) throw error;
       continue;
     }
@@ -350,10 +449,17 @@ export async function extractMarkdownPage(
   }
 
   const finalUrl = res.url || parsedUrl.toString();
+  let finalHostname = parsedUrl.hostname;
+  try {
+    finalHostname = new URL(finalUrl).hostname;
+  } catch {
+    // Keep parsedUrl.hostname fallback
+  }
   const html = res.text;
   const contentType = String(res.headers['content-type'] ?? '').toLowerCase();
 
   if (contentType && !/^(?:text\/(?:html|plain|markdown)|application\/xhtml\+xml)(?:\s*;|$)/.test(contentType)) return null;
+  if (isUnusableHtmlPage('', res.headers)) return null;
 
   let title = '';
   let markdown = '';
@@ -368,14 +474,14 @@ export async function extractMarkdownPage(
 
   if (contentType.includes('text/plain') || contentType.includes('text/markdown')) {
     markdown = html.trim();
-    title = parsedUrl.hostname;
+    title = finalHostname;
   } else {
     const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
     if (isUnusableHtmlPage(html, res.headers)) return null;
     title =
       (titleMatch?.[1] ? stripInlineTags(titleMatch[1]).slice(0, 200) : '') ||
       extractMeta(html, 'og:title') ||
-      parsedUrl.hostname;
+      finalHostname;
 
     const canonicalHref = extractCanonicalHref(html);
     if (canonicalHref) {
@@ -391,9 +497,14 @@ export async function extractMarkdownPage(
       extractMeta(html, 'article:published_time') ??
       extractMeta(html, 'og:updated_time') ??
       extractMeta(html, 'pubdate');
+    if (!author || !publishedAt) {
+      const ldMeta = extractJsonLdArticleMeta(html);
+      if (!author) author = ldMeta.author;
+      if (!publishedAt) publishedAt = ldMeta.publishedAt;
+    }
     ogImage = extractMeta(html, 'og:image');
-    const langMatch = html.match(/<html[^>]+lang=["']([a-zA-Z-]{2,12})["']/i);
-    language = langMatch?.[1] ?? null;
+    const langMatch = html.match(/<html\b[^>]*\blang=(?:"([a-zA-Z-]{2,12})"|'([a-zA-Z-]{2,12})'|([a-zA-Z-]{2,12}))/i);
+    language = langMatch?.[1] ?? langMatch?.[2] ?? langMatch?.[3] ?? null;
 
     const converted = htmlToCleanMarkdown(html, finalUrl, params.includeLinks);
     markdown = converted.markdown;

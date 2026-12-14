@@ -1,5 +1,7 @@
 {
+  "$schema": "https://apify.com/schemas/v1/input.ide.json",
   "title": "Shopify Store Products Scraper Input",
+  "description": "Enter public Shopify store domains or collection URLs, product limits, in-stock filter, and optional USD budget cap. Pre-filled to run immediately.",
   "type": "object",
   "schemaVersion": 1,
   "properties": {
@@ -9,8 +11,15 @@
       "description": "Enter one or more public Shopify stores (e.g., allbirds.com, gymshark.com). Pre-filled so clicking Start works immediately.",
       "editor": "stringList",
       "minItems": 1,
-      "default": ["https://www.allbirds.com"],
-      "prefill": ["https://www.allbirds.com"]
+      "default": [
+        "https://www.allbirds.com"
+      ],
+      "prefill": [
+        "https://www.allbirds.com"
+      ],
+      "items": {
+        "type": "string"
+      }
     },
     "collectionHandle": {
       "title": "Collection Handle (Optional)",
@@ -37,7 +46,7 @@
       "title": "Max Total Charge (USD Cap)",
       "type": "number",
       "description": "Optional hard spend cap in USD. Execution stops cleanly once this budget limit is reached.",
-      "minimum": 0.01,
+      "minimum": 0.0001,
       "sectionCaption": "Cost Control & Proxy Settings"
     },
     "proxyConfiguration": {
@@ -46,5 +55,8 @@
       "description": "Works out-of-the-box with $0 direct Shopify JSON requests. Optional proxy override.",
       "editor": "proxy"
     }
-  }
+  },
+  "required": [
+    "storeUrls"
+  ]
 }

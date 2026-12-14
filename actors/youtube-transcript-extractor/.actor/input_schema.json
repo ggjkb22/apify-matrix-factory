@@ -1,5 +1,7 @@
 {
+  "$schema": "https://apify.com/schemas/v1/input.ide.json",
   "title": "YouTube & Shorts Transcript Extractor Input",
+  "description": "Provide YouTube watch or Shorts URLs/IDs, preferred subtitle language, fallback/auto-translation options, and timestamp toggles. Pre-filled to run immediately.",
   "type": "object",
   "schemaVersion": 1,
   "properties": {
@@ -14,7 +16,10 @@
       ],
       "prefill": [
         "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
-      ]
+      ],
+      "items": {
+        "type": "string"
+      }
     },
     "preferredLanguage": {
       "title": "Preferred Subtitle Language",
@@ -22,7 +27,9 @@
       "description": "ISO language code (e.g., en, es, zh-Hans, ja, de, fr) or auto. Human subtitles are prioritized over auto-generated ASR.",
       "editor": "textfield",
       "default": "en",
-      "prefill": "en"
+      "prefill": "en",
+      "minLength": 2,
+      "maxLength": 12
     },
     "fallbackToAnyLanguage": {
       "title": "Fallback to Available Track",
@@ -34,7 +41,9 @@
       "title": "Auto-Translate Into Language (Optional)",
       "type": "string",
       "description": "Optional target language code (e.g., zh-Hans, en, es) to translate translatable subtitle tracks into.",
-      "editor": "textfield"
+      "editor": "textfield",
+      "minLength": 2,
+      "maxLength": 12
     },
     "includeSegments": {
       "title": "Include Millisecond Timestamp Segments",
@@ -46,7 +55,7 @@
       "title": "Max Total Charge (USD Budget Cap)",
       "type": "number",
       "description": "Optional hard spend cap in USD. Execution stops cleanly once reached.",
-      "minimum": 0.01,
+      "minimum": 0.0001,
       "sectionCaption": "Cost Control & Proxy Settings"
     },
     "proxyConfiguration": {
@@ -56,5 +65,7 @@
       "editor": "proxy"
     }
   },
-  "required": ["videoUrls"]
+  "required": [
+    "videoUrls"
+  ]
 }

@@ -6,6 +6,15 @@ Built for e-commerce competitive pricing intelligence, dropshipping catalog rese
 
 ---
 
+## Why Use Shopify Store Products Scraper & Key Use Cases
+
+- **E-Commerce Price & Discount Monitoring**: Extract full Shopify product catalogs, SKU variants, min/max prices, compare-at discounts, and live stock availability at $0.50 / 1,000 products.
+- **DTC Assortment & New-Launch Alerts**: Track specific collections (e.g., `best-sellers`, `new-arrivals`) and detect restocks or price drops in n8n or Make.
+- **Product Feed & Merchandising Analytics**: Build clean vendor, tag, and SKU datasets for competitive benchmarking or BI dashboards without headless browsers.
+- **AI Shopping & Merchandising Agents (Standby MCP)**: Connect Claude, Cursor, or e-commerce copilots directly to live Shopify store catalogs via `/mcp`.
+
+---
+
 ## 1. Input Configuration
 
 Click **Start** right away using the pre-filled store (`https://www.allbirds.com`), or pass any list of Shopify store domains or `/collections/<handle>` URLs:

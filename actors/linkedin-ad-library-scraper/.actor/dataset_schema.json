@@ -1,105 +1,125 @@
 {
+  "$schema": "https://apify.com/schemas/v1/dataset.ide.json",
   "actorSpecification": 1,
+  "title": "LinkedIn Ad Library Creatives Dataset",
+  "description": "Structured B2B competitor ad creatives, copy, formats, landing URLs, and disclosures from LinkedIn Ad Library.",
   "fields": {
     "type": "object",
     "properties": {
       "adId": {
         "type": "string",
-        "title": "Ad ID"
+        "title": "Ad ID",
+        "description": "Unique LinkedIn Ad Library numeric creative identifier."
       },
       "query": {
         "type": "string",
-        "title": "Query"
+        "title": "Query",
+        "description": "Input keyword or advertiser query that produced this record."
       },
       "queryType": {
         "type": "string",
-        "title": "Query Type"
+        "title": "Query Type",
+        "description": "Whether the LinkedIn query targeted an advertiser name or ad copy keyword."
       },
       "advertiserName": {
         "type": "string",
-        "title": "Advertiser"
+        "title": "Advertiser",
+        "description": "Verified legal or brand name of the advertiser."
       },
       "promotedBy": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Promoted By"
+        "title": "Promoted By",
+        "description": "Entity shown in LinkedIn \"Promoted by\" disclosure."
       },
       "paidForBy": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Paid For By"
+        "title": "Paid For By",
+        "description": "Paying organization disclosed on the LinkedIn ad detail page."
       },
       "adFormat": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Format"
+        "title": "Format",
+        "description": "Detected LinkedIn creative format (Single Image Ad, Video Ad, Carousel Ad, Document Ad, etc.)."
       },
       "adCopy": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Ad Copy"
+        "title": "Ad Copy",
+        "description": "Primary sponsored post copy text."
       },
       "headline": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Headline"
+        "title": "Headline",
+        "description": "Clean article or ad headline with redundant publisher suffix removed."
       },
       "ctaText": {
         "type": [
           "string",
           "null"
         ],
-        "title": "CTA"
+        "title": "CTA",
+        "description": "Call-to-action button label on the ad creative."
       },
       "landingUrl": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Landing URL"
+        "title": "Landing URL",
+        "description": "Unwrapped external destination landing URL."
       },
       "previewImageUrl": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Preview Image"
+        "title": "Preview Image",
+        "description": "Direct URL to the ad creative preview thumbnail or image."
       },
       "detailUrl": {
         "type": "string",
-        "title": "Detail URL"
+        "title": "Detail URL",
+        "description": "Canonical LinkedIn Ad Library detail page URL."
       },
       "advertiserUrl": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Advertiser LinkedIn URL"
+        "title": "Advertiser LinkedIn URL",
+        "description": "Canonical LinkedIn company or profile URL of the advertiser."
       },
       "impressionsRange": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Impressions Range"
+        "title": "Impressions Range",
+        "description": "Impressions bracket disclosed on EU/detail ad pages, when available."
       },
       "enriched": {
         "type": "boolean",
-        "title": "Detail Enriched"
+        "title": "Detail Enriched",
+        "description": "Boolean flag indicating whether the ad detail page was fetched for extra disclosures."
       },
       "scrapedAt": {
         "type": "string",
-        "title": "Scraped At"
+        "title": "Scraped At",
+        "description": "ISO-8601 UTC timestamp when this record was scraped."
       }
     }
   },

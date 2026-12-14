@@ -1,95 +1,114 @@
 {
+  "$schema": "https://apify.com/schemas/v1/dataset.ide.json",
   "actorSpecification": 1,
+  "title": "LLM-Ready Website Markdown Dataset",
+  "description": "Boilerplate-free Markdown documents with headings, metadata, links, and token counts for RAG pipelines.",
   "fields": {
     "type": "object",
     "properties": {
       "url": {
         "type": "string",
-        "title": "URL"
+        "title": "URL",
+        "description": "Final resolved canonical URL of the extracted page, channel, or video."
       },
       "canonicalUrl": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Canonical URL"
+        "title": "Canonical URL",
+        "description": "Canonical link URL declared by the page <link rel=\"canonical\"> tag."
       },
       "domain": {
         "type": "string",
-        "title": "Domain"
+        "title": "Domain",
+        "description": "Normalized ASCII/punycode domain name."
       },
       "title": {
         "type": "string",
-        "title": "Title"
+        "title": "Title",
+        "description": "Primary headline, title, or display heading of the extracted record."
       },
       "metaDescription": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Description"
+        "title": "Description",
+        "description": "Page meta or OpenGraph description summary."
       },
       "author": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Author"
+        "title": "Author",
+        "description": "Display name of the reviewer, author, or content creator."
       },
       "publishedAt": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Published"
+        "title": "Published",
+        "description": "ISO-8601 UTC publication timestamp."
       },
       "language": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Lang"
+        "title": "Lang",
+        "description": "BCP-47 or ISO language code of the queried edition or detected page."
       },
       "wordCount": {
         "type": "integer",
-        "title": "Words"
+        "title": "Words",
+        "description": "Multilingual word count (Latin words + CJK characters) of the extracted text."
       },
       "estimatedTokens": {
         "type": "integer",
-        "title": "Est. Tokens"
+        "title": "Est. Tokens",
+        "description": "Approximate LLM token count (calibrated for both Latin and CJK text)."
       },
       "headings": {
         "type": "array",
         "items": {
           "type": "string"
         },
-        "title": "Headings"
+        "title": "Headings",
+        "description": "Ordered list of H1–H6 headings extracted from the main content."
       },
       "markdown": {
         "type": "string",
-        "title": "Markdown"
+        "title": "Markdown",
+        "description": "Clean, boilerplate-free Markdown document ready for LLM/RAG ingestion."
       },
       "ogImage": {
         "type": [
           "string",
           "null"
         ],
-        "title": "OpenGraph Image"
+        "title": "OpenGraph Image",
+        "description": "OpenGraph preview image URL declared by the page."
       },
       "links": {
         "type": "array",
         "items": {
           "type": "string"
         },
-        "title": "Extracted Links"
+        "title": "Extracted Links",
+        "description": "Deduplicated HTTP(S) links discovered in primary content and page body."
       },
       "httpStatus": {
         "type": "integer",
-        "title": "HTTP Status"
+        "title": "HTTP Status",
+        "description": "HTTP status code returned by the final resolved URL."
       },
       "scrapedAt": {
         "type": "string",
-        "title": "Scraped At"
+        "title": "Scraped At",
+        "description": "ISO-8601 UTC timestamp when this record was scraped."
       }
     }
   },

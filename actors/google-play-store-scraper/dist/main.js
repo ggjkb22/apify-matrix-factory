@@ -35,7 +35,7 @@ function runBaselineSanityCheck(item, requiredFields) {
     return { valid: false, reason: "Payload object has zero keys" };
   }
   const statusCandidate = record.statusCode ?? record.httpStatus ?? record.status;
-  if (typeof statusCandidate === "number" && statusCandidate >= 400 && statusCandidate <= 599) {
+  if (typeof statusCandidate === "number" && (statusCandidate >= 400 && statusCandidate <= 599 || statusCandidate === 999)) {
     return { valid: false, reason: `Upstream returned error HTTP status ${statusCandidate}` };
   }
   if (record.isBlocked === true || record.isError === true) {
@@ -254,6 +254,85 @@ var BillingGuard = class {
       }
     }
     return cap;
+  }
+  /**
+   * Estimates how many times a multi-event bundle can be charged within the remaining budget,
+   * optionally after reserving one-time events (such as channel or app metadata lookups).
+   */
+  estimateMaxAffordableBundle(bundleEvents, options) {
+    const entries = Object.entries(bundleEvents).filter(([, count]) => Number.isFinite(count) && count > 0);
+    if (entries.length === 0) return 0;
+    const datasetItemsPerBundle = options?.datasetItemsPerBundle ?? 1;
+    const reserveDatasetItems = Math.max(0, Math.floor(options?.reserveDatasetItems ?? 0));
+    const reserveEvents = options?.reserveEvents ?? {};
+    if (datasetItemsPerBundle > 0 && this.budgetExhausted) return 0;
+    let bundlePriceUsd = 0;
+    for (const [name, count] of entries) {
+      if (!Object.hasOwn(this.events, name) || this.exhaustedEvents.has(name)) {
+        return 0;
+      }
+      bundlePriceUsd += this.events[name].priceUsd * count;
+    }
+    let reservePriceUsd = 0;
+    for (const [name, count] of Object.entries(reserveEvents)) {
+      if (!Number.isFinite(count) || count <= 0) continue;
+      if (!Object.hasOwn(this.events, name) || this.exhaustedEvents.has(name)) {
+        return 0;
+      }
+      reservePriceUsd += this.events[name].priceUsd * count;
+    }
+    let cap = Infinity;
+    if (datasetItemsPerBundle > 0 && this.maxPaidDatasetItems !== void 0) {
+      const remainingItems = Math.max(
+        0,
+        Math.floor(this.maxPaidDatasetItems) - this.totalDatasetItemsCharged - reserveDatasetItems
+      );
+      cap = Math.min(cap, Math.floor(remainingItems / datasetItemsPerBundle));
+    }
+    if (this.maxTotalChargeUsd !== void 0) {
+      const capNano = toSafeNanoUsd(this.maxTotalChargeUsd);
+      const spentNano = this.getSpentNanoUsd();
+      const reserveNano = toSafeNanoUsd(reservePriceUsd);
+      const bundleNano = toSafeNanoUsd(bundlePriceUsd);
+      if (capNano !== void 0 && spentNano !== void 0 && reserveNano !== void 0 && bundleNano !== void 0 && (bundlePriceUsd === 0 || bundleNano > 0)) {
+        const remainingNano = capNano - spentNano - reserveNano;
+        if (remainingNano < 0) return 0;
+        if (bundleNano > 0) {
+          cap = Math.min(cap, Math.floor(remainingNano / bundleNano));
+        } else if (capNano === 0) {
+          return 0;
+        }
+      } else {
+        const remaining = this.maxTotalChargeUsd - this.getExactGrossRevenueUsd() - reservePriceUsd;
+        const scaleEps = Math.max(Number.EPSILON, Math.abs(this.maxTotalChargeUsd) * Number.EPSILON * 4);
+        if (remaining < -scaleEps) return 0;
+        if (bundlePriceUsd > 0) {
+          cap = Math.min(cap, Math.max(0, Math.floor((remaining + scaleEps) / bundlePriceUsd)));
+        } else if (this.maxTotalChargeUsd === 0) {
+          return 0;
+        }
+      }
+    }
+    if (!this.simulationMode && !this.chargeAdapter) {
+      const manager = Actor.getChargingManager();
+      if (!manager.isMultiTenant) {
+        let minEstimatedRemainingUsd = Infinity;
+        for (const [name, count] of entries) {
+          const eventLimit = Math.max(0, manager.calculateMaxEventChargeCountWithinLimit(name));
+          const reservedForEvent = Math.max(0, reserveEvents[name] ?? 0);
+          cap = Math.min(cap, Math.floor(Math.max(0, eventLimit - reservedForEvent) / count));
+          const price = this.events[name].priceUsd;
+          if (price > 0 && Number.isFinite(eventLimit)) {
+            minEstimatedRemainingUsd = Math.min(minEstimatedRemainingUsd, (eventLimit + 1) * price);
+          }
+        }
+        if (Number.isFinite(minEstimatedRemainingUsd) && this.maxTotalChargeUsd === void 0 && bundlePriceUsd > 0) {
+          const remAfterReserve = Math.max(0, minEstimatedRemainingUsd - reservePriceUsd);
+          cap = Math.min(cap, Math.floor(remAfterReserve / bundlePriceUsd));
+        }
+      }
+    }
+    return Math.max(0, cap);
   }
   getGrossRevenueUsd() {
     return Math.round(this.getExactGrossRevenueUsd() * 1e6) / 1e6;
@@ -584,7 +663,12 @@ async function pinPublicTarget(origin, localProxyUrl, cache) {
   if (family) {
     addresses = [{ address: host, family }];
   } else if (resolverUrl && localProxyUrl) {
-    const resolver = new URL(resolverUrl);
+    let resolver;
+    try {
+      resolver = new URL(resolverUrl);
+    } catch {
+      throw new Error("[TargetGuard] Invalid ACTOR_PUBLIC_DNS_RESOLVER_URL");
+    }
     if (resolver.protocol !== "https:") throw new Error("[TargetGuard] Public DNS resolver must use HTTPS");
     addresses = await resolvePublicDns(name, localProxyUrl, resolver, cache);
   } else {
@@ -635,7 +719,7 @@ var BROWSER_PROFILES = [
   }
 ];
 var RETRIABLE_STATUS_CODES = /* @__PURE__ */ new Set([408, 425, 429, 500, 502, 503, 504]);
-var BLOCK_ESCALATION_CODES = /* @__PURE__ */ new Set([403, 429]);
+var BLOCK_ESCALATION_CODES = /* @__PURE__ */ new Set([403, 429, 999]);
 var AsyncSemaphore = class {
   constructor(maxConcurrency) {
     this.maxConcurrency = maxConcurrency;
@@ -740,6 +824,7 @@ var HttpEngine = class {
   defaultProxyTier;
   escalateToDatacenterOnBlock;
   proxyConfigInput;
+  customProxyUrls;
   customDatacenterResolver;
   semaphore;
   publicDnsCache = /* @__PURE__ */ new Map();
@@ -764,11 +849,12 @@ var HttpEngine = class {
     this.rejectMediaStreams = options.rejectMediaStreams ?? true;
     this.escalateToDatacenterOnBlock = options.escalateToDatacenterOnBlock ?? true;
     this.proxyConfigInput = options.proxyConfiguration;
+    this.customProxyUrls = options.proxyConfiguration?.proxyUrls?.map((u) => u.trim()).filter(Boolean) ?? [];
     this.customDatacenterResolver = options.datacenterProxyUrlResolver;
     this.semaphore = new AsyncSemaphore(this.maxConcurrency);
     if (options.defaultProxyTier) {
       this.defaultProxyTier = options.defaultProxyTier;
-    } else if (options.proxyConfiguration?.proxyUrls?.length || options.proxyConfiguration?.apifyProxyGroups?.some((g) => /residential/i.test(g))) {
+    } else if (this.customProxyUrls.length > 0 || options.proxyConfiguration?.apifyProxyGroups?.some((g) => /residential/i.test(g))) {
       crawleeLog2.warning(
         "[HttpEngine][CostGuard] Residential/custom proxy detected in input ($8+/GB risk). Media streams & oversize responses remain strictly blocked."
       );
@@ -814,9 +900,9 @@ var HttpEngine = class {
     if (tier === "direct") {
       return getEnvProxyUrl(targetUrl);
     }
-    if (tier === "custom" && this.proxyConfigInput?.proxyUrls?.length) {
-      const idx = (Math.max(1, this.totalRequests) - 1) % this.proxyConfigInput.proxyUrls.length;
-      return this.proxyConfigInput.proxyUrls[idx];
+    if (tier === "custom" && this.customProxyUrls.length > 0) {
+      const idx = (Math.max(1, this.totalRequests) - 1) % this.customProxyUrls.length;
+      return this.customProxyUrls[idx];
     }
     if (this.customDatacenterResolver) {
       const resolved = await this.customDatacenterResolver();
@@ -826,12 +912,16 @@ var HttpEngine = class {
       const configuredGroups = this.proxyConfigInput?.apifyProxyGroups?.filter(Boolean);
       const selectedGroups = tier === "custom" ? configuredGroups : configuredGroups?.filter((group) => !/residential/i.test(group));
       const groups = selectedGroups && selectedGroups.length > 0 ? selectedGroups : void 0;
-      const cacheKey = groups ? groups.join(",") : "__AUTO__";
+      const countryCode = this.proxyConfigInput?.apifyProxyCountry?.trim().toUpperCase() || void 0;
+      const cacheKey = `${groups ? groups.join(",") : "__AUTO__"}::${countryCode ?? "__ANY__"}`;
       let pending = this.apifyProxyCache.get(cacheKey);
       if (!pending) {
         pending = (async () => {
           try {
-            const cfg = groups ? await Actor2.createProxyConfiguration({ groups }) : await Actor2.createProxyConfiguration();
+            const proxyOpts = {};
+            if (groups) proxyOpts.groups = groups;
+            if (countryCode) proxyOpts.countryCode = countryCode;
+            const cfg = Object.keys(proxyOpts).length > 0 ? await Actor2.createProxyConfiguration(proxyOpts) : await Actor2.createProxyConfiguration();
             return cfg ?? null;
           } catch (err) {
             crawleeLog2.warning(
@@ -1257,7 +1347,8 @@ function buildMcpServerInstance(definition, reqHeaders, toolCapacity, signal, op
             http: httpEngine,
             billing,
             log,
-            requestHeaders: reqHeaders
+            requestHeaders: reqHeaders,
+            isAborting: () => signal.aborted || billing.isBudgetExhausted()
           });
           const billableItems = [];
           let partial = false;
@@ -1385,7 +1476,16 @@ async function startStandbyServer(definition, options = {}) {
         } catch {
           normalizedOrigin = void 0;
         }
-        const sameOrigin = normalizedOrigin === `http://${authority}` || cloud && normalizedOrigin === `https://${authority}`;
+        let sameOrigin = false;
+        if (authority && normalizedOrigin) {
+          try {
+            const httpOrigin = new URL(`http://${authority}`).origin;
+            const httpsOrigin = cloud ? new URL(`https://${authority}`).origin : void 0;
+            sameOrigin = normalizedOrigin === httpOrigin || httpsOrigin !== void 0 && normalizedOrigin === httpsOrigin;
+          } catch {
+            sameOrigin = false;
+          }
+        }
         if (!normalizedOrigin || !sameOrigin && !trustedOrigins.has(normalizedOrigin)) {
           sendJson(res, 403, { error: "Unrecognized Standby origin" });
           return;
@@ -1590,32 +1690,93 @@ async function runDualModeActor(definition) {
       isAborting: () => aborting || billing.isBudgetExhausted()
     });
     const telemetry = billing.printMarginReport();
-    await Actor3.setValue("RUN_SUMMARY", {
-      ...telemetry,
-      ...aborting ? { aborted: true } : {},
-      httpStats: httpEngine.getStats(),
-      ...customSummary ?? {}
-    });
-    await Actor3.exit();
+    await saveRunSummaryBounded(
+      {
+        ...telemetry,
+        ...aborting ? { aborted: true } : {},
+        httpStats: httpEngine.getStats(),
+        ...customSummary ?? {}
+      },
+      log
+    );
+    abortController.abort();
+    await exitActorBounded(0);
   } catch (err) {
     if (aborting) {
       log.warning(`[DualModeRunner] Run aborted cleanly during execution.`);
       if (billing && httpEngine) {
         const telemetry = billing.printMarginReport();
-        await Actor3.setValue("RUN_SUMMARY", {
-          ...telemetry,
-          aborted: true,
-          httpStats: httpEngine.getStats()
-        }).catch(() => void 0);
+        await saveRunSummaryBounded(
+          {
+            ...telemetry,
+            aborted: true,
+            httpStats: httpEngine.getStats()
+          },
+          log
+        );
       }
-      await Actor3.exit();
+      abortController.abort();
+      await exitActorBounded(0);
       return;
     }
     const message = err instanceof Error ? err.message : String(err);
     log.error(`[DualModeRunner] Batch run failed: ${message}`);
-    await Actor3.fail(message);
+    if (billing && httpEngine) {
+      const telemetry = billing.printMarginReport();
+      await saveRunSummaryBounded(
+        {
+          ...telemetry,
+          failed: true,
+          error: message,
+          httpStats: httpEngine.getStats()
+        },
+        log
+      );
+    }
+    abortController.abort();
+    await failActorBounded(message);
   } finally {
     Actor3.off("aborting", onBatchAborting);
+  }
+}
+async function saveRunSummaryBounded(payload, log, timeoutMs = 8e3) {
+  let timer;
+  try {
+    await Promise.race([
+      Actor3.setValue("RUN_SUMMARY", payload),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`RUN_SUMMARY write timed out after ${timeoutMs}ms`)), timeoutMs);
+        timer.unref?.();
+      })
+    ]);
+  } catch (err) {
+    log.warning(
+      `[DualModeRunner] Skipping RUN_SUMMARY persistence: ${err instanceof Error ? err.message : String(err)}`
+    );
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+async function exitActorBounded(exitCode, timeoutMs = 1e4) {
+  const watchdog = Actor3.isAtHome() ? setTimeout(() => {
+    process.exit(exitCode);
+  }, timeoutMs) : void 0;
+  watchdog?.unref?.();
+  try {
+    await Actor3.exit();
+  } finally {
+    if (watchdog) clearTimeout(watchdog);
+  }
+}
+async function failActorBounded(message, timeoutMs = 1e4) {
+  const watchdog = Actor3.isAtHome() ? setTimeout(() => {
+    process.exit(1);
+  }, timeoutMs) : void 0;
+  watchdog?.unref?.();
+  try {
+    await Actor3.fail(message);
+  } finally {
+    if (watchdog) clearTimeout(watchdog);
   }
 }
 
@@ -1727,11 +1888,29 @@ function analyzeReviewSentiment(text, rating) {
 }
 
 // ../../packages/actor-core/src/types.ts
+import { z } from "zod";
+var ProxyConfigurationSchema = z.object({
+  useApifyProxy: z.boolean().optional(),
+  apifyProxyGroups: z.array(z.string()).optional(),
+  apifyProxyCountry: z.string().trim().regex(/^[a-zA-Z]{2}$/, "Must be a 2-letter ISO country code").transform((s) => s.toUpperCase()).optional(),
+  proxyUrls: z.array(z.string()).optional()
+}).optional();
+function cleanStringList(minItems = 0) {
+  const base = minItems > 0 ? z.array(z.string().min(1)).min(minItems) : z.array(z.string().min(1)).default([]);
+  return z.preprocess(
+    (v) => Array.isArray(v) ? v.map((x) => typeof x === "string" ? x.trim() : x).filter((x) => x !== "") : v,
+    base
+  );
+}
 function defineMcpTool(tool) {
   return tool;
 }
 
 // ../../packages/actor-core/src/index.ts
+function isAbortError(err) {
+  if (!(err instanceof Error)) return false;
+  return err.name === "AbortError" || /\baborted\b/i.test(err.message);
+}
 function withTargetDefaults(input, targetKeys, defaults) {
   if (!input || typeof input !== "object" || Array.isArray(input)) return input;
   const record = input;
@@ -1739,7 +1918,7 @@ function withTargetDefaults(input, targetKeys, defaults) {
 }
 
 // src/actor-definition.ts
-import { z } from "zod";
+import { z as z2 } from "zod";
 
 // src/google-play-client.ts
 var ANDROID_PACKAGE_ID_RE = /^[a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z0-9_]+)+$/;
@@ -1777,27 +1956,93 @@ function decodePlayHtml(raw) {
     return code > 0 && code <= 1114111 && (code < 55296 || code > 57343) ? String.fromCodePoint(code) : "";
   }).replace(/&amp;/g, "&").replace(/\s+/g, " ").trim();
 }
+function normalizePlayCountry(country) {
+  const up = country.trim().toUpperCase();
+  return up === "UK" ? "GB" : up;
+}
 function unixSecondsToIso(sec) {
   const n = Number(sec);
   if (!Number.isFinite(n) || n <= 0) return null;
   const date = new Date(n * 1e3);
   return Number.isFinite(date.getTime()) ? date.toISOString() : null;
 }
-function parseGooglePlayDetailHtml(html, appId, country, language) {
-  const blockMatch = html.match(/AF_initDataCallback\(\{key:\s*['"]ds:5['"][\s\S]*?\}\);\s*(?:<\/script>|$)/);
-  const scope = blockMatch ? blockMatch[0] : html;
-  const m = scope.match(/AF_initDataCallback\(\{key:\s*['"]ds:5['"][\s\S]*?data:([\s\S]*?),\s*sideChannel:/) ?? scope.match(/AF_initDataCallback\(\{key:\s*['"]ds:5['"][\s\S]*?sideChannel:\s*\{[\s\S]*?\},\s*data:([\s\S]*?)\}\);/);
-  if (!m?.[1]) return null;
-  let arr;
-  try {
-    arr = JSON.parse(m[1]);
-  } catch {
+function extractWizDetailNode(html) {
+  const parseBlock = (block) => {
+    const m = block.match(/data:([\s\S]*?),\s*sideChannel:/) ?? block.match(/sideChannel:\s*\{[\s\S]*?\},\s*data:([\s\S]*?)\}\);/);
+    if (!m?.[1]) return null;
+    try {
+      const arr = JSON.parse(m[1]);
+      const candidate = arr?.[1]?.[2];
+      if (Array.isArray(candidate) && typeof candidate?.[0]?.[0] === "string" && candidate[0][0].trim().length > 0) {
+        return candidate;
+      }
+    } catch {
+    }
     return null;
+  };
+  const ds5Match = html.match(/AF_initDataCallback\(\{key:\s*['"]ds:5['"][\s\S]*?\}\);\s*(?:<\/script>|$)/);
+  if (ds5Match) {
+    const direct = parseBlock(ds5Match[0]);
+    if (direct) return direct;
   }
-  const a = arr?.[1]?.[2];
-  if (!Array.isArray(a)) return null;
+  for (const match of html.matchAll(/AF_initDataCallback\(\{[\s\S]*?\}\);\s*(?:<\/script>|$)/g)) {
+    const node = parseBlock(match[0]);
+    if (node && (typeof node?.[68]?.[0] === "string" || typeof node?.[51]?.[0]?.[1] === "number" || typeof node?.[72]?.[0]?.[1] === "string")) {
+      return node;
+    }
+  }
+  return null;
+}
+function parseJsonLdSoftwareApp(html, appId, cc, language) {
+  for (const m of html.matchAll(/<script\b[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)) {
+    const raw = (m[1] ?? "").trim();
+    if (!raw || raw.length > 3e5) continue;
+    try {
+      const parsed = JSON.parse(raw);
+      const nodes = Array.isArray(parsed) ? parsed : [parsed];
+      for (const node of nodes) {
+        if (!/SoftwareApplication/i.test(String(node?.["@type"] ?? ""))) continue;
+        const title = typeof node?.name === "string" ? decodePlayHtml(node.name) : "";
+        if (!title) continue;
+        const rawRating = Number(node?.aggregateRating?.ratingValue);
+        const rating = Number.isFinite(rawRating) && rawRating > 0 ? Math.round(rawRating * 100) / 100 : null;
+        const ratingCount = Math.max(0, Math.trunc(Number(node?.aggregateRating?.ratingCount ?? 0) || 0));
+        const offer = Array.isArray(node?.offers) ? node.offers[0] : node?.offers;
+        const priceNum = offer?.price !== void 0 ? Number(offer.price) : NaN;
+        const priceText = Number.isFinite(priceNum) ? priceNum === 0 ? "Free" : `${offer?.priceCurrency ?? ""} ${priceNum}`.trim() : null;
+        return {
+          recordType: "app",
+          appId,
+          title,
+          developer: typeof node?.author?.name === "string" ? decodePlayHtml(node.author.name) : "",
+          genre: typeof node?.applicationCategory === "string" ? decodePlayHtml(node.applicationCategory) : "",
+          rating,
+          ratingCount,
+          reviewCount: 0,
+          installs: null,
+          priceText,
+          updatedAt: null,
+          iconUrl: typeof node?.image === "string" ? node.image : null,
+          description: typeof node?.description === "string" ? decodePlayHtml(node.description).slice(0, 1500) : "",
+          playStoreUrl: `https://play.google.com/store/apps/details?id=${encodeURIComponent(appId)}&hl=${encodeURIComponent(language)}&gl=${encodeURIComponent(cc)}`,
+          country: cc,
+          language,
+          scrapedAt: (/* @__PURE__ */ new Date()).toISOString()
+        };
+      }
+    } catch {
+    }
+  }
+  return null;
+}
+function parseGooglePlayDetailHtml(html, appId, country, language) {
+  const cc = normalizePlayCountry(country);
+  const a = extractWizDetailNode(html);
+  if (!a) {
+    return parseJsonLdSoftwareApp(html, appId, cc, language);
+  }
   const title = typeof a?.[0]?.[0] === "string" ? a[0][0].trim() : "";
-  if (!title) return null;
+  if (!title) return parseJsonLdSoftwareApp(html, appId, cc, language);
   const rawScore = Number(a?.[51]?.[0]?.[1]);
   const rating = Number.isFinite(rawScore) && rawScore > 0 ? Math.round(rawScore * 100) / 100 : null;
   const ratingCount = Math.max(0, Math.trunc(Number(a?.[51]?.[2]?.[1] ?? 0) || 0));
@@ -1824,8 +2069,8 @@ function parseGooglePlayDetailHtml(html, appId, country, language) {
     updatedAt,
     iconUrl,
     description,
-    playStoreUrl: `https://play.google.com/store/apps/details?id=${encodeURIComponent(appId)}&hl=${encodeURIComponent(language)}&gl=${encodeURIComponent(country.toUpperCase())}`,
-    country: country.toUpperCase(),
+    playStoreUrl: `https://play.google.com/store/apps/details?id=${encodeURIComponent(appId)}&hl=${encodeURIComponent(language)}&gl=${encodeURIComponent(cc)}`,
+    country: cc,
     language,
     scrapedAt: (/* @__PURE__ */ new Date()).toISOString()
   };
@@ -1873,7 +2118,7 @@ function parseGooglePlayReviewsBatchResponse(rawText, appId, country, language) 
           developerReplyText,
           developerReplyAt,
           updatedAt,
-          country: country.toUpperCase(),
+          country: normalizePlayCountry(country),
           language,
           scrapedAt: nowIso
         });
@@ -1885,29 +2130,31 @@ function parseGooglePlayReviewsBatchResponse(rawText, appId, country, language) 
   return { reviews: [], nextToken: null };
 }
 async function fetchGooglePlayAppDetails(http2, params) {
+  const cc = normalizePlayCountry(params.country);
   const res = await http2.request({
     url: "https://play.google.com/store/apps/details",
     searchParams: {
       id: params.appId,
       hl: params.language,
-      gl: params.country.toUpperCase()
+      gl: cc
     },
     http2: false,
     maxRetries: 2
   });
   if (res.statusCode !== 200 || !res.text) return null;
-  return parseGooglePlayDetailHtml(res.text, params.appId, params.country, params.language);
+  return parseGooglePlayDetailHtml(res.text, params.appId, cc, params.language);
 }
 async function searchGooglePlayAppIds(http2, params) {
   const cleanTerm = params.term.trim();
   if (!cleanTerm || params.limit <= 0) return [];
+  const cc = normalizePlayCountry(params.country);
   const res = await http2.request({
     url: "https://play.google.com/store/search",
     searchParams: {
       q: cleanTerm,
       c: "apps",
       hl: params.language,
-      gl: params.country.toUpperCase()
+      gl: cc
     },
     http2: false,
     maxRetries: 2
@@ -1940,13 +2187,14 @@ async function fetchGooglePlayReviews(http2, params) {
       [params.appId, 7]
     ]);
     const fReq = JSON.stringify([[["oCPfdb", rpcPayload, null, "generic"]]]);
+    const cc = normalizePlayCountry(params.country);
     const res = await http2.request({
       url: "https://play.google.com/_/PlayStoreUi/data/batchexecute",
       method: "POST",
       searchParams: {
         rpcids: "oCPfdb",
         hl: params.language,
-        gl: params.country.toUpperCase()
+        gl: cc
       },
       form: { "f.req": fReq },
       http2: false,
@@ -1956,7 +2204,7 @@ async function fetchGooglePlayReviews(http2, params) {
     const parsed = parseGooglePlayReviewsBatchResponse(
       res.text,
       params.appId,
-      params.country,
+      cc,
       params.language
     );
     if (parsed.reviews.length === 0) break;
@@ -1980,26 +2228,22 @@ async function fetchGooglePlayReviews(http2, params) {
 }
 
 // src/actor-definition.ts
-var inputFields = z.object({
-  appIdsOrUrls: z.array(z.string().min(1)).default([]).describe("Google Play URLs or Android package IDs (e.g., com.instagram.android)"),
-  searchTerms: z.array(z.string().min(1)).default([]).describe("Optional Play Store ASO search keywords"),
-  country: z.string().trim().regex(/^[a-zA-Z]{2}$/, "Must be a 2-letter ISO country code").default("US"),
-  language: z.string().trim().min(2).max(10).default("en"),
-  includeReviews: z.boolean().default(true),
-  maxAppsPerSearch: z.number().int().min(1).max(30).default(8),
-  maxReviewsPerApp: z.number().int().min(1).max(2e3).default(25),
-  reviewSortBy: z.enum(["newest", "relevant"]).default("newest"),
-  minRating: z.number().int().min(1).max(5).optional(),
-  maxRating: z.number().int().min(1).max(5).optional(),
-  onlyWithPainPoints: z.boolean().default(false),
-  maxTotalChargeUsd: z.number().positive().optional(),
-  proxyConfiguration: z.object({
-    useApifyProxy: z.boolean().optional(),
-    apifyProxyGroups: z.array(z.string()).optional(),
-    proxyUrls: z.array(z.string()).optional()
-  }).optional()
+var inputFields = z2.object({
+  appIdsOrUrls: cleanStringList(0).describe("Google Play URLs or Android package IDs (e.g., com.instagram.android)"),
+  searchTerms: cleanStringList(0).describe("Optional Play Store ASO search keywords"),
+  country: z2.string().trim().regex(/^[a-zA-Z]{2}$/, "Must be a 2-letter ISO country code").default("US"),
+  language: z2.string().trim().min(2).max(10).default("en"),
+  includeReviews: z2.boolean().default(true),
+  maxAppsPerSearch: z2.number().int().min(1).max(30).default(8),
+  maxReviewsPerApp: z2.number().int().min(1).max(2e3).default(25),
+  reviewSortBy: z2.enum(["newest", "relevant"]).default("newest"),
+  minRating: z2.number().int().min(1).max(5).optional(),
+  maxRating: z2.number().int().min(1).max(5).optional(),
+  onlyWithPainPoints: z2.boolean().default(false),
+  maxTotalChargeUsd: z2.number().positive().optional(),
+  proxyConfiguration: ProxyConfigurationSchema
 });
-var GooglePlayInputSchema = z.preprocess(
+var GooglePlayInputSchema = z2.preprocess(
   (input) => withTargetDefaults(input, ["appIdsOrUrls", "searchTerms"], {
     appIdsOrUrls: ["https://play.google.com/store/apps/details?id=com.instagram.android"]
   }),
@@ -2010,7 +2254,7 @@ var GooglePlayInputSchema = z.preprocess(
 );
 var googlePlayActorDefinition = {
   name: "google-play-store-scraper",
-  version: "1.1.0",
+  version: "1.0.0",
   description: "Extract Google Play Android app metadata, ratings, install counts, ASO search rankings, and paginated 1\u20135 star customer reviews via pure HTTP + Standby MCP.",
   inputSchema: GooglePlayInputSchema,
   events: {
@@ -2041,10 +2285,16 @@ var googlePlayActorDefinition = {
   runBatch: async ({ input, http: http2, billing, log, isAborting }) => {
     let appsEmitted = 0;
     let reviewsEmitted = 0;
+    let attemptedTargets = 0;
+    let succeededTargets = 0;
+    let failedTargets = 0;
+    let lastError;
     const directIds = /* @__PURE__ */ new Set();
     const emittedApps = /* @__PURE__ */ new Set();
     for (const rawTarget of input.appIdsOrUrls) {
-      if (isAborting() || billing.isBudgetExhausted()) break;
+      if (isAborting() || billing.estimateMaxAffordableItems("app-scraped") <= 0 && (!input.includeReviews || billing.estimateMaxAffordableItems("review-scraped") <= 0)) {
+        break;
+      }
       const appId = extractGooglePlayAppId(rawTarget);
       if (!appId) {
         log.warning(`[GooglePlay] Invalid package ID/URL "${rawTarget}" \u2014 skipped ($0.00).`);
@@ -2052,83 +2302,112 @@ var googlePlayActorDefinition = {
       }
       if (directIds.has(appId)) continue;
       directIds.add(appId);
-      if (billing.estimateMaxAffordableItems("app-scraped") > 0) {
-        const appMeta = await fetchGooglePlayAppDetails(http2, {
-          appId,
-          country: input.country,
-          language: input.language
-        });
-        if (appMeta) {
-          const { pushed } = await billing.chargeAndPush(appMeta, { eventName: "app-scraped" });
-          if (pushed) {
-            emittedApps.add(appId);
-            appsEmitted += 1;
+      attemptedTargets += 1;
+      try {
+        if (billing.estimateMaxAffordableItems("app-scraped") > 0) {
+          const appMeta = await fetchGooglePlayAppDetails(http2, {
+            appId,
+            country: input.country,
+            language: input.language
+          });
+          if (appMeta) {
+            const { pushed } = await billing.chargeAndPush(appMeta, { eventName: "app-scraped" });
+            if (pushed) {
+              emittedApps.add(appId);
+              appsEmitted += 1;
+            }
           }
         }
-      }
-      if (input.includeReviews && !isAborting() && !billing.isBudgetExhausted()) {
-        const effectiveMaxReviews = Math.min(
-          input.maxReviewsPerApp,
-          billing.estimateMaxAffordableItems("review-scraped")
+        if (input.includeReviews && !isAborting() && billing.estimateMaxAffordableItems("review-scraped") > 0) {
+          const effectiveMaxReviews = Math.min(
+            input.maxReviewsPerApp,
+            billing.estimateMaxAffordableItems("review-scraped")
+          );
+          if (effectiveMaxReviews > 0) {
+            const reviews = await fetchGooglePlayReviews(http2, {
+              appId,
+              country: input.country,
+              language: input.language,
+              maxReviews: effectiveMaxReviews,
+              sortBy: input.reviewSortBy,
+              minRating: input.minRating,
+              maxRating: input.maxRating,
+              onlyWithPainPoints: input.onlyWithPainPoints,
+              shouldStop: () => isAborting() || billing.estimateMaxAffordableItems("review-scraped") <= 0
+            });
+            let appReviewsPushed = 0;
+            for (const rev of reviews) {
+              if (isAborting() || billing.estimateMaxAffordableItems("review-scraped") <= 0) break;
+              const { pushed } = await billing.chargeAndPush(rev, { eventName: "review-scraped" });
+              if (pushed) {
+                appReviewsPushed += 1;
+                reviewsEmitted += 1;
+              }
+            }
+            log.info(`[GooglePlay] App ${appId} (${input.country.toUpperCase()}): pushed ${appReviewsPushed} reviews.`);
+          }
+        }
+        succeededTargets += 1;
+      } catch (err) {
+        if (isAbortError(err)) throw err;
+        failedTargets += 1;
+        lastError = err;
+        log.warning(
+          `[GooglePlay] App ${appId} failed: ${err instanceof Error ? err.message : String(err)} \u2014 continuing ($0.00 charged).`
         );
-        if (effectiveMaxReviews <= 0) continue;
-        const reviews = await fetchGooglePlayReviews(http2, {
-          appId,
-          country: input.country,
-          language: input.language,
-          maxReviews: effectiveMaxReviews,
-          sortBy: input.reviewSortBy,
-          minRating: input.minRating,
-          maxRating: input.maxRating,
-          onlyWithPainPoints: input.onlyWithPainPoints,
-          shouldStop: () => isAborting() || billing.isBudgetExhausted()
-        });
-        let appReviewsPushed = 0;
-        for (const rev of reviews) {
-          if (isAborting() || billing.isBudgetExhausted()) break;
-          const { pushed } = await billing.chargeAndPush(rev, { eventName: "review-scraped" });
-          if (pushed) {
-            appReviewsPushed += 1;
-            reviewsEmitted += 1;
-          }
-        }
-        log.info(`[GooglePlay] App ${appId} (${input.country.toUpperCase()}): pushed ${appReviewsPushed} reviews.`);
       }
     }
     const seenTerms = /* @__PURE__ */ new Set();
     for (const rawTerm of input.searchTerms) {
-      if (isAborting() || billing.isBudgetExhausted()) break;
+      if (isAborting() || billing.estimateMaxAffordableItems("app-scraped") <= 0) break;
       const term = rawTerm.trim().replace(/\s+/g, " ");
       const lowerTerm = term.toLowerCase();
       if (!term || seenTerms.has(lowerTerm)) continue;
       seenTerms.add(lowerTerm);
+      attemptedTargets += 1;
       const affordableApps = billing.estimateMaxAffordableItems("app-scraped");
       if (affordableApps <= 0) break;
-      const ids = await searchGooglePlayAppIds(http2, {
-        term,
-        country: input.country,
-        language: input.language,
-        limit: input.maxAppsPerSearch
-      });
-      for (const appId of ids) {
-        if (isAborting() || billing.isBudgetExhausted()) break;
-        if (emittedApps.has(appId)) continue;
-        if (billing.estimateMaxAffordableItems("app-scraped") <= 0) break;
-        const appMeta = await fetchGooglePlayAppDetails(http2, {
-          appId,
+      try {
+        const ids = await searchGooglePlayAppIds(http2, {
+          term,
           country: input.country,
-          language: input.language
+          language: input.language,
+          limit: Math.min(50, Math.min(input.maxAppsPerSearch, affordableApps) + emittedApps.size)
         });
-        if (appMeta) {
-          const { pushed } = await billing.chargeAndPush(appMeta, { eventName: "app-scraped" });
-          if (pushed) {
-            emittedApps.add(appId);
-            appsEmitted += 1;
+        let pushedForTerm = 0;
+        for (const appId of ids) {
+          if (isAborting() || pushedForTerm >= input.maxAppsPerSearch || billing.estimateMaxAffordableItems("app-scraped") <= 0) {
+            break;
+          }
+          if (emittedApps.has(appId)) continue;
+          const appMeta = await fetchGooglePlayAppDetails(http2, {
+            appId,
+            country: input.country,
+            language: input.language
+          });
+          if (appMeta) {
+            const { pushed } = await billing.chargeAndPush(appMeta, { eventName: "app-scraped" });
+            if (pushed) {
+              emittedApps.add(appId);
+              appsEmitted += 1;
+              pushedForTerm += 1;
+            }
           }
         }
+        succeededTargets += 1;
+      } catch (err) {
+        if (isAbortError(err)) throw err;
+        failedTargets += 1;
+        lastError = err;
+        log.warning(
+          `[GooglePlay] Search "${term}" failed: ${err instanceof Error ? err.message : String(err)} \u2014 continuing ($0.00 charged).`
+        );
       }
     }
-    return { appsEmitted, reviewsEmitted };
+    if (attemptedTargets > 0 && succeededTargets === 0 && appsEmitted === 0 && reviewsEmitted === 0 && lastError) {
+      throw lastError;
+    }
+    return { appsEmitted, reviewsEmitted, failedTargets };
   },
   mcpTools: [
     defineMcpTool({
@@ -2136,27 +2415,30 @@ var googlePlayActorDefinition = {
       name: "scrape_google_play_and_reviews",
       description: "Fetch Android app details and paginated customer reviews (optionally filtered to 1\u20133 star complaints) from Google Play Store by package ID, URL, or search keyword.",
       inputShape: {
-        queryOrAppId: z.string().trim().min(1).describe('Google Play URL, Android package ID (e.g. "com.instagram.android"), or search keyword'),
-        country: z.string().trim().regex(/^[a-zA-Z]{2}$/, "Must be a 2-letter ISO country code").default("US"),
-        language: z.string().trim().min(2).max(10).default("en"),
-        maxResults: z.number().int().min(1).max(100).default(15),
-        minRating: z.number().int().min(1).max(5).optional(),
-        maxRating: z.number().int().min(1).max(5).optional(),
-        onlyWithPainPoints: z.boolean().default(false),
-        reviewSortBy: z.enum(["newest", "relevant"]).default("newest"),
-        includeAppMetadata: z.boolean().default(false)
+        queryOrAppId: z2.string().trim().min(1).describe('Google Play URL, Android package ID (e.g. "com.instagram.android"), or search keyword'),
+        country: z2.string().trim().regex(/^[a-zA-Z]{2}$/, "Must be a 2-letter ISO country code").default("US"),
+        language: z2.string().trim().min(2).max(10).default("en"),
+        maxResults: z2.number().int().min(1).max(100).default(15),
+        minRating: z2.number().int().min(1).max(5).optional(),
+        maxRating: z2.number().int().min(1).max(5).optional(),
+        onlyWithPainPoints: z2.boolean().default(false),
+        reviewSortBy: z2.enum(["newest", "relevant"]).default("newest"),
+        includeAppMetadata: z2.boolean().default(false)
       },
-      handler: async ({ args, http: http2, billing }) => {
+      handler: async ({ args, http: http2, billing, isAborting }) => {
         if (args.minRating !== void 0 && args.maxRating !== void 0 && args.minRating > args.maxRating) {
           throw new Error("maxRating must be at least minRating");
         }
         const appId = extractGooglePlayAppId(args.queryOrAppId);
         if (appId) {
           const wantAppMeta = args.includeAppMetadata && billing.estimateMaxAffordableItems("app-scraped") > 0;
-          const effectiveMaxReviews = Math.min(
+          const effectiveMaxReviews = wantAppMeta ? Math.min(
             args.maxResults,
-            billing.estimateMaxAffordableItems("review-scraped")
-          );
+            billing.estimateMaxAffordableBundle(
+              { "review-scraped": 1 },
+              { datasetItemsPerBundle: 1, reserveEvents: { "app-scraped": 1 }, reserveDatasetItems: 1 }
+            )
+          ) : Math.min(args.maxResults, billing.estimateMaxAffordableItems("review-scraped"));
           const [appMeta, reviews] = await Promise.all([
             wantAppMeta ? fetchGooglePlayAppDetails(http2, {
               appId,
@@ -2172,7 +2454,7 @@ var googlePlayActorDefinition = {
               maxRating: args.maxRating,
               onlyWithPainPoints: args.onlyWithPainPoints,
               sortBy: args.reviewSortBy,
-              shouldStop: () => billing.isBudgetExhausted()
+              shouldStop: () => Boolean(isAborting?.()) || billing.estimateMaxAffordableItems("review-scraped") <= 0
             }) : Promise.resolve([])
           ]);
           const items = [
@@ -2205,7 +2487,9 @@ var googlePlayActorDefinition = {
         });
         const apps = [];
         for (const id of ids) {
-          if (apps.length >= effectiveAppLimit || billing.isBudgetExhausted()) break;
+          if (isAborting?.() || apps.length >= effectiveAppLimit || billing.estimateMaxAffordableItems("app-scraped") <= 0) {
+            break;
+          }
           const a = await fetchGooglePlayAppDetails(http2, {
             appId: id,
             country: args.country,

@@ -4,6 +4,15 @@ Extract **clean, LLM/RAG-ready full transcripts**, **millisecond-accurate timest
 
 ---
 
+## Why Use YouTube Transcript Extractor & Key Use Cases
+
+- **Ultra-Fast Video Summarization & RAG (<15 KB/Video)**: Extract clean merged `fullText` transcripts and millisecond-level `segments` from YouTube videos and Shorts without downloading video media.
+- **Multilingual Research & Auto-Translation**: Prioritize human-curated subtitles over ASR captions, fall back automatically across languages, or translate tracks on the fly.
+- **Zero-Risk Billing on Unavailable Videos**: Private, deleted, or captionless videos are automatically skipped at $0.00 result cost.
+- **AI Note-Taking & Coding Agents (Standby MCP)**: Let Claude, Cursor, or n8n workflows read and analyze YouTube tutorials, podcasts, and product demos via `/mcp`.
+
+---
+
 ## 1. What Goes In (Input)
 
 Click **Start** right away using the pre-filled YouTube URLs, or paste hundreds of links/IDs:

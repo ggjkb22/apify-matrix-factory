@@ -1,143 +1,168 @@
 {
+  "$schema": "https://apify.com/schemas/v1/dataset.ide.json",
   "actorSpecification": 1,
+  "title": "YouTube Channel Profiles, Videos & Shorts Dataset",
+  "description": "Structured YouTube channel profile stats alongside paginated long-form videos and Shorts records.",
   "fields": {
     "type": "object",
     "properties": {
       "recordType": {
         "type": "string",
-        "title": "Type"
+        "title": "Type",
+        "description": "Discriminator indicating the record schema variant (e.g., app vs review, channel vs video, or video vs comment)."
       },
       "channelId": {
         "type": "string",
-        "title": "Channel ID"
+        "title": "Channel ID",
+        "description": "Unique YouTube UC... channel identifier."
       },
       "channelTitle": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Channel"
+        "title": "Channel",
+        "description": "Official display name of the YouTube channel."
       },
       "handle": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Handle"
+        "title": "Handle",
+        "description": "YouTube @handle associated with the channel, when available."
       },
       "videoId": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Video ID"
+        "title": "Video ID",
+        "description": "11-character YouTube video identifier."
       },
       "title": {
         "type": "string",
-        "title": "Title"
+        "title": "Title",
+        "description": "Primary headline, title, or display heading of the extracted record."
       },
       "isShort": {
         "type": [
           "boolean",
           "null"
         ],
-        "title": "Short?"
+        "title": "Short?",
+        "description": "Whether the item is a vertical YouTube Short."
       },
       "viewsText": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Views"
+        "title": "Views",
+        "description": "Formatted view count string returned by YouTube (e.g., 125K views)."
       },
       "durationText": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Duration"
+        "title": "Duration",
+        "description": "Formatted video length string (e.g., 12:34 or SHORT)."
       },
       "publishedTimeText": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Published"
+        "title": "Published",
+        "description": "Relative publication age text (e.g., 2 weeks ago)."
       },
       "subscriberCountText": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Subscribers"
+        "title": "Subscribers",
+        "description": "Formatted channel subscriber count string."
       },
       "businessEmails": {
         "type": "array",
         "items": {
           "type": "string"
         },
-        "title": "Emails"
+        "title": "Emails",
+        "description": "Public contact email addresses found in the channel description."
       },
       "url": {
         "type": "string",
-        "title": "URL"
+        "title": "URL",
+        "description": "Final resolved canonical URL of the extracted page, channel, or video."
       },
       "description": {
         "type": "string",
-        "title": "Description"
+        "title": "Description",
+        "description": "Cleaned description text extracted from the listing or channel."
       },
       "videoCountText": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Video Count"
+        "title": "Video Count",
+        "description": "Formatted total uploaded video count reported on the channel header."
       },
       "avatarUrl": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Avatar URL"
+        "title": "Avatar URL",
+        "description": "Channel profile avatar image URL."
       },
       "rssUrl": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Channel RSS URL"
+        "title": "Channel RSS URL",
+        "description": "Official YouTube XML Atom feed URL for monitoring new channel uploads."
       },
       "externalLinks": {
         "type": "array",
         "items": {
           "type": "string"
         },
-        "title": "External Links"
+        "title": "External Links",
+        "description": "External URLs found in the channel description."
       },
       "keywords": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Channel Keywords"
+        "title": "Channel Keywords",
+        "description": "Channel metadata keywords string declared by YouTube."
       },
       "viewsCountApprox": {
         "type": [
           "integer",
           "null"
         ],
-        "title": "Approx Views"
+        "title": "Approx Views",
+        "description": "Parsed numeric approximation of the view count."
       },
       "thumbnailUrl": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Thumbnail URL"
+        "title": "Thumbnail URL",
+        "description": "Highest-resolution preview thumbnail URL for the video."
       },
       "scrapedAt": {
         "type": "string",
-        "title": "Scraped At"
+        "title": "Scraped At",
+        "description": "ISO-8601 UTC timestamp when this record was scraped."
       }
     }
   },

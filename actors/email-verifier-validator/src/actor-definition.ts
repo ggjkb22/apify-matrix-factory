@@ -1,5 +1,12 @@
 import { z } from 'zod';
-import { defineMcpTool, withTargetDefaults, type DualModeActorDefinition } from '@factory/actor-core';
+import {
+  cleanStringList,
+  defineMcpTool,
+  isAbortError,
+  ProxyConfigurationSchema,
+  withTargetDefaults,
+  type DualModeActorDefinition,
+} from '@factory/actor-core';
 import {
   DnsLookupError,
   normalizeCandidateEmail,
@@ -10,10 +17,7 @@ import {
 } from './email-verifier-client.js';
 
 const inputFields = z.object({
-  emails: z
-    .array(z.string().min(1))
-    .default([])
-    .describe('List of email addresses to validate'),
+  emails: cleanStringList(0).describe('List of email addresses to validate'),
   bulkEmailsText: z
     .string()
     .optional()
@@ -21,13 +25,7 @@ const inputFields = z.object({
   checkSpfDmarc: z.boolean().default(true),
   onlyDeliverable: z.boolean().default(false),
   maxTotalChargeUsd: z.number().positive().optional(),
-  proxyConfiguration: z
-    .object({
-      useApifyProxy: z.boolean().optional(),
-      apifyProxyGroups: z.array(z.string()).optional(),
-      proxyUrls: z.array(z.string()).optional(),
-    })
-    .optional(),
+  proxyConfiguration: ProxyConfigurationSchema,
 });
 
 export const EmailVerifierInputSchema = z.preprocess(
@@ -77,7 +75,7 @@ export const emailVerifierActorDefinition: DualModeActorDefinition<
     let verifiedCount = 0;
     let validCount = 0;
     let dnsFailures = 0;
-    let attemptedCount = 0;
+    let dnsLookupsAttempted = 0;
 
     // Process in concurrent waves of 6 while deduplicating in-flight DNS per domain
     const waveSize = 6;
@@ -87,7 +85,6 @@ export const emailVerifierActorDefinition: DualModeActorDefinition<
       const step = input.onlyDeliverable ? waveSize : Math.min(waveSize, Math.max(1, affordable));
       const batch = uniqueEmails.slice(i, i + step);
       i += batch.length;
-      attemptedCount += batch.length;
 
       const settled = await Promise.all(
         batch.map(async (email) => {
@@ -99,7 +96,7 @@ export const emailVerifierActorDefinition: DualModeActorDefinition<
             });
             return { ok: true as const, rec };
           } catch (error) {
-            if (!(error instanceof DnsLookupError)) throw error;
+            if (isAbortError(error) || !(error instanceof DnsLookupError)) throw error;
             return { ok: false as const, error };
           }
         }),
@@ -110,9 +107,13 @@ export const emailVerifierActorDefinition: DualModeActorDefinition<
         if (!item.ok) {
           log.warning(item.error.message);
           dnsFailures += 1;
+          dnsLookupsAttempted += 1;
           continue;
         }
         const rec = item.rec;
+        if (rec.isValidSyntax) {
+          dnsLookupsAttempted += 1;
+        }
         if (input.onlyDeliverable && (rec.status === 'invalid' || rec.status === 'disposable')) {
           continue;
         }
@@ -124,7 +125,7 @@ export const emailVerifierActorDefinition: DualModeActorDefinition<
       }
     }
 
-    if (dnsFailures > 0 && attemptedCount > 0 && dnsFailures === attemptedCount) {
+    if (dnsFailures > 0 && dnsLookupsAttempted > 0 && dnsFailures === dnsLookupsAttempted) {
       throw new DnsLookupError('DNS verification unavailable for all requested addresses.');
     }
     log.info(
@@ -154,7 +155,7 @@ export const emailVerifierActorDefinition: DualModeActorDefinition<
         checkSpfDmarc: z.boolean().default(true),
         onlyDeliverable: z.boolean().default(false),
       },
-      handler: async ({ args, http, billing, log }) => {
+      handler: async ({ args, http, billing, log, isAborting }) => {
         const dnsCache = new Map<string, DomainDnsProfile>();
         const inflightDns = new Map<string, Promise<DomainDnsProfile>>();
         const unique = Array.from(
@@ -171,15 +172,15 @@ export const emailVerifierActorDefinition: DualModeActorDefinition<
 
         const items: EmailVerificationRecord[] = [];
         let dnsFailures = 0;
-        let attempted = 0;
+        let dnsLookupsAttempted = 0;
         const waveSize = 6;
 
         for (let i = 0; i < unique.length && items.length < affordable; ) {
+          if (isAborting?.()) break;
           const remainingBudget = affordable - items.length;
           const step = args.onlyDeliverable ? waveSize : Math.min(waveSize, remainingBudget);
           const batch = unique.slice(i, i + step);
           i += batch.length;
-          attempted += batch.length;
 
           const settled = await Promise.all(
             batch.map(async (email) => {
@@ -191,7 +192,7 @@ export const emailVerifierActorDefinition: DualModeActorDefinition<
                 });
                 return { ok: true as const, rec };
               } catch (error) {
-                if (!(error instanceof DnsLookupError)) throw error;
+                if (isAbortError(error) || !(error instanceof DnsLookupError)) throw error;
                 log.warning(error.message);
                 return { ok: false as const, error };
               }
@@ -201,7 +202,11 @@ export const emailVerifierActorDefinition: DualModeActorDefinition<
           for (const s of settled) {
             if (!s.ok) {
               dnsFailures += 1;
+              dnsLookupsAttempted += 1;
               continue;
+            }
+            if (s.rec.isValidSyntax) {
+              dnsLookupsAttempted += 1;
             }
             if (args.onlyDeliverable && (s.rec.status === 'invalid' || s.rec.status === 'disposable')) {
               continue;
@@ -212,7 +217,7 @@ export const emailVerifierActorDefinition: DualModeActorDefinition<
           }
         }
 
-        if (dnsFailures > 0 && attempted > 0 && dnsFailures === attempted) {
+        if (dnsFailures > 0 && dnsLookupsAttempted > 0 && dnsFailures === dnsLookupsAttempted) {
           throw new DnsLookupError('DNS verification unavailable for all requested addresses.');
         }
         const valid = items.filter((i) => i.status === 'valid').length;

@@ -6,6 +6,15 @@ Built for B2B lead enrichment, agency prospecting, CRM enrichment, and AI SDR ag
 
 ---
 
+## Why Use Website Contact & Email Scraper & Key Use Cases
+
+- **B2B Lead List Enrichment at $0.80 / 1,000 Domains**: Paste CSVs or domain lists to extract verified business emails (including Cloudflare-obfuscated and JSON-LD contacts), phone numbers, and contact form URLs.
+- **Technographic Account Qualification**: Fingerprint 33+ technologies (Shopify, HubSpot, Stripe, Next.js, Klaviyo, Intercom, Cloudflare, and more) alongside LinkedIn, X, GitHub, and Discord links.
+- **Outbound Sales Automation**: Plug straight into n8n, Clay, Make, or HubSpot workflows with automatic domain deduplication and zero charges for dead/unreachable sites.
+- **AI Prospecting Copilots (Standby MCP)**: Let Claude or AI SDR agents enrich any company domain in seconds via `/mcp`.
+
+---
+
 ## 1. Input Configuration
 
 Click **Start** right away using the pre-filled domains (`https://apify.com`, `https://www.shopify.com`), or paste thousands of domains directly into `bulkDomainsText`:

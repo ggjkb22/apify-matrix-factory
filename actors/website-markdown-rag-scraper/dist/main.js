@@ -54,7 +54,7 @@ function runBaselineSanityCheck(item, requiredFields) {
     return { valid: false, reason: "Payload object has zero keys" };
   }
   const statusCandidate = record.statusCode ?? record.httpStatus ?? record.status;
-  if (typeof statusCandidate === "number" && statusCandidate >= 400 && statusCandidate <= 599) {
+  if (typeof statusCandidate === "number" && (statusCandidate >= 400 && statusCandidate <= 599 || statusCandidate === 999)) {
     return { valid: false, reason: `Upstream returned error HTTP status ${statusCandidate}` };
   }
   if (record.isBlocked === true || record.isError === true) {
@@ -273,6 +273,85 @@ var BillingGuard = class {
       }
     }
     return cap;
+  }
+  /**
+   * Estimates how many times a multi-event bundle can be charged within the remaining budget,
+   * optionally after reserving one-time events (such as channel or app metadata lookups).
+   */
+  estimateMaxAffordableBundle(bundleEvents, options) {
+    const entries = Object.entries(bundleEvents).filter(([, count]) => Number.isFinite(count) && count > 0);
+    if (entries.length === 0) return 0;
+    const datasetItemsPerBundle = options?.datasetItemsPerBundle ?? 1;
+    const reserveDatasetItems = Math.max(0, Math.floor(options?.reserveDatasetItems ?? 0));
+    const reserveEvents = options?.reserveEvents ?? {};
+    if (datasetItemsPerBundle > 0 && this.budgetExhausted) return 0;
+    let bundlePriceUsd = 0;
+    for (const [name, count] of entries) {
+      if (!Object.hasOwn(this.events, name) || this.exhaustedEvents.has(name)) {
+        return 0;
+      }
+      bundlePriceUsd += this.events[name].priceUsd * count;
+    }
+    let reservePriceUsd = 0;
+    for (const [name, count] of Object.entries(reserveEvents)) {
+      if (!Number.isFinite(count) || count <= 0) continue;
+      if (!Object.hasOwn(this.events, name) || this.exhaustedEvents.has(name)) {
+        return 0;
+      }
+      reservePriceUsd += this.events[name].priceUsd * count;
+    }
+    let cap = Infinity;
+    if (datasetItemsPerBundle > 0 && this.maxPaidDatasetItems !== void 0) {
+      const remainingItems = Math.max(
+        0,
+        Math.floor(this.maxPaidDatasetItems) - this.totalDatasetItemsCharged - reserveDatasetItems
+      );
+      cap = Math.min(cap, Math.floor(remainingItems / datasetItemsPerBundle));
+    }
+    if (this.maxTotalChargeUsd !== void 0) {
+      const capNano = toSafeNanoUsd(this.maxTotalChargeUsd);
+      const spentNano = this.getSpentNanoUsd();
+      const reserveNano = toSafeNanoUsd(reservePriceUsd);
+      const bundleNano = toSafeNanoUsd(bundlePriceUsd);
+      if (capNano !== void 0 && spentNano !== void 0 && reserveNano !== void 0 && bundleNano !== void 0 && (bundlePriceUsd === 0 || bundleNano > 0)) {
+        const remainingNano = capNano - spentNano - reserveNano;
+        if (remainingNano < 0) return 0;
+        if (bundleNano > 0) {
+          cap = Math.min(cap, Math.floor(remainingNano / bundleNano));
+        } else if (capNano === 0) {
+          return 0;
+        }
+      } else {
+        const remaining = this.maxTotalChargeUsd - this.getExactGrossRevenueUsd() - reservePriceUsd;
+        const scaleEps = Math.max(Number.EPSILON, Math.abs(this.maxTotalChargeUsd) * Number.EPSILON * 4);
+        if (remaining < -scaleEps) return 0;
+        if (bundlePriceUsd > 0) {
+          cap = Math.min(cap, Math.max(0, Math.floor((remaining + scaleEps) / bundlePriceUsd)));
+        } else if (this.maxTotalChargeUsd === 0) {
+          return 0;
+        }
+      }
+    }
+    if (!this.simulationMode && !this.chargeAdapter) {
+      const manager = Actor.getChargingManager();
+      if (!manager.isMultiTenant) {
+        let minEstimatedRemainingUsd = Infinity;
+        for (const [name, count] of entries) {
+          const eventLimit = Math.max(0, manager.calculateMaxEventChargeCountWithinLimit(name));
+          const reservedForEvent = Math.max(0, reserveEvents[name] ?? 0);
+          cap = Math.min(cap, Math.floor(Math.max(0, eventLimit - reservedForEvent) / count));
+          const price = this.events[name].priceUsd;
+          if (price > 0 && Number.isFinite(eventLimit)) {
+            minEstimatedRemainingUsd = Math.min(minEstimatedRemainingUsd, (eventLimit + 1) * price);
+          }
+        }
+        if (Number.isFinite(minEstimatedRemainingUsd) && this.maxTotalChargeUsd === void 0 && bundlePriceUsd > 0) {
+          const remAfterReserve = Math.max(0, minEstimatedRemainingUsd - reservePriceUsd);
+          cap = Math.min(cap, Math.floor(remAfterReserve / bundlePriceUsd));
+        }
+      }
+    }
+    return Math.max(0, cap);
   }
   getGrossRevenueUsd() {
     return Math.round(this.getExactGrossRevenueUsd() * 1e6) / 1e6;
@@ -603,7 +682,12 @@ async function pinPublicTarget(origin, localProxyUrl, cache) {
   if (family) {
     addresses = [{ address: host, family }];
   } else if (resolverUrl && localProxyUrl) {
-    const resolver = new URL(resolverUrl);
+    let resolver;
+    try {
+      resolver = new URL(resolverUrl);
+    } catch {
+      throw new Error("[TargetGuard] Invalid ACTOR_PUBLIC_DNS_RESOLVER_URL");
+    }
     if (resolver.protocol !== "https:") throw new Error("[TargetGuard] Public DNS resolver must use HTTPS");
     addresses = await resolvePublicDns(name, localProxyUrl, resolver, cache);
   } else {
@@ -654,7 +738,7 @@ var BROWSER_PROFILES = [
   }
 ];
 var RETRIABLE_STATUS_CODES = /* @__PURE__ */ new Set([408, 425, 429, 500, 502, 503, 504]);
-var BLOCK_ESCALATION_CODES = /* @__PURE__ */ new Set([403, 429]);
+var BLOCK_ESCALATION_CODES = /* @__PURE__ */ new Set([403, 429, 999]);
 var AsyncSemaphore = class {
   constructor(maxConcurrency) {
     this.maxConcurrency = maxConcurrency;
@@ -759,6 +843,7 @@ var HttpEngine = class {
   defaultProxyTier;
   escalateToDatacenterOnBlock;
   proxyConfigInput;
+  customProxyUrls;
   customDatacenterResolver;
   semaphore;
   publicDnsCache = /* @__PURE__ */ new Map();
@@ -783,11 +868,12 @@ var HttpEngine = class {
     this.rejectMediaStreams = options.rejectMediaStreams ?? true;
     this.escalateToDatacenterOnBlock = options.escalateToDatacenterOnBlock ?? true;
     this.proxyConfigInput = options.proxyConfiguration;
+    this.customProxyUrls = options.proxyConfiguration?.proxyUrls?.map((u) => u.trim()).filter(Boolean) ?? [];
     this.customDatacenterResolver = options.datacenterProxyUrlResolver;
     this.semaphore = new AsyncSemaphore(this.maxConcurrency);
     if (options.defaultProxyTier) {
       this.defaultProxyTier = options.defaultProxyTier;
-    } else if (options.proxyConfiguration?.proxyUrls?.length || options.proxyConfiguration?.apifyProxyGroups?.some((g) => /residential/i.test(g))) {
+    } else if (this.customProxyUrls.length > 0 || options.proxyConfiguration?.apifyProxyGroups?.some((g) => /residential/i.test(g))) {
       crawleeLog2.warning(
         "[HttpEngine][CostGuard] Residential/custom proxy detected in input ($8+/GB risk). Media streams & oversize responses remain strictly blocked."
       );
@@ -833,9 +919,9 @@ var HttpEngine = class {
     if (tier === "direct") {
       return getEnvProxyUrl(targetUrl);
     }
-    if (tier === "custom" && this.proxyConfigInput?.proxyUrls?.length) {
-      const idx = (Math.max(1, this.totalRequests) - 1) % this.proxyConfigInput.proxyUrls.length;
-      return this.proxyConfigInput.proxyUrls[idx];
+    if (tier === "custom" && this.customProxyUrls.length > 0) {
+      const idx = (Math.max(1, this.totalRequests) - 1) % this.customProxyUrls.length;
+      return this.customProxyUrls[idx];
     }
     if (this.customDatacenterResolver) {
       const resolved = await this.customDatacenterResolver();
@@ -845,12 +931,16 @@ var HttpEngine = class {
       const configuredGroups = this.proxyConfigInput?.apifyProxyGroups?.filter(Boolean);
       const selectedGroups = tier === "custom" ? configuredGroups : configuredGroups?.filter((group) => !/residential/i.test(group));
       const groups = selectedGroups && selectedGroups.length > 0 ? selectedGroups : void 0;
-      const cacheKey = groups ? groups.join(",") : "__AUTO__";
+      const countryCode = this.proxyConfigInput?.apifyProxyCountry?.trim().toUpperCase() || void 0;
+      const cacheKey = `${groups ? groups.join(",") : "__AUTO__"}::${countryCode ?? "__ANY__"}`;
       let pending = this.apifyProxyCache.get(cacheKey);
       if (!pending) {
         pending = (async () => {
           try {
-            const cfg = groups ? await Actor2.createProxyConfiguration({ groups }) : await Actor2.createProxyConfiguration();
+            const proxyOpts = {};
+            if (groups) proxyOpts.groups = groups;
+            if (countryCode) proxyOpts.countryCode = countryCode;
+            const cfg = Object.keys(proxyOpts).length > 0 ? await Actor2.createProxyConfiguration(proxyOpts) : await Actor2.createProxyConfiguration();
             return cfg ?? null;
           } catch (err) {
             crawleeLog2.warning(
@@ -1276,7 +1366,8 @@ function buildMcpServerInstance(definition, reqHeaders, toolCapacity, signal, op
             http: httpEngine,
             billing,
             log,
-            requestHeaders: reqHeaders
+            requestHeaders: reqHeaders,
+            isAborting: () => signal.aborted || billing.isBudgetExhausted()
           });
           const billableItems = [];
           let partial = false;
@@ -1404,7 +1495,16 @@ async function startStandbyServer(definition, options = {}) {
         } catch {
           normalizedOrigin = void 0;
         }
-        const sameOrigin = normalizedOrigin === `http://${authority}` || cloud && normalizedOrigin === `https://${authority}`;
+        let sameOrigin = false;
+        if (authority && normalizedOrigin) {
+          try {
+            const httpOrigin = new URL(`http://${authority}`).origin;
+            const httpsOrigin = cloud ? new URL(`https://${authority}`).origin : void 0;
+            sameOrigin = normalizedOrigin === httpOrigin || httpsOrigin !== void 0 && normalizedOrigin === httpsOrigin;
+          } catch {
+            sameOrigin = false;
+          }
+        }
         if (!normalizedOrigin || !sameOrigin && !trustedOrigins.has(normalizedOrigin)) {
           sendJson(res, 403, { error: "Unrecognized Standby origin" });
           return;
@@ -1609,42 +1709,123 @@ async function runDualModeActor(definition) {
       isAborting: () => aborting || billing.isBudgetExhausted()
     });
     const telemetry = billing.printMarginReport();
-    await Actor3.setValue("RUN_SUMMARY", {
-      ...telemetry,
-      ...aborting ? { aborted: true } : {},
-      httpStats: httpEngine.getStats(),
-      ...customSummary ?? {}
-    });
-    await Actor3.exit();
+    await saveRunSummaryBounded(
+      {
+        ...telemetry,
+        ...aborting ? { aborted: true } : {},
+        httpStats: httpEngine.getStats(),
+        ...customSummary ?? {}
+      },
+      log
+    );
+    abortController.abort();
+    await exitActorBounded(0);
   } catch (err) {
     if (aborting) {
       log.warning(`[DualModeRunner] Run aborted cleanly during execution.`);
       if (billing && httpEngine) {
         const telemetry = billing.printMarginReport();
-        await Actor3.setValue("RUN_SUMMARY", {
-          ...telemetry,
-          aborted: true,
-          httpStats: httpEngine.getStats()
-        }).catch(() => void 0);
+        await saveRunSummaryBounded(
+          {
+            ...telemetry,
+            aborted: true,
+            httpStats: httpEngine.getStats()
+          },
+          log
+        );
       }
-      await Actor3.exit();
+      abortController.abort();
+      await exitActorBounded(0);
       return;
     }
     const message = err instanceof Error ? err.message : String(err);
     log.error(`[DualModeRunner] Batch run failed: ${message}`);
-    await Actor3.fail(message);
+    if (billing && httpEngine) {
+      const telemetry = billing.printMarginReport();
+      await saveRunSummaryBounded(
+        {
+          ...telemetry,
+          failed: true,
+          error: message,
+          httpStats: httpEngine.getStats()
+        },
+        log
+      );
+    }
+    abortController.abort();
+    await failActorBounded(message);
   } finally {
     Actor3.off("aborting", onBatchAborting);
   }
 }
+async function saveRunSummaryBounded(payload, log, timeoutMs = 8e3) {
+  let timer;
+  try {
+    await Promise.race([
+      Actor3.setValue("RUN_SUMMARY", payload),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`RUN_SUMMARY write timed out after ${timeoutMs}ms`)), timeoutMs);
+        timer.unref?.();
+      })
+    ]);
+  } catch (err) {
+    log.warning(
+      `[DualModeRunner] Skipping RUN_SUMMARY persistence: ${err instanceof Error ? err.message : String(err)}`
+    );
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+async function exitActorBounded(exitCode, timeoutMs = 1e4) {
+  const watchdog = Actor3.isAtHome() ? setTimeout(() => {
+    process.exit(exitCode);
+  }, timeoutMs) : void 0;
+  watchdog?.unref?.();
+  try {
+    await Actor3.exit();
+  } finally {
+    if (watchdog) clearTimeout(watchdog);
+  }
+}
+async function failActorBounded(message, timeoutMs = 1e4) {
+  const watchdog = Actor3.isAtHome() ? setTimeout(() => {
+    process.exit(1);
+  }, timeoutMs) : void 0;
+  watchdog?.unref?.();
+  try {
+    await Actor3.fail(message);
+  } finally {
+    if (watchdog) clearTimeout(watchdog);
+  }
+}
 
 // ../../packages/actor-core/src/types.ts
+import { z } from "zod";
+var ProxyConfigurationSchema = z.object({
+  useApifyProxy: z.boolean().optional(),
+  apifyProxyGroups: z.array(z.string()).optional(),
+  apifyProxyCountry: z.string().trim().regex(/^[a-zA-Z]{2}$/, "Must be a 2-letter ISO country code").transform((s) => s.toUpperCase()).optional(),
+  proxyUrls: z.array(z.string()).optional()
+}).optional();
+function cleanStringList(minItems = 0) {
+  const base = minItems > 0 ? z.array(z.string().min(1)).min(minItems) : z.array(z.string().min(1)).default([]);
+  return z.preprocess(
+    (v) => Array.isArray(v) ? v.map((x) => typeof x === "string" ? x.trim() : x).filter((x) => x !== "") : v,
+    base
+  );
+}
 function defineMcpTool(tool) {
   return tool;
 }
 
+// ../../packages/actor-core/src/index.ts
+function isAbortError(err) {
+  if (!(err instanceof Error)) return false;
+  return err.name === "AbortError" || /\baborted\b/i.test(err.message);
+}
+
 // src/actor-definition.ts
-import { z } from "zod";
+import { z as z2 } from "zod";
 
 // src/markdown-client.ts
 function decodeHtmlEntities(s) {
@@ -1655,6 +1836,9 @@ function decodeHtmlEntities(s) {
 }
 function stripInlineTags(html) {
   return decodeHtmlEntities(html.replace(/<[^>]+>/g, " ")).replace(/\s+/g, " ").trim();
+}
+function stripInlineTagsKeepEscapedAngles(html) {
+  return decodeHtmlEntities(html.replace(/<[^>]+>/g, " ")).replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\s+/g, " ").trim();
 }
 function parseHtmlTagAttributes(tag) {
   const attrs = /* @__PURE__ */ new Map();
@@ -1700,12 +1884,39 @@ function selectPrimaryContentHtml(html) {
   if (mainMatch?.[1] && mainMatch[1].replace(/<[^>]+>/g, "").trim().length > 250) {
     return mainMatch[1];
   }
-  const articleMatch = html.match(/<article\b[^>]*>([\s\S]*?)<\/article>/i);
-  if (articleMatch?.[1] && articleMatch[1].replace(/<[^>]+>/g, "").trim().length > 250) {
-    return articleMatch[1];
+  const articleMatches = [...html.matchAll(/<article\b[^>]*>([\s\S]*?)<\/article>/gi)];
+  if (articleMatches.length === 1 && articleMatches[0]?.[1] && articleMatches[0][1].replace(/<[^>]+>/g, "").trim().length > 250) {
+    return articleMatches[0][1];
   }
   const bodyMatch = html.match(/<body\b[^>]*>([\s\S]*?)<\/body>/i);
   return bodyMatch?.[1] ?? html;
+}
+function extractJsonLdArticleMeta(html) {
+  let author = null;
+  let publishedAt = null;
+  for (const m of html.matchAll(/<script\b[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)) {
+    const raw = (m[1] ?? "").trim();
+    if (!raw || raw.length > 25e4) continue;
+    try {
+      const parsed = JSON.parse(raw);
+      const nodes = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.["@graph"]) ? parsed["@graph"] : [parsed];
+      for (const node of nodes) {
+        if (!node || typeof node !== "object") continue;
+        if (!author && node.author) {
+          const authObj = Array.isArray(node.author) ? node.author[0] : node.author;
+          const authName = typeof authObj === "string" ? authObj : typeof authObj?.name === "string" ? authObj.name : "";
+          if (authName.trim()) author = decodeHtmlEntities(authName).trim().slice(0, 120);
+        }
+        if (!publishedAt) {
+          const dt = typeof node.datePublished === "string" ? node.datePublished : typeof node.dateModified === "string" ? node.dateModified : "";
+          if (dt.trim()) publishedAt = dt.trim();
+        }
+        if (author && publishedAt) return { author, publishedAt };
+      }
+    } catch {
+    }
+  }
+  return { author, publishedAt };
 }
 function htmlToCleanMarkdown(rawHtml, baseUrl, includeLinks = true) {
   let content = selectPrimaryContentHtml(rawHtml);
@@ -1737,32 +1948,39 @@ ${cleanCode}
 `;
     }
   );
+  const inlineCodes = [];
+  content = content.replace(/<code\b[^>]*>([\s\S]*?)<\/code>/gi, (_, inner) => {
+    const t = stripInlineTags(String(inner));
+    if (!t) return "";
+    const idx = inlineCodes.length;
+    inlineCodes.push(t.includes("`") ? `\`\` ${t} \`\`` : `\`${t}\``);
+    return `\0INLINE_CODE_${idx}\0`;
+  });
+  const restoreInlineCodes = (str) => str.replace(/\u0000INLINE_CODE_(\d+)\u0000/g, (match, index) => inlineCodes[Number(index)] ?? match);
   const headings = [];
   content = content.replace(/<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1>/gi, (_, levelStr, inner) => {
     const level = Math.min(6, Math.max(1, Number(levelStr)));
-    const text = stripInlineTags(inner);
-    if (!text) return "\n";
-    if (headings.length < 40) headings.push(text);
+    const textSafe = stripInlineTagsKeepEscapedAngles(String(inner));
+    if (!textSafe) return "\n";
+    const headingPlain = restoreInlineCodes(decodeHtmlEntities(textSafe)).replace(/`/g, "").trim();
+    if (headingPlain && headings.length < 40) headings.push(headingPlain);
     return `
 
-${"#".repeat(level)} ${text}
+${"#".repeat(level)} ${textSafe}
 
 `;
   });
-  content = content.replace(/<code\b[^>]*>([\s\S]*?)<\/code>/gi, (_, inner) => {
-    const t = stripInlineTags(inner);
-    return t ? `\`${t}\`` : "";
-  }).replace(/<(?:strong|b)\b[^>]*>([\s\S]*?)<\/(?:strong|b)>/gi, (_, inner) => {
-    const t = stripInlineTags(inner);
+  content = content.replace(/<(?:strong|b)\b[^>]*>([\s\S]*?)<\/(?:strong|b)>/gi, (_, inner) => {
+    const t = stripInlineTagsKeepEscapedAngles(String(inner));
     return t ? `**${t}**` : "";
   }).replace(/<(?:em|i)\b[^>]*>([\s\S]*?)<\/(?:em|i)>/gi, (_, inner) => {
-    const t = stripInlineTags(inner);
+    const t = stripInlineTagsKeepEscapedAngles(String(inner));
     return t ? `*${t}*` : "";
   }).replace(
     /<a\b[^>]*\bhref=(?:"([^"]*)"|'([^']*)'|([^\s>"']+))[^>]*>([\s\S]*?)<\/a>/gi,
     (_, dqHref, sqHref, uHref, inner) => {
       const href = decodeHtmlEntities(String(dqHref ?? sqHref ?? uHref ?? "")).trim();
-      const label = stripInlineTags(inner);
+      const label = stripInlineTagsKeepEscapedAngles(String(inner));
       if (!label) return "";
       if (!includeLinks || !href || href.startsWith("#") || /^(?:javascript|mailto|tel|data):/i.test(href)) {
         return label;
@@ -1777,20 +1995,40 @@ ${"#".repeat(level)} ${text}
     }
   );
   content = content.replace(/<blockquote\b[^>]*>([\s\S]*?)<\/blockquote>/gi, (_, inner) => {
-    const t = stripInlineTags(inner);
+    const t = stripInlineTagsKeepEscapedAngles(String(inner));
     return t ? `
 
 > ${t}
 
 ` : "\n";
-  }).replace(/<li\b[^>]*>([\s\S]*?)<\/li>/gi, (_, inner) => {
-    const t = stripInlineTags(inner);
-    return t ? `
-- ${t}` : "";
-  }).replace(/<table\b[^>]*>([\s\S]*?)<\/table>/gi, (_, tableInner) => {
+  });
+  for (let depth = 0; depth < 6 && /<li\b/i.test(content); depth++) {
+    const next = content.replace(/<li\b[^>]*>((?:(?!<li\b)[\s\S])*?)<\/li>/gi, (_, inner) => {
+      const rawLines = String(inner).split("\n");
+      const outLines = [];
+      for (const rawLine of rawLines) {
+        if (/^\s*- /.test(rawLine)) {
+          outLines.push(`  ${rawLine}`);
+        } else {
+          const cleaned = stripInlineTagsKeepEscapedAngles(rawLine);
+          if (cleaned) outLines.push(cleaned);
+        }
+      }
+      if (outLines.length === 0) return "";
+      const first = outLines[0];
+      const rest = outLines.slice(1).map((l) => /^\s*- /.test(l) ? l : `  ${l}`);
+      return rest.length > 0 ? `
+- ${first}
+${rest.join("\n")}` : `
+- ${first}`;
+    });
+    if (next === content) break;
+    content = next;
+  }
+  content = content.replace(/<table\b[^>]*>([\s\S]*?)<\/table>/gi, (_, tableInner) => {
     const rows = Array.from(String(tableInner).matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)).map(
       (rm) => Array.from(String(rm[1] ?? "").matchAll(/<t[hd]\b[^>]*>([\s\S]*?)<\/t[hd]>/gi)).map(
-        (cm) => stripInlineTags(cm[1] ?? "").replace(/\|/g, "\\|")
+        (cm) => stripInlineTagsKeepEscapedAngles(cm[1] ?? "").replace(/\|/g, "\\|")
       )
     ).filter((cells) => cells.length > 0);
     if (rows.length === 0) return "\n";
@@ -1805,29 +2043,37 @@ ${lines.join("\n")}
 `;
   }).replace(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi, (_, inner) => {
     const cells = Array.from(String(inner).matchAll(/<t[hd]\b[^>]*>([\s\S]*?)<\/t[hd]>/gi)).map(
-      (m) => stripInlineTags(m[1] ?? "").replace(/\|/g, "\\|")
+      (m) => stripInlineTagsKeepEscapedAngles(m[1] ?? "").replace(/\|/g, "\\|")
     );
     return cells.length > 0 ? `
 | ${cells.join(" | ")} |` : "\n";
   }).replace(/<br\s*\/?>/gi, "\n").replace(/<\/(?:p|div|section|article|ul|ol|table|dl|dt|dd|figure)>/gi, "\n\n").replace(/<[^>]+>/g, "");
-  let md = decodeHtmlEntities(content).replace(/\r\n/g, "\n").replace(/[ \t]+\n/g, "\n").replace(/\n[ \t]+/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+  let md = decodeHtmlEntities(content).replace(/\r\n/g, "\n").replace(/[ \t]+\n/g, "\n").replace(/\n[ \t]+(?![ \t]*(?:[-*+] |\d+\. ))/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+  md = restoreInlineCodes(md);
   md = md.replace(/\u0000CODE_BLOCK_(\d+)\u0000/g, (match, index) => codeBlocks[Number(index)] ?? match).trim();
   return { markdown: md, headings };
 }
 function extractLinksFromHtml(html, baseUrl, limit = 100) {
   const found = /* @__PURE__ */ new Set();
-  for (const m of html.matchAll(/<a\b[^>]*\bhref=(?:"([^"]*)"|'([^']*)'|([^\s>"']+))/gi)) {
-    const raw = decodeHtmlEntities(String(m[1] ?? m[2] ?? m[3] ?? "")).trim();
-    if (!raw || raw.startsWith("#") || /^(?:javascript|mailto|tel|data):/i.test(raw)) continue;
-    try {
-      const u = new URL(raw, baseUrl);
-      if (u.protocol === "http:" || u.protocol === "https:") {
-        u.hash = "";
-        found.add(u.toString());
-        if (found.size >= limit) break;
+  const collectFrom = (fragment) => {
+    for (const m of fragment.matchAll(/<a\b[^>]*\bhref=(?:"([^"]*)"|'([^']*)'|([^\s>"']+))/gi)) {
+      if (found.size >= limit) return;
+      const raw = decodeHtmlEntities(String(m[1] ?? m[2] ?? m[3] ?? "")).trim();
+      if (!raw || raw.startsWith("#") || /^(?:javascript|mailto|tel|data):/i.test(raw)) continue;
+      try {
+        const u = new URL(raw, baseUrl);
+        if (u.protocol === "http:" || u.protocol === "https:") {
+          u.hash = "";
+          found.add(u.toString());
+        }
+      } catch {
       }
-    } catch {
     }
+  };
+  const primary = selectPrimaryContentHtml(html).replace(/<(nav|footer|aside)\b[^>]*>[\s\S]*?<\/\1>/gi, " ");
+  collectFrom(primary);
+  if (found.size < limit) {
+    collectFrom(html);
   }
   return Array.from(found);
 }
@@ -1854,6 +2100,7 @@ async function discoverSitemapPages(http2, seed, limit, isAborting) {
     try {
       res = await http2.request({ url: sitemap, publicTarget: true, http2: false, maxRetries: 0, timeoutMs: 12e3 });
     } catch (error) {
+      if (isAbortError(error)) throw error;
       if (sitemap === seed) throw error;
       continue;
     }
@@ -1910,9 +2157,15 @@ async function extractMarkdownPage(http2, params) {
     return null;
   }
   const finalUrl = res.url || parsedUrl.toString();
+  let finalHostname = parsedUrl.hostname;
+  try {
+    finalHostname = new URL(finalUrl).hostname;
+  } catch {
+  }
   const html = res.text;
   const contentType = String(res.headers["content-type"] ?? "").toLowerCase();
   if (contentType && !/^(?:text\/(?:html|plain|markdown)|application\/xhtml\+xml)(?:\s*;|$)/.test(contentType)) return null;
+  if (isUnusableHtmlPage("", res.headers)) return null;
   let title = "";
   let markdown = "";
   let headings = [];
@@ -1925,11 +2178,11 @@ async function extractMarkdownPage(http2, params) {
   let links = [];
   if (contentType.includes("text/plain") || contentType.includes("text/markdown")) {
     markdown = html.trim();
-    title = parsedUrl.hostname;
+    title = finalHostname;
   } else {
     const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
     if (isUnusableHtmlPage(html, res.headers)) return null;
-    title = (titleMatch?.[1] ? stripInlineTags(titleMatch[1]).slice(0, 200) : "") || extractMeta(html, "og:title") || parsedUrl.hostname;
+    title = (titleMatch?.[1] ? stripInlineTags(titleMatch[1]).slice(0, 200) : "") || extractMeta(html, "og:title") || finalHostname;
     const canonicalHref = extractCanonicalHref(html);
     if (canonicalHref) {
       try {
@@ -1941,9 +2194,14 @@ async function extractMarkdownPage(http2, params) {
     metaDescription = extractMeta(html, "description") ?? extractMeta(html, "og:description");
     author = extractMeta(html, "author") ?? extractMeta(html, "article:author");
     publishedAt = extractMeta(html, "article:published_time") ?? extractMeta(html, "og:updated_time") ?? extractMeta(html, "pubdate");
+    if (!author || !publishedAt) {
+      const ldMeta = extractJsonLdArticleMeta(html);
+      if (!author) author = ldMeta.author;
+      if (!publishedAt) publishedAt = ldMeta.publishedAt;
+    }
     ogImage = extractMeta(html, "og:image");
-    const langMatch = html.match(/<html[^>]+lang=["']([a-zA-Z-]{2,12})["']/i);
-    language = langMatch?.[1] ?? null;
+    const langMatch = html.match(/<html\b[^>]*\blang=(?:"([a-zA-Z-]{2,12})"|'([a-zA-Z-]{2,12})'|([a-zA-Z-]{2,12}))/i);
+    language = langMatch?.[1] ?? langMatch?.[2] ?? langMatch?.[3] ?? null;
     const converted = htmlToCleanMarkdown(html, finalUrl, params.includeLinks);
     markdown = converted.markdown;
     headings = converted.headings;
@@ -1994,21 +2252,17 @@ async function extractMarkdownPage(http2, params) {
 }
 
 // src/actor-definition.ts
-var WebsiteMarkdownInputSchema = z.object({
-  urls: z.array(z.string().min(1)).min(1).default([
+var WebsiteMarkdownInputSchema = z2.object({
+  urls: cleanStringList(1).default([
     "https://docs.apify.com/platform/actors",
     "https://modelcontextprotocol.io/introduction"
   ]).describe("Webpage URLs (or XML sitemap URLs) to convert into LLM-ready Markdown"),
-  crawlSitemap: z.boolean().default(false),
-  maxPagesPerSite: z.number().int().min(1).max(200).default(10),
-  maxCharsPerPage: z.number().int().min(500).max(25e4).default(5e4),
-  includeLinks: z.boolean().default(true),
-  maxTotalChargeUsd: z.number().positive().optional(),
-  proxyConfiguration: z.object({
-    useApifyProxy: z.boolean().optional(),
-    apifyProxyGroups: z.array(z.string()).optional(),
-    proxyUrls: z.array(z.string()).optional()
-  }).optional()
+  crawlSitemap: z2.boolean().default(false),
+  maxPagesPerSite: z2.number().int().min(1).max(200).default(10),
+  maxCharsPerPage: z2.number().int().min(500).max(25e4).default(5e4),
+  includeLinks: z2.boolean().default(true),
+  maxTotalChargeUsd: z2.number().positive().optional(),
+  proxyConfiguration: ProxyConfigurationSchema
 });
 var websiteMarkdownRagActorDefinition = {
   name: "website-markdown-rag-scraper",
@@ -2089,10 +2343,13 @@ var websiteMarkdownRagActorDefinition = {
         }
         discoveredPerSite.set(origin, count);
       } catch (error) {
+        if (isAbortError(error)) throw error;
         log.warning(`[WebMarkdown] Failed to read sitemap ${sitemap}: ${String(error)}`);
       }
     }
     let pagesExtracted = 0;
+    let failedUrls = 0;
+    let lastError;
     const emittedFinalUrls = /* @__PURE__ */ new Set();
     const normalizeFinalKey = (rawUrl) => {
       try {
@@ -2114,6 +2371,9 @@ var websiteMarkdownRagActorDefinition = {
           includeLinks: input.includeLinks
         });
       } catch (err) {
+        if (isAbortError(err)) throw err;
+        failedUrls += 1;
+        lastError = err;
         log.warning(
           `[WebMarkdown] Error on "${url}" (${err instanceof Error ? err.message : String(err)}).`
         );
@@ -2136,7 +2396,10 @@ var websiteMarkdownRagActorDefinition = {
         );
       }
     }
-    return { urlsQueued: queue.length, pagesExtracted };
+    if (queue.length > 0 && failedUrls === queue.length && pagesExtracted === 0 && lastError) {
+      throw lastError;
+    }
+    return { urlsQueued: queue.length, failedUrls, pagesExtracted };
   },
   mcpTools: [
     defineMcpTool({
@@ -2144,9 +2407,9 @@ var websiteMarkdownRagActorDefinition = {
       name: "fetch_webpage_markdown",
       description: "Fetch any webpage URL via fast pure HTTP and convert its main content into clean, boilerplate-free Markdown with title, headings, metadata, and estimated LLM token count.",
       inputShape: {
-        url: z.string().min(1).describe("Webpage URL to fetch and convert to Markdown"),
-        maxChars: z.number().int().min(500).max(1e5).default(25e3),
-        includeLinks: z.boolean().default(false)
+        url: z2.string().trim().min(1).describe("Webpage URL to fetch and convert to Markdown"),
+        maxChars: z2.number().int().min(500).max(1e5).default(25e3),
+        includeLinks: z2.boolean().default(true)
       },
       handler: async ({ args, http: http2, billing }) => {
         if (billing.estimateMaxAffordableItems("page-extracted") <= 0) {
@@ -2159,7 +2422,7 @@ var websiteMarkdownRagActorDefinition = {
         const page = await extractMarkdownPage(http2, {
           url: args.url,
           maxChars: args.maxChars,
-          includeLinks: args.includeLinks
+          includeLinks: args.includeLinks ?? true
         });
         return {
           items: page ? [page] : [],

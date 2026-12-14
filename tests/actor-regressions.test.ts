@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { BillingGuard, type ActorLogger, type HttpEngine } from '@factory/actor-core';
 import { AppStoreInputSchema } from '../actors/apple-app-store-scraper/src/actor-definition.js';
 import { GooglePlayInputSchema, googlePlayActorDefinition } from '../actors/google-play-store-scraper/src/actor-definition.js';
-import { extractGooglePlayAppId } from '../actors/google-play-store-scraper/src/google-play-client.js';
+import { extractGooglePlayAppId, parseGooglePlayDetailHtml } from '../actors/google-play-store-scraper/src/google-play-client.js';
 import { GoogleAdsInputSchema, googleAdsActorDefinition } from '../actors/google-ads-transparency-scraper/src/actor-definition.js';
 import { LinkedInAdsInputSchema } from '../actors/linkedin-ad-library-scraper/src/actor-definition.js';
 import { YoutubeSearchCommentsInputSchema } from '../actors/youtube-search-comments-scraper/src/actor-definition.js';
@@ -13,7 +13,7 @@ import { normalizeShopifyProduct, normalizeStoreOrigin, scrapeShopifyStoreProduc
 import { WebsiteMarkdownInputSchema, websiteMarkdownRagActorDefinition } from '../actors/website-markdown-rag-scraper/src/actor-definition.js';
 import { discoverSitemapPages, extractMarkdownPage, htmlToCleanMarkdown } from '../actors/website-markdown-rag-scraper/src/markdown-client.js';
 import { youtubeChannelVideosActorDefinition } from '../actors/youtube-channel-videos-scraper/src/actor-definition.js';
-import { normalizeAshbyJobs } from '../actors/ats-tech-jobs-scraper/src/ats-jobs-client.js';
+import { normalizeAshbyJobs, normalizeGreenhouseJobs } from '../actors/ats-tech-jobs-scraper/src/ats-jobs-client.js';
 import {
   decodeXmlEntities,
   extractYoutubeVideoId,
@@ -21,10 +21,10 @@ import {
   selectBestCaptionTrack,
 } from '../actors/youtube-transcript-extractor/src/youtube-client.js';
 import { YoutubeTranscriptInputSchema, youtubeTranscriptActorDefinition } from '../actors/youtube-transcript-extractor/src/actor-definition.js';
-import { extractAppStoreId, fetchAppStoreReviews } from '../actors/apple-app-store-scraper/src/app-store-client.js';
-import { extractContactsForDomain, extractEmailsFromHtml } from '../actors/website-contact-email-scraper/src/contact-client.js';
-import { enrichAdFromDetailHtml, parseLinkedInAdSearchHtml } from '../actors/linkedin-ad-library-scraper/src/linkedin-ads-client.js';
-import { extractVideoId, extractVideoIdFromUrl, parseYoutubeSearchResponse } from '../actors/youtube-search-comments-scraper/src/youtube-search-client.js';
+import { extractAppStoreId, fetchAppStoreReviews, parseMzStoreReviewsResponse } from '../actors/apple-app-store-scraper/src/app-store-client.js';
+import { extractContactsForDomain, extractEmailsFromHtml, extractPhonesFromHtml } from '../actors/website-contact-email-scraper/src/contact-client.js';
+import { enrichAdFromDetailHtml, LinkedInAdLibraryBlockedError, parseLinkedInAdSearchHtml, scrapeLinkedInAdLibraryQuery } from '../actors/linkedin-ad-library-scraper/src/linkedin-ads-client.js';
+import { extractCommentPanelToken, extractVideoId, extractVideoIdFromUrl, parseYoutubeSearchResponse } from '../actors/youtube-search-comments-scraper/src/youtube-search-client.js';
 import { youtubeSearchCommentsActorDefinition } from '../actors/youtube-search-comments-scraper/src/actor-definition.js';
 import { normalizeDomain, parseCreativeDetailResponse, parsePreviewJsContent } from '../actors/google-ads-transparency-scraper/src/google-ads-client.js';
 import { parseAtsBoardTarget, scrapeAtsCompanyJobs } from '../actors/ats-tech-jobs-scraper/src/ats-jobs-client.js';
@@ -682,5 +682,218 @@ describe('page conversion and identity', () => {
       isAborting: () => false,
     });
     expect(pushedMarkdownUrls).toEqual(['https://docs.example.com/canonical-guide']);
+  });
+
+  it('guards Milestone 1-2 deep regressions across all major Actor parsers and billing flows', async () => {
+    // 1. Website Contacts: JSON-LD \n escape before email, Cloudflare mailto:?subject= & unquoted data-cfemail, JSON-LD telephone
+    const encodeCf = (plain: string, key = 0x2a) =>
+      key.toString(16).padStart(2, '0') +
+      Array.from(plain, (ch) => (ch.charCodeAt(0) ^ key).toString(16).padStart(2, '0')).join('');
+    const contactHtml = `
+      <script type="application/ld+json">{"@type":"Organization","description":"Contact\\nsales@acme.io","telephone":"+1 (415) 555-0199"}</script>
+      <a data-cfemail=${encodeCf('mailto:founder@acme.io?subject=Hi')}>mail</a>
+      <a href=tel:+442079460958>Call</a>
+    `;
+    const emails = extractEmailsFromHtml(contactHtml);
+    expect(emails).toContain('sales@acme.io');
+    expect(emails).toContain('founder@acme.io');
+    expect(emails).not.toContain('nsales@acme.io');
+    expect(extractPhonesFromHtml(contactHtml)).toEqual(['+442079460958', '+1 (415) 555-0199']);
+
+    // 2. YouTube Search lockupViewModel channel name containing "View" + twoColumnWatchNextResults comment token
+    const ytLockup = parseYoutubeSearchResponse(
+      {
+        contents: {
+          twoColumnSearchResultsRenderer: {
+            primaryContents: {
+              sectionListRenderer: {
+                contents: [{
+                  itemSectionRenderer: {
+                    contents: [{
+                      lockupViewModel: {
+                        contentType: 'LOCKUP_CONTENT_TYPE_VIDEO',
+                        contentId: 'abcDEF12345',
+                        metadata: {
+                          lockupMetadataViewModel: {
+                            title: { content: 'Market Recap' },
+                            metadata: {
+                              contentMetadataViewModel: {
+                                metadataRows: [
+                                  { metadataParts: [{ text: { content: 'TradingView' } }] },
+                                  { metadataParts: [{ text: { content: '42K views' } }, { text: { content: '3 days ago' } }] },
+                                ],
+                              },
+                            },
+                          },
+                        },
+                      },
+                    }],
+                  },
+                }],
+              },
+            },
+          },
+        },
+      },
+      'stocks',
+    );
+    expect(ytLockup.videos[0]).toMatchObject({
+      channelName: 'TradingView',
+      viewCountText: '42K views',
+      publishedTimeText: '3 days ago',
+    });
+    expect(
+      extractCommentPanelToken({
+        contents: {
+          twoColumnWatchNextResults: {
+            results: {
+              results: {
+                contents: [{
+                  itemSectionRenderer: {
+                    sectionIdentifier: 'comment-item-section',
+                    contents: [{ continuationItemRenderer: { continuationEndpoint: { continuationCommand: { token: 'TOK_WATCH_NEXT_123' } } } }],
+                  },
+                }],
+              },
+            },
+          },
+        },
+      }),
+    ).toBe('TOK_WATCH_NEXT_123');
+
+    // 3. Google Ads: $0.004 budget cannot afford $0.005 enriched bundle -> strips unpaid enrichment and preserves clean base ads
+    const adsPushed: any[] = [];
+    const adsPost = vi.fn().mockResolvedValue({
+      statusCode: 200,
+      data: {
+        '1': [
+          { '1': 'AR100', '2': 'CR100', '4': 1, '12': 'Acme', '14': 'acme.com' },
+        ],
+      },
+    });
+    await googleAdsActorDefinition.runBatch({
+      input: GoogleAdsInputSchema.parse({ domains: ['acme.com'], enrichDetails: true, maxAdsPerTarget: 5, maxTotalChargeUsd: 0.004 }),
+      http: httpMock({ postFormJson: adsPost }),
+      billing: new BillingGuard({
+        actorName: 'google-ads-transparency-scraper',
+        events: googleAdsActorDefinition.events,
+        maxTotalChargeUsd: 0.004,
+        simulationMode: true,
+        pushDataAdapter: async (item) => { adsPushed.push(item); },
+      }),
+      log,
+      isAborting: () => false,
+    });
+    expect(adsPushed).toHaveLength(1);
+    expect(adsPushed[0]?.enrichedDetails).toBeNull();
+    expect(adsPost).toHaveBeenCalledTimes(1);
+
+    // 4. Google Ads preview JS: escaped quotes & direct <a href> fallback
+    const previewDirect = parsePreviewJsContent(
+      'var h = "<html><body><a href=\\"https://acme.io/start\\">Start Free Trial</a><p>Build faster today</p></body></html>";',
+    );
+    expect(previewDirect.landingPageUrl).toBe('https://acme.io/start');
+    expect(previewDirect.headline).toBe('Start Free Trial');
+
+    // 5. Apple App Store: decodes HTML entities & <br> before NLP pain-point detection + uk -> gb
+    const mzDecoded = parseMzStoreReviewsResponse(
+      {
+        userReviewList: [
+          { userReviewId: 'r1', rating: 1, title: 'Broken', body: 'Can&#39;t log in after update<br/>keeps crashing', name: 'Alice', date: '2026-12-01T10:00:00Z' },
+        ],
+      },
+      '389801252',
+      'uk',
+    );
+    expect(mzDecoded[0]?.country).toBe('GB');
+    expect(mzDecoded[0]?.content).toContain("Can't log in");
+    expect(mzDecoded[0]?.painPointTags).toContain('login_account');
+
+    // 6. Website Markdown RAG: inline code generics preserved, nested <li> preserved, multi-<article> not truncated
+    const mdComplex = htmlToCleanMarkdown(
+      `<html lang=en><body>
+        <article><p>First card uses <code>Promise&lt;Record&lt;string, any&gt;&gt;</code> in TypeScript with plenty of detail ${'alpha '.repeat(50)}</p></article>
+        <article><p>Second card includes nested list:</p><ul><li>Parent<ul><li>Child A</li><li>Child B</li></ul></li></ul></article>
+      </body></html>`,
+      'https://example.com',
+    );
+    expect(mdComplex.markdown).toContain('`Promise<Record<string, any>>`');
+    expect(mdComplex.markdown).toContain('Second card');
+    expect(mdComplex.markdown).toContain('- Parent\n  - Child A\n  - Child B');
+
+    // 7. Email Verifier: never slices accented local parts; normalizes Unicode IDN domains
+    expect(parseBulkEmailsText('Lead: françois.dupont@stripe.com, user@münchen.de')).toEqual(['user@xn--mnchen-3ya.de']);
+
+    // 8. YouTube Channel: lowercase handle starting with "uc" is NOT misclassified as raw browseId
+    expect(normalizeChannelInput('ucla-athletics-official')).toEqual({
+      resolveUrl: 'https://www.youtube.com/@ucla-athletics-official',
+    });
+
+    // 9. LinkedIn Ad Library: adFormat ignores "followers" in ad copy; HTTP 999 throws LinkedInAdLibraryBlockedError
+    const liCopy = parseLinkedInAdSearchHtml(
+      `<li class="search-result"><a href="https://www.linkedin.com/company/acme#about" aria-label="View organization page for Acme"></a><a href="/ad-library/detail/999888777">Detail</a><p class="commentary__content">Grow your followers and download our document today!</p><img src="https://media.licdn.com/pic.jpg"/></li>`,
+      { query: 'Acme', queryType: 'advertiser' },
+    );
+    expect(liCopy.ads[0]?.adFormat).toBe('Single Image Ad');
+    expect(liCopy.ads[0]?.advertiserUrl).toBe('https://www.linkedin.com/company/acme');
+    const liBlockedReq = vi.fn().mockResolvedValue({
+      statusCode: 999,
+      url: 'https://www.linkedin.com/ad-library/search',
+      headers: {},
+      text: '',
+      proxyTierUsed: 'datacenter',
+    });
+    await expect(
+      scrapeLinkedInAdLibraryQuery(httpMock({ request: liBlockedReq }), {
+        query: 'Shopify',
+        queryType: 'advertiser',
+        country: 'ALL',
+        dateOption: 'last-30-days',
+        maxAds: 5,
+        enrichDetails: false,
+      }),
+    ).rejects.toBeInstanceOf(LinkedInAdLibraryBlockedError);
+
+    // 10. ATS Tech Jobs: Greenhouse null max_cents + Ashby secondaryLocations matching
+    const ghNullMax = normalizeGreenhouseJobs(
+      {
+        jobs: [{
+          id: 42,
+          title: 'Staff Engineer',
+          absolute_url: 'https://boards.greenhouse.io/acme/jobs/42',
+          location: { name: 'San Francisco' },
+          pay_input_ranges: [{ min_cents: 20000000, max_cents: null, currency_type: 'USD' }],
+        }],
+      },
+      'acme',
+    );
+    expect(ghNullMax[0]?.compensationSummary).toBe('$200,000+ USD');
+    const ashbyReq = vi.fn().mockResolvedValue({
+      statusCode: 200,
+      data: {
+        jobs: [{
+          id: '11111111-2222-3333-4444-555555555555',
+          title: 'ML Engineer',
+          jobUrl: 'https://jobs.ashbyhq.com/acme/11111111-2222-3333-4444-555555555555',
+          location: 'San Francisco',
+          secondaryLocations: [{ location: 'New York, NY' }],
+        }],
+      },
+    });
+    const ashbyNy = await scrapeAtsCompanyJobs(httpMock({ getJson: ashbyReq }), {
+      boardTarget: 'ashby:acme',
+      locationFilter: 'New York',
+      maxJobs: 5,
+    });
+    expect(ashbyNy).toHaveLength(1);
+
+    // 11. Google Play: JSON-LD SoftwareApplication fallback when Wiz ds:5 changes
+    const playLd = parseGooglePlayDetailHtml(
+      `<html><head><script type="application/ld+json">{"@type":"SoftwareApplication","name":"Demo App","author":{"name":"Demo Corp"},"applicationCategory":"Productivity","aggregateRating":{"ratingValue":4.8,"ratingCount":1200},"offers":{"price":0}}</script></head></html>`,
+      'com.demo.app',
+      'uk',
+      'en',
+    );
+    expect(playLd).toMatchObject({ title: 'Demo App', country: 'GB', rating: 4.8, priceText: 'Free' });
   });
 });

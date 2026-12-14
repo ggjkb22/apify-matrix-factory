@@ -35,7 +35,7 @@ function runBaselineSanityCheck(item, requiredFields) {
     return { valid: false, reason: "Payload object has zero keys" };
   }
   const statusCandidate = record.statusCode ?? record.httpStatus ?? record.status;
-  if (typeof statusCandidate === "number" && statusCandidate >= 400 && statusCandidate <= 599) {
+  if (typeof statusCandidate === "number" && (statusCandidate >= 400 && statusCandidate <= 599 || statusCandidate === 999)) {
     return { valid: false, reason: `Upstream returned error HTTP status ${statusCandidate}` };
   }
   if (record.isBlocked === true || record.isError === true) {
@@ -254,6 +254,85 @@ var BillingGuard = class {
       }
     }
     return cap;
+  }
+  /**
+   * Estimates how many times a multi-event bundle can be charged within the remaining budget,
+   * optionally after reserving one-time events (such as channel or app metadata lookups).
+   */
+  estimateMaxAffordableBundle(bundleEvents, options) {
+    const entries = Object.entries(bundleEvents).filter(([, count]) => Number.isFinite(count) && count > 0);
+    if (entries.length === 0) return 0;
+    const datasetItemsPerBundle = options?.datasetItemsPerBundle ?? 1;
+    const reserveDatasetItems = Math.max(0, Math.floor(options?.reserveDatasetItems ?? 0));
+    const reserveEvents = options?.reserveEvents ?? {};
+    if (datasetItemsPerBundle > 0 && this.budgetExhausted) return 0;
+    let bundlePriceUsd = 0;
+    for (const [name, count] of entries) {
+      if (!Object.hasOwn(this.events, name) || this.exhaustedEvents.has(name)) {
+        return 0;
+      }
+      bundlePriceUsd += this.events[name].priceUsd * count;
+    }
+    let reservePriceUsd = 0;
+    for (const [name, count] of Object.entries(reserveEvents)) {
+      if (!Number.isFinite(count) || count <= 0) continue;
+      if (!Object.hasOwn(this.events, name) || this.exhaustedEvents.has(name)) {
+        return 0;
+      }
+      reservePriceUsd += this.events[name].priceUsd * count;
+    }
+    let cap = Infinity;
+    if (datasetItemsPerBundle > 0 && this.maxPaidDatasetItems !== void 0) {
+      const remainingItems = Math.max(
+        0,
+        Math.floor(this.maxPaidDatasetItems) - this.totalDatasetItemsCharged - reserveDatasetItems
+      );
+      cap = Math.min(cap, Math.floor(remainingItems / datasetItemsPerBundle));
+    }
+    if (this.maxTotalChargeUsd !== void 0) {
+      const capNano = toSafeNanoUsd(this.maxTotalChargeUsd);
+      const spentNano = this.getSpentNanoUsd();
+      const reserveNano = toSafeNanoUsd(reservePriceUsd);
+      const bundleNano = toSafeNanoUsd(bundlePriceUsd);
+      if (capNano !== void 0 && spentNano !== void 0 && reserveNano !== void 0 && bundleNano !== void 0 && (bundlePriceUsd === 0 || bundleNano > 0)) {
+        const remainingNano = capNano - spentNano - reserveNano;
+        if (remainingNano < 0) return 0;
+        if (bundleNano > 0) {
+          cap = Math.min(cap, Math.floor(remainingNano / bundleNano));
+        } else if (capNano === 0) {
+          return 0;
+        }
+      } else {
+        const remaining = this.maxTotalChargeUsd - this.getExactGrossRevenueUsd() - reservePriceUsd;
+        const scaleEps = Math.max(Number.EPSILON, Math.abs(this.maxTotalChargeUsd) * Number.EPSILON * 4);
+        if (remaining < -scaleEps) return 0;
+        if (bundlePriceUsd > 0) {
+          cap = Math.min(cap, Math.max(0, Math.floor((remaining + scaleEps) / bundlePriceUsd)));
+        } else if (this.maxTotalChargeUsd === 0) {
+          return 0;
+        }
+      }
+    }
+    if (!this.simulationMode && !this.chargeAdapter) {
+      const manager = Actor.getChargingManager();
+      if (!manager.isMultiTenant) {
+        let minEstimatedRemainingUsd = Infinity;
+        for (const [name, count] of entries) {
+          const eventLimit = Math.max(0, manager.calculateMaxEventChargeCountWithinLimit(name));
+          const reservedForEvent = Math.max(0, reserveEvents[name] ?? 0);
+          cap = Math.min(cap, Math.floor(Math.max(0, eventLimit - reservedForEvent) / count));
+          const price = this.events[name].priceUsd;
+          if (price > 0 && Number.isFinite(eventLimit)) {
+            minEstimatedRemainingUsd = Math.min(minEstimatedRemainingUsd, (eventLimit + 1) * price);
+          }
+        }
+        if (Number.isFinite(minEstimatedRemainingUsd) && this.maxTotalChargeUsd === void 0 && bundlePriceUsd > 0) {
+          const remAfterReserve = Math.max(0, minEstimatedRemainingUsd - reservePriceUsd);
+          cap = Math.min(cap, Math.floor(remAfterReserve / bundlePriceUsd));
+        }
+      }
+    }
+    return Math.max(0, cap);
   }
   getGrossRevenueUsd() {
     return Math.round(this.getExactGrossRevenueUsd() * 1e6) / 1e6;
@@ -584,7 +663,12 @@ async function pinPublicTarget(origin, localProxyUrl, cache) {
   if (family) {
     addresses = [{ address: host, family }];
   } else if (resolverUrl && localProxyUrl) {
-    const resolver = new URL(resolverUrl);
+    let resolver;
+    try {
+      resolver = new URL(resolverUrl);
+    } catch {
+      throw new Error("[TargetGuard] Invalid ACTOR_PUBLIC_DNS_RESOLVER_URL");
+    }
     if (resolver.protocol !== "https:") throw new Error("[TargetGuard] Public DNS resolver must use HTTPS");
     addresses = await resolvePublicDns(name, localProxyUrl, resolver, cache);
   } else {
@@ -635,7 +719,7 @@ var BROWSER_PROFILES = [
   }
 ];
 var RETRIABLE_STATUS_CODES = /* @__PURE__ */ new Set([408, 425, 429, 500, 502, 503, 504]);
-var BLOCK_ESCALATION_CODES = /* @__PURE__ */ new Set([403, 429]);
+var BLOCK_ESCALATION_CODES = /* @__PURE__ */ new Set([403, 429, 999]);
 var AsyncSemaphore = class {
   constructor(maxConcurrency) {
     this.maxConcurrency = maxConcurrency;
@@ -740,6 +824,7 @@ var HttpEngine = class {
   defaultProxyTier;
   escalateToDatacenterOnBlock;
   proxyConfigInput;
+  customProxyUrls;
   customDatacenterResolver;
   semaphore;
   publicDnsCache = /* @__PURE__ */ new Map();
@@ -764,11 +849,12 @@ var HttpEngine = class {
     this.rejectMediaStreams = options.rejectMediaStreams ?? true;
     this.escalateToDatacenterOnBlock = options.escalateToDatacenterOnBlock ?? true;
     this.proxyConfigInput = options.proxyConfiguration;
+    this.customProxyUrls = options.proxyConfiguration?.proxyUrls?.map((u) => u.trim()).filter(Boolean) ?? [];
     this.customDatacenterResolver = options.datacenterProxyUrlResolver;
     this.semaphore = new AsyncSemaphore(this.maxConcurrency);
     if (options.defaultProxyTier) {
       this.defaultProxyTier = options.defaultProxyTier;
-    } else if (options.proxyConfiguration?.proxyUrls?.length || options.proxyConfiguration?.apifyProxyGroups?.some((g) => /residential/i.test(g))) {
+    } else if (this.customProxyUrls.length > 0 || options.proxyConfiguration?.apifyProxyGroups?.some((g) => /residential/i.test(g))) {
       crawleeLog2.warning(
         "[HttpEngine][CostGuard] Residential/custom proxy detected in input ($8+/GB risk). Media streams & oversize responses remain strictly blocked."
       );
@@ -814,9 +900,9 @@ var HttpEngine = class {
     if (tier === "direct") {
       return getEnvProxyUrl(targetUrl);
     }
-    if (tier === "custom" && this.proxyConfigInput?.proxyUrls?.length) {
-      const idx = (Math.max(1, this.totalRequests) - 1) % this.proxyConfigInput.proxyUrls.length;
-      return this.proxyConfigInput.proxyUrls[idx];
+    if (tier === "custom" && this.customProxyUrls.length > 0) {
+      const idx = (Math.max(1, this.totalRequests) - 1) % this.customProxyUrls.length;
+      return this.customProxyUrls[idx];
     }
     if (this.customDatacenterResolver) {
       const resolved = await this.customDatacenterResolver();
@@ -826,12 +912,16 @@ var HttpEngine = class {
       const configuredGroups = this.proxyConfigInput?.apifyProxyGroups?.filter(Boolean);
       const selectedGroups = tier === "custom" ? configuredGroups : configuredGroups?.filter((group) => !/residential/i.test(group));
       const groups = selectedGroups && selectedGroups.length > 0 ? selectedGroups : void 0;
-      const cacheKey = groups ? groups.join(",") : "__AUTO__";
+      const countryCode = this.proxyConfigInput?.apifyProxyCountry?.trim().toUpperCase() || void 0;
+      const cacheKey = `${groups ? groups.join(",") : "__AUTO__"}::${countryCode ?? "__ANY__"}`;
       let pending = this.apifyProxyCache.get(cacheKey);
       if (!pending) {
         pending = (async () => {
           try {
-            const cfg = groups ? await Actor2.createProxyConfiguration({ groups }) : await Actor2.createProxyConfiguration();
+            const proxyOpts = {};
+            if (groups) proxyOpts.groups = groups;
+            if (countryCode) proxyOpts.countryCode = countryCode;
+            const cfg = Object.keys(proxyOpts).length > 0 ? await Actor2.createProxyConfiguration(proxyOpts) : await Actor2.createProxyConfiguration();
             return cfg ?? null;
           } catch (err) {
             crawleeLog2.warning(
@@ -1257,7 +1347,8 @@ function buildMcpServerInstance(definition, reqHeaders, toolCapacity, signal, op
             http: httpEngine,
             billing,
             log,
-            requestHeaders: reqHeaders
+            requestHeaders: reqHeaders,
+            isAborting: () => signal.aborted || billing.isBudgetExhausted()
           });
           const billableItems = [];
           let partial = false;
@@ -1385,7 +1476,16 @@ async function startStandbyServer(definition, options = {}) {
         } catch {
           normalizedOrigin = void 0;
         }
-        const sameOrigin = normalizedOrigin === `http://${authority}` || cloud && normalizedOrigin === `https://${authority}`;
+        let sameOrigin = false;
+        if (authority && normalizedOrigin) {
+          try {
+            const httpOrigin = new URL(`http://${authority}`).origin;
+            const httpsOrigin = cloud ? new URL(`https://${authority}`).origin : void 0;
+            sameOrigin = normalizedOrigin === httpOrigin || httpsOrigin !== void 0 && normalizedOrigin === httpsOrigin;
+          } catch {
+            sameOrigin = false;
+          }
+        }
         if (!normalizedOrigin || !sameOrigin && !trustedOrigins.has(normalizedOrigin)) {
           sendJson(res, 403, { error: "Unrecognized Standby origin" });
           return;
@@ -1590,42 +1690,123 @@ async function runDualModeActor(definition) {
       isAborting: () => aborting || billing.isBudgetExhausted()
     });
     const telemetry = billing.printMarginReport();
-    await Actor3.setValue("RUN_SUMMARY", {
-      ...telemetry,
-      ...aborting ? { aborted: true } : {},
-      httpStats: httpEngine.getStats(),
-      ...customSummary ?? {}
-    });
-    await Actor3.exit();
+    await saveRunSummaryBounded(
+      {
+        ...telemetry,
+        ...aborting ? { aborted: true } : {},
+        httpStats: httpEngine.getStats(),
+        ...customSummary ?? {}
+      },
+      log
+    );
+    abortController.abort();
+    await exitActorBounded(0);
   } catch (err) {
     if (aborting) {
       log.warning(`[DualModeRunner] Run aborted cleanly during execution.`);
       if (billing && httpEngine) {
         const telemetry = billing.printMarginReport();
-        await Actor3.setValue("RUN_SUMMARY", {
-          ...telemetry,
-          aborted: true,
-          httpStats: httpEngine.getStats()
-        }).catch(() => void 0);
+        await saveRunSummaryBounded(
+          {
+            ...telemetry,
+            aborted: true,
+            httpStats: httpEngine.getStats()
+          },
+          log
+        );
       }
-      await Actor3.exit();
+      abortController.abort();
+      await exitActorBounded(0);
       return;
     }
     const message = err instanceof Error ? err.message : String(err);
     log.error(`[DualModeRunner] Batch run failed: ${message}`);
-    await Actor3.fail(message);
+    if (billing && httpEngine) {
+      const telemetry = billing.printMarginReport();
+      await saveRunSummaryBounded(
+        {
+          ...telemetry,
+          failed: true,
+          error: message,
+          httpStats: httpEngine.getStats()
+        },
+        log
+      );
+    }
+    abortController.abort();
+    await failActorBounded(message);
   } finally {
     Actor3.off("aborting", onBatchAborting);
   }
 }
+async function saveRunSummaryBounded(payload, log, timeoutMs = 8e3) {
+  let timer;
+  try {
+    await Promise.race([
+      Actor3.setValue("RUN_SUMMARY", payload),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`RUN_SUMMARY write timed out after ${timeoutMs}ms`)), timeoutMs);
+        timer.unref?.();
+      })
+    ]);
+  } catch (err) {
+    log.warning(
+      `[DualModeRunner] Skipping RUN_SUMMARY persistence: ${err instanceof Error ? err.message : String(err)}`
+    );
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+async function exitActorBounded(exitCode, timeoutMs = 1e4) {
+  const watchdog = Actor3.isAtHome() ? setTimeout(() => {
+    process.exit(exitCode);
+  }, timeoutMs) : void 0;
+  watchdog?.unref?.();
+  try {
+    await Actor3.exit();
+  } finally {
+    if (watchdog) clearTimeout(watchdog);
+  }
+}
+async function failActorBounded(message, timeoutMs = 1e4) {
+  const watchdog = Actor3.isAtHome() ? setTimeout(() => {
+    process.exit(1);
+  }, timeoutMs) : void 0;
+  watchdog?.unref?.();
+  try {
+    await Actor3.fail(message);
+  } finally {
+    if (watchdog) clearTimeout(watchdog);
+  }
+}
 
 // ../../packages/actor-core/src/types.ts
+import { z } from "zod";
+var ProxyConfigurationSchema = z.object({
+  useApifyProxy: z.boolean().optional(),
+  apifyProxyGroups: z.array(z.string()).optional(),
+  apifyProxyCountry: z.string().trim().regex(/^[a-zA-Z]{2}$/, "Must be a 2-letter ISO country code").transform((s) => s.toUpperCase()).optional(),
+  proxyUrls: z.array(z.string()).optional()
+}).optional();
+function cleanStringList(minItems = 0) {
+  const base = minItems > 0 ? z.array(z.string().min(1)).min(minItems) : z.array(z.string().min(1)).default([]);
+  return z.preprocess(
+    (v) => Array.isArray(v) ? v.map((x) => typeof x === "string" ? x.trim() : x).filter((x) => x !== "") : v,
+    base
+  );
+}
 function defineMcpTool(tool) {
   return tool;
 }
 
+// ../../packages/actor-core/src/index.ts
+function isAbortError(err) {
+  if (!(err instanceof Error)) return false;
+  return err.name === "AbortError" || /\baborted\b/i.test(err.message);
+}
+
 // src/actor-definition.ts
-import { z } from "zod";
+import { z as z2 } from "zod";
 
 // src/shopify-client.ts
 function normalizeStoreOrigin(raw) {
@@ -1736,7 +1917,13 @@ async function* streamShopifyStoreProducts(http2, params) {
   const collectionPath = effectiveCollection ? `/collections/${encodeURIComponent(effectiveCollection)}/products.json` : "/products.json";
   let yielded = 0;
   const seenIds = /* @__PURE__ */ new Set();
-  const limit = Math.min(250, Math.max(20, maxProducts));
+  const limit = Math.min(
+    250,
+    Math.max(
+      1,
+      params.onlyInStock ? Math.max(20, maxProducts) : params.pageLimitHint !== void 0 ? Math.max(1, Math.min(maxProducts, params.pageLimitHint)) : Math.max(20, maxProducts)
+    )
+  );
   const maxPages = Math.min(
     80,
     Math.max(20, Math.ceil(maxProducts * (params.onlyInStock ? 2 : 1) / 25) + 2)
@@ -1753,6 +1940,7 @@ async function* streamShopifyStoreProducts(http2, params) {
         maxRetries: 3
       });
     } catch (error) {
+      if (isAbortError(error)) throw error;
       throw new ShopifyCatalogError(`${normalized.domain} page ${page}: ${error instanceof Error ? error.message : String(error)}`);
     }
     if (res.statusCode !== 200) {
@@ -1790,17 +1978,13 @@ async function scrapeShopifyStoreProducts(http2, params) {
 }
 
 // src/actor-definition.ts
-var ShopifyProductsInputSchema = z.object({
-  storeUrls: z.array(z.string().min(1)).min(1).default(["https://www.allbirds.com"]).describe("One or more Shopify store domains or URLs (e.g., allbirds.com, gymshark.com, colourpop.com)"),
-  collectionHandle: z.string().optional().describe('Optional Shopify collection handle (e.g. "best-sellers", "mens-runners")'),
-  maxProductsPerStore: z.number().int().min(1).max(2e3).default(25),
-  onlyInStock: z.boolean().default(false).describe("Return only products with at least 1 in-stock variant"),
-  maxTotalChargeUsd: z.number().positive().optional(),
-  proxyConfiguration: z.object({
-    useApifyProxy: z.boolean().optional(),
-    apifyProxyGroups: z.array(z.string()).optional(),
-    proxyUrls: z.array(z.string()).optional()
-  }).optional()
+var ShopifyProductsInputSchema = z2.object({
+  storeUrls: cleanStringList(1).default(["https://www.allbirds.com"]).describe("One or more Shopify store domains or URLs (e.g., allbirds.com, gymshark.com, colourpop.com)"),
+  collectionHandle: z2.string().optional().describe('Optional Shopify collection handle (e.g. "best-sellers", "mens-runners")'),
+  maxProductsPerStore: z2.number().int().min(1).max(2e3).default(25),
+  onlyInStock: z2.boolean().default(false).describe("Return only products with at least 1 in-stock variant"),
+  maxTotalChargeUsd: z2.number().positive().optional(),
+  proxyConfiguration: ProxyConfigurationSchema
 });
 var shopifyProductsActorDefinition = {
   name: "shopify-store-products-scraper",
@@ -1836,15 +2020,32 @@ var shopifyProductsActorDefinition = {
       else if (isAborting()) stopReason = "cancelled";
       return stopReason !== void 0;
     };
-    for (const storeUrl of input.storeUrls) {
+    const seenStoreTargets = /* @__PURE__ */ new Set();
+    const dedupedStoreUrls = [];
+    for (const rawUrl of input.storeUrls) {
+      const norm = normalizeStoreOrigin(rawUrl);
+      if (!norm) {
+        dedupedStoreUrls.push(rawUrl);
+        continue;
+      }
+      const effectiveCollection = (input.collectionHandle?.trim() || norm.collectionHandle || "").toLowerCase();
+      const targetKey = `${norm.domain}::${effectiveCollection}`;
+      if (seenStoreTargets.has(targetKey)) continue;
+      seenStoreTargets.add(targetKey);
+      dedupedStoreUrls.push(rawUrl);
+    }
+    for (const storeUrl of dedupedStoreUrls) {
       if (shouldStop()) break;
       const domain = normalizeStoreOrigin(storeUrl)?.domain ?? null;
+      const affordable = billing.estimateMaxAffordableItems("product-scraped");
+      const pageLimitHint = Number.isFinite(affordable) && affordable > 0 ? Math.min(250, Math.min(input.maxProductsPerStore, affordable)) : void 0;
       let storePushed = 0;
       try {
         const products = streamShopifyStoreProducts(http2, {
           storeUrl,
           collectionHandle: input.collectionHandle,
           maxProducts: input.maxProductsPerStore,
+          pageLimitHint,
           onlyInStock: input.onlyInStock,
           shouldStop
         });
@@ -1882,12 +2083,12 @@ var shopifyProductsActorDefinition = {
       storesPartial: storeResults.filter((s) => s.status === "partial").length,
       storesFailed: storeResults.filter((s) => s.status === "failed").length,
       storesInterrupted,
-      storesNotAttempted: input.storeUrls.length - storeResults.length,
+      storesNotAttempted: dedupedStoreUrls.length - storeResults.length,
       stopReason: stopReason ?? null,
       totalProductsEmitted: totalEmitted,
       storeResults
     };
-    if (summary.storesFailed > 0 && summary.storesFailed === input.storeUrls.length) {
+    if (summary.storesFailed > 0 && summary.storesFailed === dedupedStoreUrls.length) {
       log.error("[ShopifyProducts] All requested stores failed", summary);
       throw new Error(`All ${summary.storesFailed} requested Shopify stores failed. ${storeResults[0]?.reason}`);
     }
@@ -1899,12 +2100,12 @@ var shopifyProductsActorDefinition = {
       name: "scrape_shopify_store_products",
       description: "Extract products, prices, discounts, SKU variants, and stock availability from any public Shopify store domain.",
       inputShape: {
-        storeUrl: z.string().min(1).describe('Shopify store domain or URL (e.g., "allbirds.com")'),
-        collectionHandle: z.string().optional().describe("Optional collection slug"),
-        maxProducts: z.number().int().min(1).max(100).default(15),
-        onlyInStock: z.boolean().default(false)
+        storeUrl: z2.string().min(1).describe('Shopify store domain or URL (e.g., "allbirds.com")'),
+        collectionHandle: z2.string().optional().describe("Optional collection slug"),
+        maxProducts: z2.number().int().min(1).max(100).default(15),
+        onlyInStock: z2.boolean().default(false)
       },
-      handler: async ({ args, http: http2, billing }) => {
+      handler: async ({ args, http: http2, billing, isAborting }) => {
         const affordable = billing.estimateMaxAffordableItems("product-scraped");
         if (affordable <= 0) {
           return {
@@ -1913,12 +2114,14 @@ var shopifyProductsActorDefinition = {
             summaryText: `Budget insufficient to extract products from Shopify store "${args.storeUrl}".`
           };
         }
+        const maxProducts = Math.min(args.maxProducts, affordable);
         const products = await scrapeShopifyStoreProducts(http2, {
           storeUrl: args.storeUrl,
           collectionHandle: args.collectionHandle,
-          maxProducts: Math.min(args.maxProducts, affordable),
+          maxProducts,
+          pageLimitHint: maxProducts,
           onlyInStock: args.onlyInStock,
-          shouldStop: () => billing.isBudgetExhausted()
+          shouldStop: () => Boolean(isAborting?.()) || billing.isBudgetExhausted()
         });
         return {
           items: products,

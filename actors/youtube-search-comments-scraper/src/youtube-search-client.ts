@@ -64,8 +64,9 @@ export function extractVideoIdFromUrl(raw: string): string | null {
     let candidate: string | undefined | null;
     if (host === 'youtu.be') candidate = kind;
     if (host === 'youtube.com' || host === 'youtube-nocookie.com' || host === 'music.youtube.com') {
-      if (kind === 'watch') {
-        candidate = url.searchParams.get('v');
+      const vParam = url.searchParams.get('v');
+      if (vParam && /^[A-Za-z0-9_-]{11}$/.test(vParam)) {
+        candidate = vParam;
       } else if (kind === 'attribution_link') {
         const inner = url.searchParams.get('u');
         if (inner) {
@@ -165,13 +166,54 @@ export function parseYoutubeSearchResponse(
         let channelName = 'Unknown';
         let viewCountText: string | null = null;
         let publishedTimeText: string | null = null;
-        for (const row of lv.metadata?.lockupMetadataViewModel?.metadata?.contentMetadataViewModel?.metadataRows ?? []) {
-          for (const part of row?.metadataParts ?? []) {
-            const txt = readRunsText(part?.text);
-            if (!txt) continue;
-            if (/views?|watching/i.test(txt) && !viewCountText) viewCountText = txt;
-            else if (/ago|streamed|premiered/i.test(txt) && !publishedTimeText) publishedTimeText = txt;
-            else if (channelName === 'Unknown') channelName = txt;
+        const metadataRows = Array.isArray(
+          lv.metadata?.lockupMetadataViewModel?.metadata?.contentMetadataViewModel?.metadataRows,
+        )
+          ? lv.metadata.lockupMetadataViewModel.metadata.contentMetadataViewModel.metadataRows
+          : [];
+        const VIEW_METRIC_RE =
+          /(?:\d[\d.,\s]*[KMB万億]?|\bno\b)\s*(?:views?|watching|回視聴|次观看|次觀看|visualizaciones|vues|Aufrufe|조회|visualizações)/i;
+        const TIME_METRIC_RE =
+          /(?:\d+\s*(?:second|minute|hour|day|week|month|year)s?\s*ago|\b(?:streamed|premiered|live)\b|前|il y a\s+\d+|vor\s+\d+|hace\s+\d+|há\s+\d+|刚刚|昨天)/i;
+
+        // Row 0 is structurally the channel/byline row; Row 1+ holds view count and publish time metrics.
+        for (let rowIdx = 0; rowIdx < metadataRows.length; rowIdx++) {
+          const parts = (metadataRows[rowIdx]?.metadataParts ?? [])
+            .map((part: any) => readRunsText(part?.text))
+            .filter(Boolean) as string[];
+          if (parts.length === 0) continue;
+
+          if (rowIdx === 0) {
+            const first = parts[0]!;
+            if (!VIEW_METRIC_RE.test(first) && !TIME_METRIC_RE.test(first)) {
+              channelName = first;
+            }
+            for (const txt of parts.slice(channelName === first ? 1 : 0)) {
+              if (!viewCountText && VIEW_METRIC_RE.test(txt)) viewCountText = txt;
+              else if (!publishedTimeText && TIME_METRIC_RE.test(txt)) publishedTimeText = txt;
+            }
+            continue;
+          }
+
+          const unmatchedMetrics: string[] = [];
+          for (const txt of parts) {
+            if (!viewCountText && VIEW_METRIC_RE.test(txt)) {
+              viewCountText = txt;
+            } else if (!publishedTimeText && TIME_METRIC_RE.test(txt)) {
+              publishedTimeText = txt;
+            } else {
+              unmatchedMetrics.push(txt);
+            }
+          }
+          // Non-English locale positional fallback on metric rows (e.g., ["12万 次", "3 天"])
+          for (const txt of unmatchedMetrics) {
+            if (!viewCountText && /\d/.test(txt)) {
+              viewCountText = txt;
+            } else if (!publishedTimeText) {
+              publishedTimeText = txt;
+            } else if (channelName === 'Unknown') {
+              channelName = txt;
+            }
           }
         }
         const avatarBrowse =
@@ -269,7 +311,30 @@ export function parseYoutubeSearchResponse(
 }
 
 export function extractCommentPanelToken(nextPayload: unknown): string | null {
-  const panels = (nextPayload as Record<string, any>)?.engagementPanels;
+  const root = nextPayload as Record<string, any>;
+
+  // 1. Primary watch-next comment section (twoColumnWatchNextResults)
+  const watchResults =
+    root?.contents?.twoColumnWatchNextResults?.results?.results?.contents;
+  if (Array.isArray(watchResults)) {
+    for (const item of watchResults) {
+      const section = item?.itemSectionRenderer;
+      if (!section) continue;
+      if (
+        section.sectionIdentifier === 'comment-item-section' ||
+        section.targetId === 'comments-section'
+      ) {
+        const contents = Array.isArray(section.contents) ? section.contents : [];
+        for (const entry of contents) {
+          const tok = entry?.continuationItemRenderer?.continuationEndpoint?.continuationCommand?.token;
+          if (typeof tok === 'string' && tok.length > 0) return tok;
+        }
+      }
+    }
+  }
+
+  // 2. Engagement panels fallback
+  const panels = root?.engagementPanels;
   if (!Array.isArray(panels)) return null;
   for (const p of panels) {
     const str = JSON.stringify(p);

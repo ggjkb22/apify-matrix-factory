@@ -35,7 +35,7 @@ function runBaselineSanityCheck(item, requiredFields) {
     return { valid: false, reason: "Payload object has zero keys" };
   }
   const statusCandidate = record.statusCode ?? record.httpStatus ?? record.status;
-  if (typeof statusCandidate === "number" && statusCandidate >= 400 && statusCandidate <= 599) {
+  if (typeof statusCandidate === "number" && (statusCandidate >= 400 && statusCandidate <= 599 || statusCandidate === 999)) {
     return { valid: false, reason: `Upstream returned error HTTP status ${statusCandidate}` };
   }
   if (record.isBlocked === true || record.isError === true) {
@@ -254,6 +254,85 @@ var BillingGuard = class {
       }
     }
     return cap;
+  }
+  /**
+   * Estimates how many times a multi-event bundle can be charged within the remaining budget,
+   * optionally after reserving one-time events (such as channel or app metadata lookups).
+   */
+  estimateMaxAffordableBundle(bundleEvents, options) {
+    const entries = Object.entries(bundleEvents).filter(([, count]) => Number.isFinite(count) && count > 0);
+    if (entries.length === 0) return 0;
+    const datasetItemsPerBundle = options?.datasetItemsPerBundle ?? 1;
+    const reserveDatasetItems = Math.max(0, Math.floor(options?.reserveDatasetItems ?? 0));
+    const reserveEvents = options?.reserveEvents ?? {};
+    if (datasetItemsPerBundle > 0 && this.budgetExhausted) return 0;
+    let bundlePriceUsd = 0;
+    for (const [name, count] of entries) {
+      if (!Object.hasOwn(this.events, name) || this.exhaustedEvents.has(name)) {
+        return 0;
+      }
+      bundlePriceUsd += this.events[name].priceUsd * count;
+    }
+    let reservePriceUsd = 0;
+    for (const [name, count] of Object.entries(reserveEvents)) {
+      if (!Number.isFinite(count) || count <= 0) continue;
+      if (!Object.hasOwn(this.events, name) || this.exhaustedEvents.has(name)) {
+        return 0;
+      }
+      reservePriceUsd += this.events[name].priceUsd * count;
+    }
+    let cap = Infinity;
+    if (datasetItemsPerBundle > 0 && this.maxPaidDatasetItems !== void 0) {
+      const remainingItems = Math.max(
+        0,
+        Math.floor(this.maxPaidDatasetItems) - this.totalDatasetItemsCharged - reserveDatasetItems
+      );
+      cap = Math.min(cap, Math.floor(remainingItems / datasetItemsPerBundle));
+    }
+    if (this.maxTotalChargeUsd !== void 0) {
+      const capNano = toSafeNanoUsd(this.maxTotalChargeUsd);
+      const spentNano = this.getSpentNanoUsd();
+      const reserveNano = toSafeNanoUsd(reservePriceUsd);
+      const bundleNano = toSafeNanoUsd(bundlePriceUsd);
+      if (capNano !== void 0 && spentNano !== void 0 && reserveNano !== void 0 && bundleNano !== void 0 && (bundlePriceUsd === 0 || bundleNano > 0)) {
+        const remainingNano = capNano - spentNano - reserveNano;
+        if (remainingNano < 0) return 0;
+        if (bundleNano > 0) {
+          cap = Math.min(cap, Math.floor(remainingNano / bundleNano));
+        } else if (capNano === 0) {
+          return 0;
+        }
+      } else {
+        const remaining = this.maxTotalChargeUsd - this.getExactGrossRevenueUsd() - reservePriceUsd;
+        const scaleEps = Math.max(Number.EPSILON, Math.abs(this.maxTotalChargeUsd) * Number.EPSILON * 4);
+        if (remaining < -scaleEps) return 0;
+        if (bundlePriceUsd > 0) {
+          cap = Math.min(cap, Math.max(0, Math.floor((remaining + scaleEps) / bundlePriceUsd)));
+        } else if (this.maxTotalChargeUsd === 0) {
+          return 0;
+        }
+      }
+    }
+    if (!this.simulationMode && !this.chargeAdapter) {
+      const manager = Actor.getChargingManager();
+      if (!manager.isMultiTenant) {
+        let minEstimatedRemainingUsd = Infinity;
+        for (const [name, count] of entries) {
+          const eventLimit = Math.max(0, manager.calculateMaxEventChargeCountWithinLimit(name));
+          const reservedForEvent = Math.max(0, reserveEvents[name] ?? 0);
+          cap = Math.min(cap, Math.floor(Math.max(0, eventLimit - reservedForEvent) / count));
+          const price = this.events[name].priceUsd;
+          if (price > 0 && Number.isFinite(eventLimit)) {
+            minEstimatedRemainingUsd = Math.min(minEstimatedRemainingUsd, (eventLimit + 1) * price);
+          }
+        }
+        if (Number.isFinite(minEstimatedRemainingUsd) && this.maxTotalChargeUsd === void 0 && bundlePriceUsd > 0) {
+          const remAfterReserve = Math.max(0, minEstimatedRemainingUsd - reservePriceUsd);
+          cap = Math.min(cap, Math.floor(remAfterReserve / bundlePriceUsd));
+        }
+      }
+    }
+    return Math.max(0, cap);
   }
   getGrossRevenueUsd() {
     return Math.round(this.getExactGrossRevenueUsd() * 1e6) / 1e6;
@@ -584,7 +663,12 @@ async function pinPublicTarget(origin, localProxyUrl, cache) {
   if (family) {
     addresses = [{ address: host, family }];
   } else if (resolverUrl && localProxyUrl) {
-    const resolver = new URL(resolverUrl);
+    let resolver;
+    try {
+      resolver = new URL(resolverUrl);
+    } catch {
+      throw new Error("[TargetGuard] Invalid ACTOR_PUBLIC_DNS_RESOLVER_URL");
+    }
     if (resolver.protocol !== "https:") throw new Error("[TargetGuard] Public DNS resolver must use HTTPS");
     addresses = await resolvePublicDns(name, localProxyUrl, resolver, cache);
   } else {
@@ -635,7 +719,7 @@ var BROWSER_PROFILES = [
   }
 ];
 var RETRIABLE_STATUS_CODES = /* @__PURE__ */ new Set([408, 425, 429, 500, 502, 503, 504]);
-var BLOCK_ESCALATION_CODES = /* @__PURE__ */ new Set([403, 429]);
+var BLOCK_ESCALATION_CODES = /* @__PURE__ */ new Set([403, 429, 999]);
 var AsyncSemaphore = class {
   constructor(maxConcurrency) {
     this.maxConcurrency = maxConcurrency;
@@ -740,6 +824,7 @@ var HttpEngine = class {
   defaultProxyTier;
   escalateToDatacenterOnBlock;
   proxyConfigInput;
+  customProxyUrls;
   customDatacenterResolver;
   semaphore;
   publicDnsCache = /* @__PURE__ */ new Map();
@@ -764,11 +849,12 @@ var HttpEngine = class {
     this.rejectMediaStreams = options.rejectMediaStreams ?? true;
     this.escalateToDatacenterOnBlock = options.escalateToDatacenterOnBlock ?? true;
     this.proxyConfigInput = options.proxyConfiguration;
+    this.customProxyUrls = options.proxyConfiguration?.proxyUrls?.map((u) => u.trim()).filter(Boolean) ?? [];
     this.customDatacenterResolver = options.datacenterProxyUrlResolver;
     this.semaphore = new AsyncSemaphore(this.maxConcurrency);
     if (options.defaultProxyTier) {
       this.defaultProxyTier = options.defaultProxyTier;
-    } else if (options.proxyConfiguration?.proxyUrls?.length || options.proxyConfiguration?.apifyProxyGroups?.some((g) => /residential/i.test(g))) {
+    } else if (this.customProxyUrls.length > 0 || options.proxyConfiguration?.apifyProxyGroups?.some((g) => /residential/i.test(g))) {
       crawleeLog2.warning(
         "[HttpEngine][CostGuard] Residential/custom proxy detected in input ($8+/GB risk). Media streams & oversize responses remain strictly blocked."
       );
@@ -814,9 +900,9 @@ var HttpEngine = class {
     if (tier === "direct") {
       return getEnvProxyUrl(targetUrl);
     }
-    if (tier === "custom" && this.proxyConfigInput?.proxyUrls?.length) {
-      const idx = (Math.max(1, this.totalRequests) - 1) % this.proxyConfigInput.proxyUrls.length;
-      return this.proxyConfigInput.proxyUrls[idx];
+    if (tier === "custom" && this.customProxyUrls.length > 0) {
+      const idx = (Math.max(1, this.totalRequests) - 1) % this.customProxyUrls.length;
+      return this.customProxyUrls[idx];
     }
     if (this.customDatacenterResolver) {
       const resolved = await this.customDatacenterResolver();
@@ -826,12 +912,16 @@ var HttpEngine = class {
       const configuredGroups = this.proxyConfigInput?.apifyProxyGroups?.filter(Boolean);
       const selectedGroups = tier === "custom" ? configuredGroups : configuredGroups?.filter((group) => !/residential/i.test(group));
       const groups = selectedGroups && selectedGroups.length > 0 ? selectedGroups : void 0;
-      const cacheKey = groups ? groups.join(",") : "__AUTO__";
+      const countryCode = this.proxyConfigInput?.apifyProxyCountry?.trim().toUpperCase() || void 0;
+      const cacheKey = `${groups ? groups.join(",") : "__AUTO__"}::${countryCode ?? "__ANY__"}`;
       let pending = this.apifyProxyCache.get(cacheKey);
       if (!pending) {
         pending = (async () => {
           try {
-            const cfg = groups ? await Actor2.createProxyConfiguration({ groups }) : await Actor2.createProxyConfiguration();
+            const proxyOpts = {};
+            if (groups) proxyOpts.groups = groups;
+            if (countryCode) proxyOpts.countryCode = countryCode;
+            const cfg = Object.keys(proxyOpts).length > 0 ? await Actor2.createProxyConfiguration(proxyOpts) : await Actor2.createProxyConfiguration();
             return cfg ?? null;
           } catch (err) {
             crawleeLog2.warning(
@@ -1257,7 +1347,8 @@ function buildMcpServerInstance(definition, reqHeaders, toolCapacity, signal, op
             http: httpEngine,
             billing,
             log,
-            requestHeaders: reqHeaders
+            requestHeaders: reqHeaders,
+            isAborting: () => signal.aborted || billing.isBudgetExhausted()
           });
           const billableItems = [];
           let partial = false;
@@ -1385,7 +1476,16 @@ async function startStandbyServer(definition, options = {}) {
         } catch {
           normalizedOrigin = void 0;
         }
-        const sameOrigin = normalizedOrigin === `http://${authority}` || cloud && normalizedOrigin === `https://${authority}`;
+        let sameOrigin = false;
+        if (authority && normalizedOrigin) {
+          try {
+            const httpOrigin = new URL(`http://${authority}`).origin;
+            const httpsOrigin = cloud ? new URL(`https://${authority}`).origin : void 0;
+            sameOrigin = normalizedOrigin === httpOrigin || httpsOrigin !== void 0 && normalizedOrigin === httpsOrigin;
+          } catch {
+            sameOrigin = false;
+          }
+        }
         if (!normalizedOrigin || !sameOrigin && !trustedOrigins.has(normalizedOrigin)) {
           sendJson(res, 403, { error: "Unrecognized Standby origin" });
           return;
@@ -1590,41 +1690,120 @@ async function runDualModeActor(definition) {
       isAborting: () => aborting || billing.isBudgetExhausted()
     });
     const telemetry = billing.printMarginReport();
-    await Actor3.setValue("RUN_SUMMARY", {
-      ...telemetry,
-      ...aborting ? { aborted: true } : {},
-      httpStats: httpEngine.getStats(),
-      ...customSummary ?? {}
-    });
-    await Actor3.exit();
+    await saveRunSummaryBounded(
+      {
+        ...telemetry,
+        ...aborting ? { aborted: true } : {},
+        httpStats: httpEngine.getStats(),
+        ...customSummary ?? {}
+      },
+      log
+    );
+    abortController.abort();
+    await exitActorBounded(0);
   } catch (err) {
     if (aborting) {
       log.warning(`[DualModeRunner] Run aborted cleanly during execution.`);
       if (billing && httpEngine) {
         const telemetry = billing.printMarginReport();
-        await Actor3.setValue("RUN_SUMMARY", {
-          ...telemetry,
-          aborted: true,
-          httpStats: httpEngine.getStats()
-        }).catch(() => void 0);
+        await saveRunSummaryBounded(
+          {
+            ...telemetry,
+            aborted: true,
+            httpStats: httpEngine.getStats()
+          },
+          log
+        );
       }
-      await Actor3.exit();
+      abortController.abort();
+      await exitActorBounded(0);
       return;
     }
     const message = err instanceof Error ? err.message : String(err);
     log.error(`[DualModeRunner] Batch run failed: ${message}`);
-    await Actor3.fail(message);
+    if (billing && httpEngine) {
+      const telemetry = billing.printMarginReport();
+      await saveRunSummaryBounded(
+        {
+          ...telemetry,
+          failed: true,
+          error: message,
+          httpStats: httpEngine.getStats()
+        },
+        log
+      );
+    }
+    abortController.abort();
+    await failActorBounded(message);
   } finally {
     Actor3.off("aborting", onBatchAborting);
   }
 }
+async function saveRunSummaryBounded(payload, log, timeoutMs = 8e3) {
+  let timer;
+  try {
+    await Promise.race([
+      Actor3.setValue("RUN_SUMMARY", payload),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`RUN_SUMMARY write timed out after ${timeoutMs}ms`)), timeoutMs);
+        timer.unref?.();
+      })
+    ]);
+  } catch (err) {
+    log.warning(
+      `[DualModeRunner] Skipping RUN_SUMMARY persistence: ${err instanceof Error ? err.message : String(err)}`
+    );
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+async function exitActorBounded(exitCode, timeoutMs = 1e4) {
+  const watchdog = Actor3.isAtHome() ? setTimeout(() => {
+    process.exit(exitCode);
+  }, timeoutMs) : void 0;
+  watchdog?.unref?.();
+  try {
+    await Actor3.exit();
+  } finally {
+    if (watchdog) clearTimeout(watchdog);
+  }
+}
+async function failActorBounded(message, timeoutMs = 1e4) {
+  const watchdog = Actor3.isAtHome() ? setTimeout(() => {
+    process.exit(1);
+  }, timeoutMs) : void 0;
+  watchdog?.unref?.();
+  try {
+    await Actor3.fail(message);
+  } finally {
+    if (watchdog) clearTimeout(watchdog);
+  }
+}
 
 // ../../packages/actor-core/src/types.ts
+import { z } from "zod";
+var ProxyConfigurationSchema = z.object({
+  useApifyProxy: z.boolean().optional(),
+  apifyProxyGroups: z.array(z.string()).optional(),
+  apifyProxyCountry: z.string().trim().regex(/^[a-zA-Z]{2}$/, "Must be a 2-letter ISO country code").transform((s) => s.toUpperCase()).optional(),
+  proxyUrls: z.array(z.string()).optional()
+}).optional();
+function cleanStringList(minItems = 0) {
+  const base = minItems > 0 ? z.array(z.string().min(1)).min(minItems) : z.array(z.string().min(1)).default([]);
+  return z.preprocess(
+    (v) => Array.isArray(v) ? v.map((x) => typeof x === "string" ? x.trim() : x).filter((x) => x !== "") : v,
+    base
+  );
+}
 function defineMcpTool(tool) {
   return tool;
 }
 
 // ../../packages/actor-core/src/index.ts
+function isAbortError(err) {
+  if (!(err instanceof Error)) return false;
+  return err.name === "AbortError" || /\baborted\b/i.test(err.message);
+}
 function withTargetDefaults(input, targetKeys, defaults) {
   if (!input || typeof input !== "object" || Array.isArray(input)) return input;
   const record = input;
@@ -1632,7 +1811,7 @@ function withTargetDefaults(input, targetKeys, defaults) {
 }
 
 // src/actor-definition.ts
-import { z } from "zod";
+import { z as z2 } from "zod";
 
 // src/email-verifier-client.ts
 import { domainToASCII } from "url";
@@ -1792,7 +1971,7 @@ var DOMAIN_TYPO_MAP = {
   "icoud.com": "icloud.com",
   "protonmial.com": "protonmail.com"
 };
-var EMAIL_SYNTAX_RE = /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*\.(?:[a-zA-Z]{2,63}|xn--[a-zA-Z0-9-]{2,59})$/;
+var EMAIL_SYNTAX_RE = /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*\.(?:[a-zA-Z]{2,63}|xn--[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,57}[a-zA-Z0-9])?)$/;
 var SINKHOLE_MX_HOSTS = /* @__PURE__ */ new Set(["localhost", "0.0.0.0", "~"]);
 function isValidMxTargetHost(host) {
   if (!host || host === "." || SINKHOLE_MX_HOSTS.has(host)) return false;
@@ -1827,11 +2006,13 @@ function normalizeCandidateEmail(raw) {
 function parseBulkEmailsText(rawText) {
   if (!rawText || !rawText.trim()) return [];
   const found = /* @__PURE__ */ new Set();
-  for (const m of rawText.matchAll(/[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+/gi)) {
-    const email = m[0].replace(/^['*._]+/, "").replace(/['*._]+$/, "").toLowerCase();
+  const pattern = /(?<![\p{L}\p{N}.!#$%&'*+/=?^_`{|}~-])([a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)+)/giu;
+  for (const m of rawText.matchAll(pattern)) {
+    const rawCandidate = (m[1] ?? "").replace(/^['*._]+/, "").replace(/['*._]+$/, "");
+    const email = normalizeCandidateEmail(rawCandidate);
     const local = email.split("@", 1)[0] ?? "";
-    const domain = email.slice(local.length + 1);
-    const labelsOk = domain.split(".").every((lbl) => lbl.length >= 1 && lbl.length <= 63);
+    const domain = email.includes("@") ? email.slice(local.length + 1) : "";
+    const labelsOk = domain.length > 0 && domain.split(".").every((lbl) => lbl.length >= 1 && lbl.length <= 63);
     if (email.length <= 254 && labelsOk && EMAIL_SYNTAX_RE.test(email) && !local.startsWith(".") && !local.endsWith(".") && !local.includes("..")) {
       found.add(email);
     }
@@ -1877,7 +2058,8 @@ async function queryDoh(http2, name, type) {
     if (res.statusCode === 200 && (res.data?.Status === 0 || res.data?.Status === 3)) {
       return res.data;
     }
-  } catch {
+  } catch (err) {
+    if (isAbortError(err)) throw err;
   }
   try {
     const cf = await http2.getJson("https://cloudflare-dns.com/dns-query", {
@@ -1891,7 +2073,8 @@ async function queryDoh(http2, name, type) {
     if (cf.statusCode === 200 && (cf.data?.Status === 0 || cf.data?.Status === 3)) {
       return cf.data;
     }
-  } catch {
+  } catch (err) {
+    if (isAbortError(err)) throw err;
   }
   return null;
 }
@@ -1905,7 +2088,7 @@ function isDisposableDomain(domain) {
 }
 function normalizeDnsTxtData(raw) {
   if (typeof raw !== "string") return "";
-  return raw.trim().replace(/^"|"$/g, "").replace(/"\s+"/g, "").trim();
+  return raw.trim().replace(/^"|"$/g, "").replace(/"\s*"/g, "").trim();
 }
 async function resolveDomainDnsProfile(http2, domain, checkSpfDmarc, cache, inflight) {
   const key = `${domain}|${checkSpfDmarc ? "1" : "0"}`;
@@ -1940,8 +2123,8 @@ async function resolveDomainDnsProfile(http2, domain, checkSpfDmarc, cache, infl
         queryDoh(http2, domain, "TXT"),
         queryDoh(http2, `_dmarc.${domain}`, "TXT")
       ]);
-      hasSpf = txtRes && (txtRes.Answer ?? []).some((a) => a.type === 16 && /^v=spf1\b/i.test(normalizeDnsTxtData(a.data)));
-      hasDmarc = dmarcRes && (dmarcRes.Answer ?? []).some((a) => a.type === 16 && /^v=DMARC1\b/i.test(normalizeDnsTxtData(a.data)));
+      hasSpf = txtRes ? (txtRes.Answer ?? []).some((a) => a.type === 16 && /^v=spf1(?:\s|$)/i.test(normalizeDnsTxtData(a.data))) : null;
+      hasDmarc = dmarcRes ? (dmarcRes.Answer ?? []).some((a) => a.type === 16 && /^v=DMARC1(?:\s*;|$)/i.test(normalizeDnsTxtData(a.data))) : null;
     }
     const profile = {
       hasMx,
@@ -1951,8 +2134,11 @@ async function resolveDomainDnsProfile(http2, domain, checkSpfDmarc, cache, infl
       hasSpf,
       hasDmarc
     };
-    if (cache.size >= 1e4) cache.delete(cache.keys().next().value);
-    cache.set(key, profile);
+    const isTransientSpfDmarcFailure = checkSpfDmarc && hasMx && (hasSpf === null || hasDmarc === null);
+    if (!isTransientSpfDmarcFailure) {
+      if (cache.size >= 1e4) cache.delete(cache.keys().next().value);
+      cache.set(key, profile);
+    }
     return profile;
   })();
   inflight?.set(key, task);
@@ -2064,19 +2250,15 @@ async function verifySingleEmail(http2, rawEmail, options) {
 }
 
 // src/actor-definition.ts
-var inputFields = z.object({
-  emails: z.array(z.string().min(1)).default([]).describe("List of email addresses to validate"),
-  bulkEmailsText: z.string().optional().describe("Optional CSV / newline / raw text paste of emails (auto-extracted & deduplicated)"),
-  checkSpfDmarc: z.boolean().default(true),
-  onlyDeliverable: z.boolean().default(false),
-  maxTotalChargeUsd: z.number().positive().optional(),
-  proxyConfiguration: z.object({
-    useApifyProxy: z.boolean().optional(),
-    apifyProxyGroups: z.array(z.string()).optional(),
-    proxyUrls: z.array(z.string()).optional()
-  }).optional()
+var inputFields = z2.object({
+  emails: cleanStringList(0).describe("List of email addresses to validate"),
+  bulkEmailsText: z2.string().optional().describe("Optional CSV / newline / raw text paste of emails (auto-extracted & deduplicated)"),
+  checkSpfDmarc: z2.boolean().default(true),
+  onlyDeliverable: z2.boolean().default(false),
+  maxTotalChargeUsd: z2.number().positive().optional(),
+  proxyConfiguration: ProxyConfigurationSchema
 });
-var EmailVerifierInputSchema = z.preprocess(
+var EmailVerifierInputSchema = z2.preprocess(
   (input) => withTargetDefaults(input, ["emails", "bulkEmailsText"], {
     emails: ["jan@apify.com", "hello@apify.com", "demo@mailinator.com", "contact@gmial.com"]
   }),
@@ -2116,7 +2298,7 @@ var emailVerifierActorDefinition = {
     let verifiedCount = 0;
     let validCount = 0;
     let dnsFailures = 0;
-    let attemptedCount = 0;
+    let dnsLookupsAttempted = 0;
     const waveSize = 6;
     for (let i = 0; i < uniqueEmails.length; ) {
       if (isAborting() || billing.estimateMaxAffordableItems("email-verified") <= 0) break;
@@ -2124,7 +2306,6 @@ var emailVerifierActorDefinition = {
       const step = input.onlyDeliverable ? waveSize : Math.min(waveSize, Math.max(1, affordable));
       const batch = uniqueEmails.slice(i, i + step);
       i += batch.length;
-      attemptedCount += batch.length;
       const settled = await Promise.all(
         batch.map(async (email) => {
           try {
@@ -2135,7 +2316,7 @@ var emailVerifierActorDefinition = {
             });
             return { ok: true, rec };
           } catch (error) {
-            if (!(error instanceof DnsLookupError)) throw error;
+            if (isAbortError(error) || !(error instanceof DnsLookupError)) throw error;
             return { ok: false, error };
           }
         })
@@ -2145,9 +2326,13 @@ var emailVerifierActorDefinition = {
         if (!item.ok) {
           log.warning(item.error.message);
           dnsFailures += 1;
+          dnsLookupsAttempted += 1;
           continue;
         }
         const rec = item.rec;
+        if (rec.isValidSyntax) {
+          dnsLookupsAttempted += 1;
+        }
         if (input.onlyDeliverable && (rec.status === "invalid" || rec.status === "disposable")) {
           continue;
         }
@@ -2158,7 +2343,7 @@ var emailVerifierActorDefinition = {
         }
       }
     }
-    if (dnsFailures > 0 && attemptedCount > 0 && dnsFailures === attemptedCount) {
+    if (dnsFailures > 0 && dnsLookupsAttempted > 0 && dnsFailures === dnsLookupsAttempted) {
       throw new DnsLookupError("DNS verification unavailable for all requested addresses.");
     }
     log.info(
@@ -2178,11 +2363,11 @@ var emailVerifierActorDefinition = {
       name: "verify_emails",
       description: "Verify one or more email addresses via live DNS MX, SPF & DMARC checks, disposable domain detection, role/free flags, typo suggestions, and 0\u2013100 deliverability scores.",
       inputShape: {
-        emails: z.array(z.string().min(1)).min(1).max(50).describe('Array of email addresses to validate (e.g., ["hello@apify.com"])'),
-        checkSpfDmarc: z.boolean().default(true),
-        onlyDeliverable: z.boolean().default(false)
+        emails: z2.array(z2.string().min(1)).min(1).max(50).describe('Array of email addresses to validate (e.g., ["hello@apify.com"])'),
+        checkSpfDmarc: z2.boolean().default(true),
+        onlyDeliverable: z2.boolean().default(false)
       },
-      handler: async ({ args, http: http2, billing, log }) => {
+      handler: async ({ args, http: http2, billing, log, isAborting }) => {
         const dnsCache = /* @__PURE__ */ new Map();
         const inflightDns = /* @__PURE__ */ new Map();
         const unique = Array.from(
@@ -2198,14 +2383,14 @@ var emailVerifierActorDefinition = {
         }
         const items = [];
         let dnsFailures = 0;
-        let attempted = 0;
+        let dnsLookupsAttempted = 0;
         const waveSize = 6;
         for (let i = 0; i < unique.length && items.length < affordable; ) {
+          if (isAborting?.()) break;
           const remainingBudget = affordable - items.length;
           const step = args.onlyDeliverable ? waveSize : Math.min(waveSize, remainingBudget);
           const batch = unique.slice(i, i + step);
           i += batch.length;
-          attempted += batch.length;
           const settled = await Promise.all(
             batch.map(async (email) => {
               try {
@@ -2216,7 +2401,7 @@ var emailVerifierActorDefinition = {
                 });
                 return { ok: true, rec };
               } catch (error) {
-                if (!(error instanceof DnsLookupError)) throw error;
+                if (isAbortError(error) || !(error instanceof DnsLookupError)) throw error;
                 log.warning(error.message);
                 return { ok: false, error };
               }
@@ -2225,7 +2410,11 @@ var emailVerifierActorDefinition = {
           for (const s of settled) {
             if (!s.ok) {
               dnsFailures += 1;
+              dnsLookupsAttempted += 1;
               continue;
+            }
+            if (s.rec.isValidSyntax) {
+              dnsLookupsAttempted += 1;
             }
             if (args.onlyDeliverable && (s.rec.status === "invalid" || s.rec.status === "disposable")) {
               continue;
@@ -2235,7 +2424,7 @@ var emailVerifierActorDefinition = {
             }
           }
         }
-        if (dnsFailures > 0 && attempted > 0 && dnsFailures === attempted) {
+        if (dnsFailures > 0 && dnsLookupsAttempted > 0 && dnsFailures === dnsLookupsAttempted) {
           throw new DnsLookupError("DNS verification unavailable for all requested addresses.");
         }
         const valid = items.filter((i) => i.status === "valid").length;

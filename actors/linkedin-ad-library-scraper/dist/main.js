@@ -54,7 +54,7 @@ function runBaselineSanityCheck(item, requiredFields) {
     return { valid: false, reason: "Payload object has zero keys" };
   }
   const statusCandidate = record.statusCode ?? record.httpStatus ?? record.status;
-  if (typeof statusCandidate === "number" && statusCandidate >= 400 && statusCandidate <= 599) {
+  if (typeof statusCandidate === "number" && (statusCandidate >= 400 && statusCandidate <= 599 || statusCandidate === 999)) {
     return { valid: false, reason: `Upstream returned error HTTP status ${statusCandidate}` };
   }
   if (record.isBlocked === true || record.isError === true) {
@@ -273,6 +273,85 @@ var BillingGuard = class {
       }
     }
     return cap;
+  }
+  /**
+   * Estimates how many times a multi-event bundle can be charged within the remaining budget,
+   * optionally after reserving one-time events (such as channel or app metadata lookups).
+   */
+  estimateMaxAffordableBundle(bundleEvents, options) {
+    const entries = Object.entries(bundleEvents).filter(([, count]) => Number.isFinite(count) && count > 0);
+    if (entries.length === 0) return 0;
+    const datasetItemsPerBundle = options?.datasetItemsPerBundle ?? 1;
+    const reserveDatasetItems = Math.max(0, Math.floor(options?.reserveDatasetItems ?? 0));
+    const reserveEvents = options?.reserveEvents ?? {};
+    if (datasetItemsPerBundle > 0 && this.budgetExhausted) return 0;
+    let bundlePriceUsd = 0;
+    for (const [name, count] of entries) {
+      if (!Object.hasOwn(this.events, name) || this.exhaustedEvents.has(name)) {
+        return 0;
+      }
+      bundlePriceUsd += this.events[name].priceUsd * count;
+    }
+    let reservePriceUsd = 0;
+    for (const [name, count] of Object.entries(reserveEvents)) {
+      if (!Number.isFinite(count) || count <= 0) continue;
+      if (!Object.hasOwn(this.events, name) || this.exhaustedEvents.has(name)) {
+        return 0;
+      }
+      reservePriceUsd += this.events[name].priceUsd * count;
+    }
+    let cap = Infinity;
+    if (datasetItemsPerBundle > 0 && this.maxPaidDatasetItems !== void 0) {
+      const remainingItems = Math.max(
+        0,
+        Math.floor(this.maxPaidDatasetItems) - this.totalDatasetItemsCharged - reserveDatasetItems
+      );
+      cap = Math.min(cap, Math.floor(remainingItems / datasetItemsPerBundle));
+    }
+    if (this.maxTotalChargeUsd !== void 0) {
+      const capNano = toSafeNanoUsd(this.maxTotalChargeUsd);
+      const spentNano = this.getSpentNanoUsd();
+      const reserveNano = toSafeNanoUsd(reservePriceUsd);
+      const bundleNano = toSafeNanoUsd(bundlePriceUsd);
+      if (capNano !== void 0 && spentNano !== void 0 && reserveNano !== void 0 && bundleNano !== void 0 && (bundlePriceUsd === 0 || bundleNano > 0)) {
+        const remainingNano = capNano - spentNano - reserveNano;
+        if (remainingNano < 0) return 0;
+        if (bundleNano > 0) {
+          cap = Math.min(cap, Math.floor(remainingNano / bundleNano));
+        } else if (capNano === 0) {
+          return 0;
+        }
+      } else {
+        const remaining = this.maxTotalChargeUsd - this.getExactGrossRevenueUsd() - reservePriceUsd;
+        const scaleEps = Math.max(Number.EPSILON, Math.abs(this.maxTotalChargeUsd) * Number.EPSILON * 4);
+        if (remaining < -scaleEps) return 0;
+        if (bundlePriceUsd > 0) {
+          cap = Math.min(cap, Math.max(0, Math.floor((remaining + scaleEps) / bundlePriceUsd)));
+        } else if (this.maxTotalChargeUsd === 0) {
+          return 0;
+        }
+      }
+    }
+    if (!this.simulationMode && !this.chargeAdapter) {
+      const manager = Actor.getChargingManager();
+      if (!manager.isMultiTenant) {
+        let minEstimatedRemainingUsd = Infinity;
+        for (const [name, count] of entries) {
+          const eventLimit = Math.max(0, manager.calculateMaxEventChargeCountWithinLimit(name));
+          const reservedForEvent = Math.max(0, reserveEvents[name] ?? 0);
+          cap = Math.min(cap, Math.floor(Math.max(0, eventLimit - reservedForEvent) / count));
+          const price = this.events[name].priceUsd;
+          if (price > 0 && Number.isFinite(eventLimit)) {
+            minEstimatedRemainingUsd = Math.min(minEstimatedRemainingUsd, (eventLimit + 1) * price);
+          }
+        }
+        if (Number.isFinite(minEstimatedRemainingUsd) && this.maxTotalChargeUsd === void 0 && bundlePriceUsd > 0) {
+          const remAfterReserve = Math.max(0, minEstimatedRemainingUsd - reservePriceUsd);
+          cap = Math.min(cap, Math.floor(remAfterReserve / bundlePriceUsd));
+        }
+      }
+    }
+    return Math.max(0, cap);
   }
   getGrossRevenueUsd() {
     return Math.round(this.getExactGrossRevenueUsd() * 1e6) / 1e6;
@@ -603,7 +682,12 @@ async function pinPublicTarget(origin, localProxyUrl, cache) {
   if (family) {
     addresses = [{ address: host, family }];
   } else if (resolverUrl && localProxyUrl) {
-    const resolver = new URL(resolverUrl);
+    let resolver;
+    try {
+      resolver = new URL(resolverUrl);
+    } catch {
+      throw new Error("[TargetGuard] Invalid ACTOR_PUBLIC_DNS_RESOLVER_URL");
+    }
     if (resolver.protocol !== "https:") throw new Error("[TargetGuard] Public DNS resolver must use HTTPS");
     addresses = await resolvePublicDns(name, localProxyUrl, resolver, cache);
   } else {
@@ -654,7 +738,7 @@ var BROWSER_PROFILES = [
   }
 ];
 var RETRIABLE_STATUS_CODES = /* @__PURE__ */ new Set([408, 425, 429, 500, 502, 503, 504]);
-var BLOCK_ESCALATION_CODES = /* @__PURE__ */ new Set([403, 429]);
+var BLOCK_ESCALATION_CODES = /* @__PURE__ */ new Set([403, 429, 999]);
 var AsyncSemaphore = class {
   constructor(maxConcurrency) {
     this.maxConcurrency = maxConcurrency;
@@ -759,6 +843,7 @@ var HttpEngine = class {
   defaultProxyTier;
   escalateToDatacenterOnBlock;
   proxyConfigInput;
+  customProxyUrls;
   customDatacenterResolver;
   semaphore;
   publicDnsCache = /* @__PURE__ */ new Map();
@@ -783,11 +868,12 @@ var HttpEngine = class {
     this.rejectMediaStreams = options.rejectMediaStreams ?? true;
     this.escalateToDatacenterOnBlock = options.escalateToDatacenterOnBlock ?? true;
     this.proxyConfigInput = options.proxyConfiguration;
+    this.customProxyUrls = options.proxyConfiguration?.proxyUrls?.map((u) => u.trim()).filter(Boolean) ?? [];
     this.customDatacenterResolver = options.datacenterProxyUrlResolver;
     this.semaphore = new AsyncSemaphore(this.maxConcurrency);
     if (options.defaultProxyTier) {
       this.defaultProxyTier = options.defaultProxyTier;
-    } else if (options.proxyConfiguration?.proxyUrls?.length || options.proxyConfiguration?.apifyProxyGroups?.some((g) => /residential/i.test(g))) {
+    } else if (this.customProxyUrls.length > 0 || options.proxyConfiguration?.apifyProxyGroups?.some((g) => /residential/i.test(g))) {
       crawleeLog2.warning(
         "[HttpEngine][CostGuard] Residential/custom proxy detected in input ($8+/GB risk). Media streams & oversize responses remain strictly blocked."
       );
@@ -833,9 +919,9 @@ var HttpEngine = class {
     if (tier === "direct") {
       return getEnvProxyUrl(targetUrl);
     }
-    if (tier === "custom" && this.proxyConfigInput?.proxyUrls?.length) {
-      const idx = (Math.max(1, this.totalRequests) - 1) % this.proxyConfigInput.proxyUrls.length;
-      return this.proxyConfigInput.proxyUrls[idx];
+    if (tier === "custom" && this.customProxyUrls.length > 0) {
+      const idx = (Math.max(1, this.totalRequests) - 1) % this.customProxyUrls.length;
+      return this.customProxyUrls[idx];
     }
     if (this.customDatacenterResolver) {
       const resolved = await this.customDatacenterResolver();
@@ -845,12 +931,16 @@ var HttpEngine = class {
       const configuredGroups = this.proxyConfigInput?.apifyProxyGroups?.filter(Boolean);
       const selectedGroups = tier === "custom" ? configuredGroups : configuredGroups?.filter((group) => !/residential/i.test(group));
       const groups = selectedGroups && selectedGroups.length > 0 ? selectedGroups : void 0;
-      const cacheKey = groups ? groups.join(",") : "__AUTO__";
+      const countryCode = this.proxyConfigInput?.apifyProxyCountry?.trim().toUpperCase() || void 0;
+      const cacheKey = `${groups ? groups.join(",") : "__AUTO__"}::${countryCode ?? "__ANY__"}`;
       let pending = this.apifyProxyCache.get(cacheKey);
       if (!pending) {
         pending = (async () => {
           try {
-            const cfg = groups ? await Actor2.createProxyConfiguration({ groups }) : await Actor2.createProxyConfiguration();
+            const proxyOpts = {};
+            if (groups) proxyOpts.groups = groups;
+            if (countryCode) proxyOpts.countryCode = countryCode;
+            const cfg = Object.keys(proxyOpts).length > 0 ? await Actor2.createProxyConfiguration(proxyOpts) : await Actor2.createProxyConfiguration();
             return cfg ?? null;
           } catch (err) {
             crawleeLog2.warning(
@@ -1276,7 +1366,8 @@ function buildMcpServerInstance(definition, reqHeaders, toolCapacity, signal, op
             http: httpEngine,
             billing,
             log,
-            requestHeaders: reqHeaders
+            requestHeaders: reqHeaders,
+            isAborting: () => signal.aborted || billing.isBudgetExhausted()
           });
           const billableItems = [];
           let partial = false;
@@ -1404,7 +1495,16 @@ async function startStandbyServer(definition, options = {}) {
         } catch {
           normalizedOrigin = void 0;
         }
-        const sameOrigin = normalizedOrigin === `http://${authority}` || cloud && normalizedOrigin === `https://${authority}`;
+        let sameOrigin = false;
+        if (authority && normalizedOrigin) {
+          try {
+            const httpOrigin = new URL(`http://${authority}`).origin;
+            const httpsOrigin = cloud ? new URL(`https://${authority}`).origin : void 0;
+            sameOrigin = normalizedOrigin === httpOrigin || httpsOrigin !== void 0 && normalizedOrigin === httpsOrigin;
+          } catch {
+            sameOrigin = false;
+          }
+        }
         if (!normalizedOrigin || !sameOrigin && !trustedOrigins.has(normalizedOrigin)) {
           sendJson(res, 403, { error: "Unrecognized Standby origin" });
           return;
@@ -1609,41 +1709,120 @@ async function runDualModeActor(definition) {
       isAborting: () => aborting || billing.isBudgetExhausted()
     });
     const telemetry = billing.printMarginReport();
-    await Actor3.setValue("RUN_SUMMARY", {
-      ...telemetry,
-      ...aborting ? { aborted: true } : {},
-      httpStats: httpEngine.getStats(),
-      ...customSummary ?? {}
-    });
-    await Actor3.exit();
+    await saveRunSummaryBounded(
+      {
+        ...telemetry,
+        ...aborting ? { aborted: true } : {},
+        httpStats: httpEngine.getStats(),
+        ...customSummary ?? {}
+      },
+      log
+    );
+    abortController.abort();
+    await exitActorBounded(0);
   } catch (err) {
     if (aborting) {
       log.warning(`[DualModeRunner] Run aborted cleanly during execution.`);
       if (billing && httpEngine) {
         const telemetry = billing.printMarginReport();
-        await Actor3.setValue("RUN_SUMMARY", {
-          ...telemetry,
-          aborted: true,
-          httpStats: httpEngine.getStats()
-        }).catch(() => void 0);
+        await saveRunSummaryBounded(
+          {
+            ...telemetry,
+            aborted: true,
+            httpStats: httpEngine.getStats()
+          },
+          log
+        );
       }
-      await Actor3.exit();
+      abortController.abort();
+      await exitActorBounded(0);
       return;
     }
     const message = err instanceof Error ? err.message : String(err);
     log.error(`[DualModeRunner] Batch run failed: ${message}`);
-    await Actor3.fail(message);
+    if (billing && httpEngine) {
+      const telemetry = billing.printMarginReport();
+      await saveRunSummaryBounded(
+        {
+          ...telemetry,
+          failed: true,
+          error: message,
+          httpStats: httpEngine.getStats()
+        },
+        log
+      );
+    }
+    abortController.abort();
+    await failActorBounded(message);
   } finally {
     Actor3.off("aborting", onBatchAborting);
   }
 }
+async function saveRunSummaryBounded(payload, log, timeoutMs = 8e3) {
+  let timer;
+  try {
+    await Promise.race([
+      Actor3.setValue("RUN_SUMMARY", payload),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`RUN_SUMMARY write timed out after ${timeoutMs}ms`)), timeoutMs);
+        timer.unref?.();
+      })
+    ]);
+  } catch (err) {
+    log.warning(
+      `[DualModeRunner] Skipping RUN_SUMMARY persistence: ${err instanceof Error ? err.message : String(err)}`
+    );
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+async function exitActorBounded(exitCode, timeoutMs = 1e4) {
+  const watchdog = Actor3.isAtHome() ? setTimeout(() => {
+    process.exit(exitCode);
+  }, timeoutMs) : void 0;
+  watchdog?.unref?.();
+  try {
+    await Actor3.exit();
+  } finally {
+    if (watchdog) clearTimeout(watchdog);
+  }
+}
+async function failActorBounded(message, timeoutMs = 1e4) {
+  const watchdog = Actor3.isAtHome() ? setTimeout(() => {
+    process.exit(1);
+  }, timeoutMs) : void 0;
+  watchdog?.unref?.();
+  try {
+    await Actor3.fail(message);
+  } finally {
+    if (watchdog) clearTimeout(watchdog);
+  }
+}
 
 // ../../packages/actor-core/src/types.ts
+import { z } from "zod";
+var ProxyConfigurationSchema = z.object({
+  useApifyProxy: z.boolean().optional(),
+  apifyProxyGroups: z.array(z.string()).optional(),
+  apifyProxyCountry: z.string().trim().regex(/^[a-zA-Z]{2}$/, "Must be a 2-letter ISO country code").transform((s) => s.toUpperCase()).optional(),
+  proxyUrls: z.array(z.string()).optional()
+}).optional();
+function cleanStringList(minItems = 0) {
+  const base = minItems > 0 ? z.array(z.string().min(1)).min(minItems) : z.array(z.string().min(1)).default([]);
+  return z.preprocess(
+    (v) => Array.isArray(v) ? v.map((x) => typeof x === "string" ? x.trim() : x).filter((x) => x !== "") : v,
+    base
+  );
+}
 function defineMcpTool(tool) {
   return tool;
 }
 
 // ../../packages/actor-core/src/index.ts
+function isAbortError(err) {
+  if (!(err instanceof Error)) return false;
+  return err.name === "AbortError" || /\baborted\b/i.test(err.message);
+}
 function withTargetDefaults(input, targetKeys, defaults) {
   if (!input || typeof input !== "object" || Array.isArray(input)) return input;
   const record = input;
@@ -1651,9 +1830,11 @@ function withTargetDefaults(input, targetKeys, defaults) {
 }
 
 // src/actor-definition.ts
-import { z } from "zod";
+import { z as z2 } from "zod";
 
 // src/linkedin-ads-client.ts
+var LinkedInAdLibraryBlockedError = class extends Error {
+};
 function decodeHtml(s) {
   return s.replace(/&quot;/gi, '"').replace(/&#39;|&apos;|&#x27;/gi, "'").replace(/&lt;/gi, "<").replace(/&gt;/gi, ">").replace(/&nbsp;/gi, " ").replace(/&#(?:x([0-9a-f]+)|(\d+));/gi, (_, hex, num) => {
     const cp = hex ? parseInt(hex, 16) : Number(num);
@@ -1731,7 +1912,7 @@ function parseLinkedInAdSearchHtml(html, meta) {
     const adId = idMatch?.[1];
     if (!adId || seenIds.has(adId)) continue;
     const advertiserLinkMatch = card.match(
-      /href=["'](https?:\/\/(?:www\.)?linkedin\.com\/(?:company|in|showcase)\/[^"'\s?]+)/i
+      /href=["'](https?:\/\/(?:www\.)?linkedin\.com\/(?:company|in|showcase)\/[^"'\s?#]+)/i
     );
     const advertiserUrl = advertiserLinkMatch?.[1] ?? null;
     const advAriaMatch = card.match(/aria-label=["']View (?:organization|member) page for ([^"']+)["']/i);
@@ -1753,14 +1934,15 @@ function parseLinkedInAdSearchHtml(html, meta) {
     const headline = headlineMatch ? stripTags(headlineMatch[1] || headlineMatch[2] || "") || null : null;
     const imgMatch = card.match(/class=["'][^"']*ad-preview[^"']*["'][^>]*data-delayed-url=["']([^"']+)["']/i) ?? card.match(/data-delayed-url=["'](https?:\/\/media\.licdn\.com\/[^"']+)["']/i) ?? card.match(/<img[^>]*src=["'](https?:\/\/media\.licdn\.com\/[^"']+)["']/i);
     const previewImageUrl = imgMatch?.[1] ? decodeHtml(imgMatch[1]) : null;
+    const formatMarkup = card.replace(/<p\b[^>]*\bclass=["'][^"']*commentary__content[^"']*["'][^>]*>[\s\S]*?<\/p>/gi, " ").replace(/<h2\b[^>]*>[\s\S]*?<\/h2>/gi, " ").replace(/<div\b[^>]*\bclass=["'][^"']*ad-preview__headline[^"']*["'][^>]*>[\s\S]*?<\/div>/gi, " ");
     let adFormat = "Single Image Ad";
-    if (/video_thumbnail|videocover|<video\b|video-ad/i.test(card)) {
+    if (/video_thumbnail|videocover|<video\b|video-ad/i.test(formatMarkup)) {
       adFormat = "Video Ad";
-    } else if (/carousel/i.test(card)) {
+    } else if (/carousel/i.test(formatMarkup)) {
       adFormat = "Carousel Ad";
-    } else if (/document/i.test(card)) {
+    } else if (/document-ad|document_ad|ad-preview--document|ssplayer|slideshare|data-document/i.test(formatMarkup)) {
       adFormat = "Document Ad";
-    } else if (/spotlight|follower/i.test(card)) {
+    } else if (/spotlight-ad|spotlight_ad|follower-ad|follower_ad|follow-company/i.test(formatMarkup)) {
       adFormat = "Spotlight / Follower Ad";
     } else if (!previewImageUrl) {
       adFormat = "Text / Message Ad";
@@ -1871,15 +2053,23 @@ async function scrapeLinkedInAdLibraryQuery(http2, params) {
   const excludedIds = params.excludeAdIds;
   const querySeenIds = /* @__PURE__ */ new Set();
   const seenTokens = /* @__PURE__ */ new Set();
-  const firstRes = await http2.request({
+  const fetchSearchPage = (proxyTier) => http2.request({
     url: "https://www.linkedin.com/ad-library/search",
     searchParams,
     http2: false,
     maxRetries: 2,
-    timeoutMs: 18e3
+    timeoutMs: 18e3,
+    ...proxyTier ? { proxyTier } : {}
   });
-  if (firstRes.statusCode !== 200 || !firstRes.text || isUnusableHtmlPage(firstRes.text, firstRes.headers) || /linkedin\.com\/(?:authwall|login)\b/i.test(firstRes.url)) {
-    return [];
+  const isBlockedLinkedInResponse = (res) => res.statusCode === 999 || res.statusCode === 403 || res.statusCode === 429 || res.statusCode >= 500 || !res.text || isUnusableHtmlPage(res.text, res.headers) || /linkedin\.com\/(?:authwall|login|checkpoint)\b/i.test(res.url);
+  let firstRes = await fetchSearchPage();
+  if (isBlockedLinkedInResponse(firstRes) && firstRes.proxyTierUsed === "direct") {
+    firstRes = await fetchSearchPage("datacenter");
+  }
+  if (isBlockedLinkedInResponse(firstRes) || firstRes.statusCode !== 200) {
+    throw new LinkedInAdLibraryBlockedError(
+      `LinkedIn Ad Library blocked or returned HTTP ${firstRes.statusCode} (url=${firstRes.url})`
+    );
   }
   let parsed = parseLinkedInAdSearchHtml(firstRes.text, {
     query: params.query,
@@ -1946,7 +2136,8 @@ async function scrapeLinkedInAdLibraryQuery(http2, params) {
               return enrichAdFromDetailHtml(ad, det.text);
             }
             return ad;
-          } catch {
+          } catch (err) {
+            if (isAbortError(err)) throw err;
             return ad;
           }
         })
@@ -1959,22 +2150,19 @@ async function scrapeLinkedInAdLibraryQuery(http2, params) {
 }
 
 // src/actor-definition.ts
-var LinkedInCountrySchema = z.string().trim().transform((s) => s.toUpperCase()).pipe(z.string().regex(/^(?:ALL|[A-Z]{2})$/, 'Use "ALL" or a 2-letter ISO country code'));
-var inputFields = z.object({
-  advertisers: z.array(z.string().min(1)).default([]).describe("Company / advertiser names to search in LinkedIn Ad Library"),
-  keywords: z.array(z.string().min(1)).default([]).describe("Optional keywords to search across LinkedIn ad copy"),
+var LinkedInCountrySchema = z2.string().trim().transform((s) => s.toUpperCase()).pipe(z2.string().regex(/^(?:ALL|[A-Z]{2})$/, 'Use "ALL" or a 2-letter ISO country code'));
+var McpLinkedInCountrySchema = z2.string().trim().regex(/^(?:ALL|[A-Za-z]{2})$/i, 'Use "ALL" or a 2-letter ISO country code').default("ALL").describe('Country filter: "ALL" or 2-letter ISO code (e.g. "US", "GB", "DE")');
+var inputFields = z2.object({
+  advertisers: cleanStringList(0).describe("Company / advertiser names to search in LinkedIn Ad Library"),
+  keywords: cleanStringList(0).describe("Optional keywords to search across LinkedIn ad copy"),
   country: LinkedInCountrySchema.default("ALL"),
-  dateOption: z.enum(["last-30-days", "current-year", "last-year", "all-time"]).default("last-30-days"),
-  maxAdsPerQuery: z.number().int().min(1).max(200).default(20),
-  enrichDetails: z.boolean().default(false),
-  maxTotalChargeUsd: z.number().positive().optional(),
-  proxyConfiguration: z.object({
-    useApifyProxy: z.boolean().optional(),
-    apifyProxyGroups: z.array(z.string()).optional(),
-    proxyUrls: z.array(z.string()).optional()
-  }).optional()
+  dateOption: z2.enum(["last-30-days", "current-year", "last-year", "all-time"]).default("last-30-days"),
+  maxAdsPerQuery: z2.number().int().min(1).max(200).default(20),
+  enrichDetails: z2.boolean().default(false),
+  maxTotalChargeUsd: z2.number().positive().optional(),
+  proxyConfiguration: ProxyConfigurationSchema
 });
-var LinkedInAdsInputSchema = z.preprocess(
+var LinkedInAdsInputSchema = z2.preprocess(
   (input) => withTargetDefaults(input, ["advertisers", "keywords"], {
     advertisers: ["Shopify"]
   }),
@@ -2019,20 +2207,35 @@ var linkedinAdLibraryActorDefinition = {
       seenTasks.add(key);
       return true;
     });
+    let succeededQueries = 0;
+    let failedQueries = 0;
+    let lastError;
     for (const t of tasks) {
       if (isAborting()) break;
       const affordable = billing.estimateMaxAffordableItems("ad-scraped");
       if (affordable <= 0) break;
-      const ads = await scrapeLinkedInAdLibraryQuery(http2, {
-        query: t.query,
-        queryType: t.queryType,
-        country: input.country,
-        dateOption: input.dateOption,
-        maxAds: Math.min(input.maxAdsPerQuery, affordable),
-        enrichDetails: input.enrichDetails,
-        excludeAdIds: seenIds,
-        shouldStop: isAborting
-      });
+      let ads;
+      try {
+        ads = await scrapeLinkedInAdLibraryQuery(http2, {
+          query: t.query,
+          queryType: t.queryType,
+          country: input.country,
+          dateOption: input.dateOption,
+          maxAds: Math.min(input.maxAdsPerQuery, affordable),
+          enrichDetails: input.enrichDetails,
+          excludeAdIds: seenIds,
+          shouldStop: isAborting
+        });
+        succeededQueries += 1;
+      } catch (err) {
+        if (isAbortError(err)) throw err;
+        failedQueries += 1;
+        lastError = err;
+        log.warning(
+          `[LinkedInAds] ${t.queryType}="${t.query}" failed: ${err instanceof Error ? err.message : String(err)} \u2014 continuing ($0.00 charged).`
+        );
+        continue;
+      }
       if (ads.length === 0) {
         log.warning(`[LinkedInAds] No ads found for ${t.queryType}="${t.query}" \u2014 $0.00 charged.`);
         continue;
@@ -2050,7 +2253,10 @@ var linkedinAdLibraryActorDefinition = {
       }
       log.info(`[LinkedInAds] ${t.queryType}="${t.query}": pushed ${queryPushed} creatives.`);
     }
-    return { queriesProcessed: tasks.length, adsEmitted };
+    if (tasks.length > 0 && succeededQueries === 0 && adsEmitted === 0 && lastError) {
+      throw lastError;
+    }
+    return { queriesProcessed: tasks.length, failedQueries, adsEmitted };
   },
   mcpTools: [
     defineMcpTool({
@@ -2058,23 +2264,23 @@ var linkedinAdLibraryActorDefinition = {
       name: "search_linkedin_ad_library",
       description: "Search LinkedIn Ad Library by B2B advertiser name or keyword to extract active competitor ad creatives, copy, format, and detail URLs without cookies.",
       inputShape: {
-        query: z.string().min(1).describe('Company/advertiser name (e.g., "Shopify") or keyword'),
-        queryType: z.enum(["advertiser", "keyword"]).default("advertiser"),
-        country: LinkedInCountrySchema.default("ALL"),
-        dateOption: z.enum(["last-30-days", "current-year", "last-year", "all-time"]).default("last-30-days"),
-        maxAds: z.number().int().min(1).max(40).default(10),
-        enrichDetails: z.boolean().default(false)
+        query: z2.string().trim().min(1).describe('Company/advertiser name (e.g., "Shopify") or keyword'),
+        queryType: z2.enum(["advertiser", "keyword"]).default("advertiser"),
+        country: McpLinkedInCountrySchema,
+        dateOption: z2.enum(["last-30-days", "current-year", "last-year", "all-time"]).default("last-30-days"),
+        maxAds: z2.number().int().min(1).max(40).default(10),
+        enrichDetails: z2.boolean().default(false)
       },
-      handler: async ({ args, http: http2, billing }) => {
+      handler: async ({ args, http: http2, billing, isAborting }) => {
         const affordable = billing.estimateMaxAffordableItems("ad-scraped");
         const ads = await scrapeLinkedInAdLibraryQuery(http2, {
           query: args.query,
           queryType: args.queryType,
-          country: args.country,
+          country: args.country.toUpperCase(),
           dateOption: args.dateOption,
           maxAds: Math.min(args.maxAds, affordable),
           enrichDetails: args.enrichDetails,
-          shouldStop: () => billing.isBudgetExhausted()
+          shouldStop: () => Boolean(isAborting?.()) || billing.isBudgetExhausted()
         });
         return {
           items: ads,

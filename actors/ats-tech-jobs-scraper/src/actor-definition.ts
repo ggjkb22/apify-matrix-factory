@@ -1,25 +1,23 @@
 import { z } from 'zod';
-import { defineMcpTool, type DualModeActorDefinition } from '@factory/actor-core';
+import {
+  cleanStringList,
+  defineMcpTool,
+  isAbortError,
+  ProxyConfigurationSchema,
+  type DualModeActorDefinition,
+} from '@factory/actor-core';
 import { parseAtsBoardTarget, scrapeAtsCompanyJobs, type AtsJobRecord } from './ats-jobs-client.js';
 
 export const AtsTechJobsInputSchema = z.object({
-  boards: z
-    .array(z.string().min(1))
-    .min(1)
+  boards: cleanStringList(1)
     .default(['greenhouse:anthropic', 'lever:spotify'])
     .describe('ATS company boards (greenhouse:anthropic, lever:spotify, ashby:openai, or career URLs)'),
-  keywordFilter: z.string().optional(),
-  locationFilter: z.string().optional(),
+  keywordFilter: z.string().trim().optional(),
+  locationFilter: z.string().trim().optional(),
   remoteOnly: z.boolean().default(false),
   maxJobsPerBoard: z.number().int().min(1).max(500).default(15),
   maxTotalChargeUsd: z.number().positive().optional(),
-  proxyConfiguration: z
-    .object({
-      useApifyProxy: z.boolean().optional(),
-      apifyProxyGroups: z.array(z.string()).optional(),
-      proxyUrls: z.array(z.string()).optional(),
-    })
-    .optional(),
+  proxyConfiguration: ProxyConfigurationSchema,
 });
 
 export const atsTechJobsActorDefinition: DualModeActorDefinition<typeof AtsTechJobsInputSchema> = {
@@ -80,6 +78,7 @@ export const atsTechJobsActorDefinition: DualModeActorDefinition<typeof AtsTechJ
           maxJobs: affordable,
         });
       } catch (err) {
+        if (isAbortError(err)) throw err;
         boardsFailed += 1;
         log.warning(
           `[AtsTechJobs] Failed board "${board}": ${err instanceof Error ? err.message : String(err)}`,
@@ -87,6 +86,10 @@ export const atsTechJobsActorDefinition: DualModeActorDefinition<typeof AtsTechJ
         continue;
       }
       boardsProcessed += 1;
+      if (jobs[0]) {
+        const resolvedKey = `${jobs[0].atsProvider}:${parsedBoard?.region ?? 'global'}:${jobs[0].companySlug}`;
+        seenBoards.add(resolvedKey);
+      }
 
       let pushedCount = 0;
       for (const job of jobs) {
@@ -118,10 +121,11 @@ export const atsTechJobsActorDefinition: DualModeActorDefinition<typeof AtsTechJ
       inputShape: {
         boardTarget: z
           .string()
+          .trim()
           .min(1)
           .describe('Company board slug or URL (e.g. "greenhouse:anthropic", "ashby:openai", "lever:spotify")'),
-        keywordFilter: z.string().optional(),
-        locationFilter: z.string().optional(),
+        keywordFilter: z.string().trim().optional(),
+        locationFilter: z.string().trim().optional(),
         remoteOnly: z.boolean().default(false),
         maxJobs: z.number().int().min(1).max(100).default(15),
       },

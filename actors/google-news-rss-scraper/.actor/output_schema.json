@@ -13,6 +13,12 @@
       "type": "string",
       "title": "News Articles Overview Table",
       "template": "{{links.apiDefaultDatasetUrl}}/items?view=overview"
+    },
+    "runSummary": {
+      "type": "string",
+      "title": "Run Summary & PPE Margin Telemetry",
+      "description": "Execution summary, event counts, and unit-economics telemetry stored in Default Key-Value Store.",
+      "template": "{{links.apiDefaultKeyValueStoreUrl}}/records/RUN_SUMMARY"
     }
   }
 }

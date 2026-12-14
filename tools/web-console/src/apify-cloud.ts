@@ -305,6 +305,32 @@ export async function collectActorSourceFiles(actorDir: string): Promise<SourceF
   return results.sort((a, b) => a.name.localeCompare(b.name));
 }
 
+export async function buildExampleRunInputFromSchema(actorDir: string): Promise<{
+  contentType: string;
+  body: string;
+} | undefined> {
+  try {
+    const raw = await fs.readFile(path.join(actorDir, '.actor', 'input_schema.json'), 'utf8');
+    const schema = JSON.parse(raw) as { properties?: Record<string, Record<string, unknown>> };
+    const sample: Record<string, unknown> = {};
+    for (const [key, prop] of Object.entries(schema.properties ?? {})) {
+      if (key === 'proxyConfiguration' || key === 'maxTotalChargeUsd') continue;
+      if (prop.prefill !== undefined) {
+        sample[key] = prop.prefill;
+      } else if (prop.default !== undefined) {
+        sample[key] = prop.default;
+      }
+    }
+    if (Object.keys(sample).length === 0) return undefined;
+    return {
+      contentType: 'application/json; charset=utf-8',
+      body: JSON.stringify(sample, null, 2),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
 export interface DeployActorResult {
   actorId: string;
   username: string;
@@ -343,6 +369,7 @@ export async function deployActorToApifyCloud(params: {
     : undefined;
 
   const sourceFiles = await collectActorSourceFiles(actorDir);
+  const exampleRunInput = await buildExampleRunInputFromSchema(actorDir);
   const actorJsonRaw = await fs.readFile(path.join(actorDir, '.actor', 'actor.json'), 'utf8');
   const actorJson = JSON.parse(actorJsonRaw) as { version?: string; buildTag?: string };
   const versionNumber = actorJson.version || '1.0';
@@ -383,6 +410,7 @@ export async function deployActorToApifyCloud(params: {
         ...(seoTitle ? { seoTitle } : {}),
         ...(seoDescription ? { seoDescription } : {}),
         ...(params.categories?.length ? { categories: params.categories } : {}),
+        ...(exampleRunInput ? { exampleRunInput } : {}),
         defaultRunOptions: {
           build: buildTag,
           timeoutSecs: 300,
@@ -415,6 +443,8 @@ export async function deployActorToApifyCloud(params: {
           description,
           ...(seoTitle ? { seoTitle } : {}),
           ...(seoDescription ? { seoDescription } : {}),
+          ...(params.categories?.length ? { categories: params.categories } : {}),
+          ...(exampleRunInput ? { exampleRunInput } : {}),
         },
       });
 

@@ -4,6 +4,15 @@ Extract **live competitor Google Search, Display, Shopping & YouTube ads** direc
 
 ---
 
+## Why Use Google Ads Transparency Scraper & Key Use Cases
+
+- **Competitor Paid Search & YouTube Ad Intelligence**: Monitor active Search, Display, and YouTube creatives by competitor domain, brand name, or Google `AR...` advertiser ID.
+- **Creative Copy & Landing Page Teardowns**: Enable `enrichDetails: true` to extract headlines, ad copy, destination landing URLs, YouTube video links, and EU/regional impression brackets.
+- **Agency & Performance Marketing Dashboards**: Feed live active-creative counts and active-day longevity into Looker, BigQuery, n8n, or Slack alerts.
+- **Autonomous Marketing Agents (Standby MCP)**: Give Claude, Cursor, or AI growth copilots instant access to live competitor Google Ads via `/mcp`.
+
+---
+
 ## 1. What Goes In (Input)
 
 Click **Start** immediately with the pre-filled sample (`shopify.com`), or pass your own targets:

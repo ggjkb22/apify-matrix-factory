@@ -1,5 +1,10 @@
 import { z } from 'zod';
-import { defineMcpTool, type DualModeActorDefinition } from '@factory/actor-core';
+import {
+  cleanStringList,
+  defineMcpTool,
+  ProxyConfigurationSchema,
+  type DualModeActorDefinition,
+} from '@factory/actor-core';
 import {
   extractYoutubeTranscriptForInput,
   extractYoutubeVideoId,
@@ -17,9 +22,7 @@ function uniqueVideos(urls: string[]): string[] {
 }
 
 export const YoutubeTranscriptInputSchema = z.object({
-  videoUrls: z
-    .array(z.string().trim().min(1))
-    .min(1)
+  videoUrls: cleanStringList(1)
     .default(['https://www.youtube.com/watch?v=dQw4w9WgXcQ'])
     .describe('YouTube watch URLs, Shorts links, youtu.be links, or 11-character video IDs'),
   preferredLanguage: z
@@ -45,13 +48,7 @@ export const YoutubeTranscriptInputSchema = z.object({
     .positive()
     .optional()
     .describe('Optional hard USD spend ceiling for this run'),
-  proxyConfiguration: z
-    .object({
-      useApifyProxy: z.boolean().optional(),
-      apifyProxyGroups: z.array(z.string()).optional(),
-      proxyUrls: z.array(z.string()).optional(),
-    })
-    .optional(),
+  proxyConfiguration: ProxyConfigurationSchema,
 });
 
 export type YoutubeTranscriptInput = z.infer<typeof YoutubeTranscriptInputSchema>;
@@ -188,14 +185,14 @@ export const youtubeTranscriptActorDefinition: DualModeActorDefinition<
           .default(true)
           .describe('Set false to omit segment-by-segment timestamps and save LLM context tokens'),
       },
-      handler: async ({ args, http, billing }) => {
+      handler: async ({ args, http, billing, isAborting }) => {
         const items: YoutubeTranscriptRecord[] = [];
         const errors: string[] = [];
         const targets = uniqueVideos(args.videoUrls);
         const maxAffordable = billing.estimateMaxAffordableItems('video-transcribed');
 
         for (const rawUrl of targets) {
-          if (items.length >= maxAffordable || billing.isBudgetExhausted()) break;
+          if (isAborting?.() || items.length >= maxAffordable || billing.isBudgetExhausted()) break;
           const outcome = await extractYoutubeTranscriptForInput(rawUrl, {
             http,
             preferredLanguage: args.preferredLanguage,

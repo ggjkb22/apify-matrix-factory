@@ -3,7 +3,7 @@ import { parseArgs } from 'node:util';
 import { gotScraping } from 'got-scraping';
 import { loadSavedApifyToken, verifyApifyToken } from '../tools/web-console/src/apify-cloud.js';
 
-interface Target {
+export interface Target {
   slug: string;
   id: string;
   events: string[];
@@ -14,7 +14,7 @@ interface Price {
   eventTieredPricingUsd?: { FREE?: { tieredEventPriceUsd?: number } };
 }
 
-interface CloudActor {
+export interface CloudActor {
   id: string;
   name: string;
   username: string;
@@ -23,6 +23,7 @@ interface CloudActor {
   pictureUrl?: string | null;
   seoTitle?: string | null;
   seoDescription?: string | null;
+  exampleRunInput?: { body?: string; contentType?: string } | null;
   defaultRunOptions?: { build?: string };
   taggedBuilds?: Record<string, { buildId?: string; status?: string } | null | undefined>;
   pricingInfos?: {
@@ -33,6 +34,7 @@ interface CloudActor {
 }
 
 type Request = (method: 'GET' | 'PUT', id: string) => Promise<CloudActor>;
+type CheckBuildStatus = (buildId: string) => Promise<string | undefined>;
 
 async function findProxy(): Promise<string | undefined> {
   const configured = (process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy)?.trim();
@@ -57,7 +59,13 @@ function validateIdentity(actor: CloudActor, target: Target, username: string): 
   }
 }
 
-export async function publishTarget(target: Target, username: string, dryRun: boolean, request: Request) {
+export async function publishTarget(
+  target: Target,
+  username: string,
+  dryRun: boolean,
+  request: Request,
+  checkBuildStatus?: CheckBuildStatus,
+) {
   const actor = await request('GET', target.id);
   validateIdentity(actor, target, username);
   if (actor.isPublic) return 'alreadyPublic';
@@ -75,24 +83,34 @@ export async function publishTarget(target: Target, username: string, dryRun: bo
   ) {
     throw new Error('Active pay-per-event configuration does not match the release');
   }
-  if ('categories' in actor && (!Array.isArray(actor.categories) || actor.categories.length === 0)) {
+  if (!Array.isArray(actor.categories) || actor.categories.length === 0) {
     throw new Error('Store readiness check failed: categories is empty');
   }
-  if ('pictureUrl' in actor && !actor.pictureUrl) {
+  if (!actor.pictureUrl) {
     throw new Error('Store readiness check failed: pictureUrl icon is missing');
   }
-  if ('seoTitle' in actor && (!actor.seoTitle?.trim() || actor.seoTitle.trim().length > 60)) {
+  if (!actor.seoTitle?.trim() || actor.seoTitle.trim().length > 60) {
     throw new Error('Store readiness check failed: seoTitle is missing or exceeds 60 chars');
   }
-  if ('seoDescription' in actor && (!actor.seoDescription?.trim() || actor.seoDescription.trim().length > 160)) {
+  if (!actor.seoDescription?.trim() || actor.seoDescription.trim().length > 160) {
     throw new Error('Store readiness check failed: seoDescription is missing or exceeds 160 chars');
   }
-  if ('taggedBuilds' in actor) {
-    const buildTag = actor.defaultRunOptions?.build || 'latest';
-    const tagged = actor.taggedBuilds?.[buildTag];
-    if (!tagged || (tagged.status && tagged.status !== 'SUCCEEDED')) {
-      throw new Error(`Store readiness check failed: default build "${buildTag}" is missing or not SUCCEEDED`);
-    }
+  const exampleBody = actor.exampleRunInput?.body?.trim() ?? '';
+  if (!exampleBody || exampleBody.length <= 2 || exampleBody.includes('helloWorld')) {
+    throw new Error('Store readiness check failed: exampleRunInput is missing or still uses default helloWorld placeholder');
+  }
+  const buildTag = actor.defaultRunOptions?.build || 'latest';
+  const tagged = actor.taggedBuilds?.[buildTag];
+  if (!tagged?.buildId) {
+    throw new Error(`Store readiness check failed: default build "${buildTag}" is missing`);
+  }
+  const resolvedBuildStatus =
+    tagged.status ?? (checkBuildStatus ? await checkBuildStatus(tagged.buildId) : undefined);
+  if (resolvedBuildStatus && resolvedBuildStatus !== 'SUCCEEDED') {
+    throw new Error(`Store readiness check failed: default build "${buildTag}" status is "${resolvedBuildStatus}"`);
+  }
+  if (!tagged.status && checkBuildStatus && !resolvedBuildStatus) {
+    throw new Error(`Store readiness check failed: could not verify build "${tagged.buildId}" status`);
   }
   if (dryRun) return 'ready';
   const updated = await request('PUT', target.id);
@@ -138,10 +156,29 @@ export async function publishBatch(targets: Target[]): Promise<void> {
     if (!data) throw new Error('Apify response is missing Actor data');
     return data;
   };
+  const checkBuildStatus: CheckBuildStatus = async (buildId) => {
+    const res = await gotScraping({
+      url: `https://api.apify.com/v2/actor-builds/${encodeURIComponent(buildId)}`,
+      method: 'GET',
+      headers: { authorization: `Bearer ${token}` },
+      proxyUrl,
+      http2: false,
+      useHeaderGenerator: false,
+      followRedirect: false,
+      throwHttpErrors: false,
+      timeout: { request: 20_000 },
+      retry: { limit: 1 },
+    });
+    if (res.statusCode !== 200) {
+      throw new Error(`Apify build status GET returned HTTP ${res.statusCode} for ${buildId}`);
+    }
+    const parsed = JSON.parse(res.body) as { data?: { status?: string } };
+    return parsed?.data?.status;
+  };
   const totals = { ready: 0, published: 0, alreadyPublic: 0, failed: 0 };
   for (const target of targets) {
     try {
-      const result = await publishTarget(target, username, dryRun, request);
+      const result = await publishTarget(target, username, dryRun, request, checkBuildStatus);
       totals[result]++;
       if (result === 'published') {
         console.log(`[OK] Published ${target.slug} -> https://apify.com/${username}/${target.slug}`);

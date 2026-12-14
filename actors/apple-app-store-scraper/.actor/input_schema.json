@@ -1,5 +1,7 @@
 {
+  "$schema": "https://apify.com/schemas/v1/input.ide.json",
   "title": "Apple App Store & Reviews Scraper Input",
+  "description": "Configure iOS App Store IDs/URLs or ASO keywords, storefront country, rating filters, and optional USD spend cap. Pre-filled to run immediately.",
   "type": "object",
   "schemaVersion": 1,
   "properties": {
@@ -8,13 +10,21 @@
       "type": "array",
       "description": "Paste Apple App Store links or numeric IDs (pre-filled with Instagram so clicking Start works immediately).",
       "editor": "stringList",
-      "prefill": ["https://apps.apple.com/us/app/instagram/id389801252"]
+      "prefill": [
+        "https://apps.apple.com/us/app/instagram/id389801252"
+      ],
+      "items": {
+        "type": "string"
+      }
     },
     "searchTerms": {
       "title": "ASO Search Keywords (Optional)",
       "type": "array",
       "description": "Search App Store rankings by keyword (e.g., 'ai note taker', 'budget tracker').",
-      "editor": "stringList"
+      "editor": "stringList",
+      "items": {
+        "type": "string"
+      }
     },
     "country": {
       "title": "Storefront Country Code",
@@ -52,8 +62,12 @@
       "title": "Review Sort Order",
       "type": "string",
       "description": "Sort customer reviews by most recent or most helpful.",
-      "enum": ["mostrecent", "mosthelpful"],
-      "default": "mostrecent"
+      "enum": [
+        "mostrecent",
+        "mosthelpful"
+      ],
+      "default": "mostrecent",
+      "editor": "select"
     },
     "minRating": {
       "title": "Min Star Rating Filter (Optional)",
@@ -79,7 +93,7 @@
       "title": "Max Total Charge (USD Cap)",
       "type": "number",
       "description": "Optional hard spend cap in USD. Execution stops cleanly once this budget limit is reached.",
-      "minimum": 0.01,
+      "minimum": 0.0001,
       "sectionCaption": "Cost Control & Proxy Settings"
     },
     "proxyConfiguration": {

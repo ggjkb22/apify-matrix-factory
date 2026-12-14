@@ -6,6 +6,15 @@ Strips `<nav>`, `<footer>`, `<aside>`, scripts, cookie banners, and ads while pr
 
 ---
 
+## Why Use Website Markdown RAG Scraper & Key Use Cases
+
+- **Clean LLM & RAG Knowledge Ingestion**: Convert documentation sites, blogs, or entire XML sitemaps into boilerplate-free Markdown with preserved fenced/inline code blocks and headings.
+- **Token-Budgeted Vector Indexing**: Use built-in multilingual `wordCount`, `estimatedTokens`, and `maxCharsPerPage` caps to feed Pinecone, Qdrant, Supabase, or LangChain cleanly.
+- **Zero-Browser Speed & Cost Efficiency**: Fetch and parse pure HTTP pages at $1.50 / 1,000 pages with automatic WAF/soft-block rejection so garbage HTML never pollutes your vector DB.
+- **Real-Time Web Reader for AI Agents (Standby MCP)**: Give Claude, Cursor, or autonomous coding agents an instant clean-Markdown URL reader via `/mcp`.
+
+---
+
 ## 1. Input Configuration
 
 Click **Start** right away using the pre-filled documentation URLs, or feed your own pages or `sitemap.xml` URLs:

@@ -1,96 +1,116 @@
 {
+  "$schema": "https://apify.com/schemas/v1/dataset.ide.json",
   "actorSpecification": 1,
+  "title": "Email Verification & Deliverability Dataset",
+  "description": "Live DNS MX, SPF, DMARC, disposable, role-account, and deliverability score records per email.",
   "fields": {
     "type": "object",
     "properties": {
       "email": {
         "type": "string",
-        "title": "Email"
+        "title": "Email",
+        "description": "Normalized lowercase email address verified by the Actor."
       },
       "domain": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Domain"
+        "title": "Domain",
+        "description": "Normalized ASCII/punycode domain name."
       },
       "status": {
         "type": "string",
-        "title": "Status"
+        "title": "Status",
+        "description": "Final deliverability verdict: valid, risky, disposable, or invalid."
       },
       "deliverabilityScore": {
         "type": "integer",
-        "title": "Score (0-100)"
+        "title": "Score (0-100)",
+        "description": "Composite 0–100 deliverability quality score."
       },
       "isValidSyntax": {
         "type": "boolean",
-        "title": "Syntax OK"
+        "title": "Syntax OK",
+        "description": "Whether the address satisfies RFC email syntax and label length checks."
       },
       "hasMxRecords": {
         "type": "boolean",
-        "title": "Has MX"
+        "title": "Has MX",
+        "description": "Whether active non-sinkhole DNS MX records were resolved for the domain."
       },
       "mailProvider": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Mail Provider"
+        "title": "Mail Provider",
+        "description": "Fingerprinted email infrastructure provider (e.g., Google Workspace, Microsoft 365)."
       },
       "isDisposable": {
         "type": "boolean",
-        "title": "Disposable"
+        "title": "Disposable",
+        "description": "Whether the domain or MX host matches known temporary/throwaway email services."
       },
       "isRoleAccount": {
         "type": "boolean",
-        "title": "Role Account"
+        "title": "Role Account",
+        "description": "Whether the mailbox is a shared role inbox (e.g., info@, support@, sales@)."
       },
       "isFreeProvider": {
         "type": "boolean",
-        "title": "Free Webmail"
+        "title": "Free Webmail",
+        "description": "Whether the domain belongs to a consumer webmail provider (e.g., gmail.com)."
       },
       "hasSpf": {
         "type": [
           "boolean",
           "null"
         ],
-        "title": "SPF"
+        "title": "SPF",
+        "description": "Whether a valid v=spf1 TXT record exists on the domain (null if unchecked or unavailable)."
       },
       "hasDmarc": {
         "type": [
           "boolean",
           "null"
         ],
-        "title": "DMARC"
+        "title": "DMARC",
+        "description": "Whether a valid v=DMARC1 TXT record exists at _dmarc.<domain> (null if unchecked)."
       },
       "suggestedFix": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Typo Suggestion"
+        "title": "Typo Suggestion",
+        "description": "Suggested corrected email address when a common domain typo is detected."
       },
       "localPart": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Local Part"
+        "title": "Local Part",
+        "description": "Mailbox identifier before the @ sign."
       },
       "mxHosts": {
         "type": "array",
         "items": {
           "type": "string"
         },
-        "title": "MX Hosts"
+        "title": "MX Hosts",
+        "description": "Priority-sorted list of active MX mail server hostnames."
       },
       "reason": {
         "type": "string",
-        "title": "Verification Reason"
+        "title": "Verification Reason",
+        "description": "Human-readable explanation of the verification verdict."
       },
       "verifiedAt": {
         "type": "string",
-        "title": "Verified At"
+        "title": "Verified At",
+        "description": "ISO-8601 UTC timestamp when verification completed."
       }
     }
   },

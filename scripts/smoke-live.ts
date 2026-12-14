@@ -1,3 +1,4 @@
+import dns from 'node:dns/promises';
 import net from 'node:net';
 import { BillingGuard, HttpEngine, startStandbyServer } from '@factory/actor-core';
 import { googleAdsActorDefinition } from '../actors/google-ads-transparency-scraper/src/actor-definition.js';
@@ -80,39 +81,59 @@ function makeHarness(actorName: string, events: Record<string, any>) {
 }
 
 async function ensureLiveNetworkProxyIfNeeded(): Promise<void> {
-  if (
+  const hasExplicitProxy = Boolean(
     process.env.HTTPS_PROXY ||
-    process.env.https_proxy ||
-    process.env.HTTP_PROXY ||
-    process.env.http_proxy
-  ) {
-    return;
-  }
-  const hasLocal7890 = await new Promise<boolean>((resolve) => {
-    const socket = net.createConnection({ host: '127.0.0.1', port: 7890 });
-    const done = (ok: boolean) => {
-      socket.removeAllListeners();
-      socket.destroy();
-      resolve(ok);
-    };
-    socket.setTimeout(250);
-    socket.once('connect', () => done(true));
-    socket.once('timeout', () => done(false));
-    socket.once('error', () => done(false));
-  });
-  if (!hasLocal7890) return;
+      process.env.https_proxy ||
+      process.env.HTTP_PROXY ||
+      process.env.http_proxy,
+  );
 
+  // Detect Clash Fake-IP (198.18.0.0/15) so publicTarget Actors verify DNS via DoH instead of failing on fake IPs
+  let isFakeIpDns = false;
   try {
-    const probe = await fetch('https://dns.google/resolve?name=apify.com&type=A', {
-      signal: AbortSignal.timeout(2500),
-    });
-    if (probe.ok) return;
+    const answers = await dns.lookup('apify.com', { all: true });
+    isFakeIpDns = answers.some((a) => a.family === 4 && /^198\.1[89]\./.test(a.address));
   } catch {
-    // Fall through to enable detected local proxy
+    // Ignore local lookup error
   }
-  process.env.HTTPS_PROXY = 'http://127.0.0.1:7890';
-  process.env.HTTP_PROXY = 'http://127.0.0.1:7890';
-  console.log('[Live Canary] Direct Google network unreachable; auto-enabled http://127.0.0.1:7890');
+
+  if (!hasExplicitProxy) {
+    const hasLocal7890 = await new Promise<boolean>((resolve) => {
+      const socket = net.createConnection({ host: '127.0.0.1', port: 7890 });
+      const done = (ok: boolean) => {
+        socket.removeAllListeners();
+        socket.destroy();
+        resolve(ok);
+      };
+      socket.setTimeout(250);
+      socket.once('connect', () => done(true));
+      socket.once('timeout', () => done(false));
+      socket.once('error', () => done(false));
+    });
+    if (hasLocal7890) {
+      let directReachable = false;
+      if (!isFakeIpDns) {
+        try {
+          const probe = await fetch('https://dns.google/resolve?name=apify.com&type=A', {
+            signal: AbortSignal.timeout(2500),
+          });
+          directReachable = probe.ok;
+        } catch {
+          directReachable = false;
+        }
+      }
+      if (!directReachable) {
+        process.env.HTTPS_PROXY = 'http://127.0.0.1:7890';
+        process.env.HTTP_PROXY = 'http://127.0.0.1:7890';
+        console.log('[Live Canary] Auto-enabled local proxy http://127.0.0.1:7890');
+      }
+    }
+  }
+
+  if (isFakeIpDns && !process.env.ACTOR_PUBLIC_DNS_RESOLVER_URL) {
+    process.env.ACTOR_PUBLIC_DNS_RESOLVER_URL = 'https://dns.google/resolve';
+    console.log('[Live Canary] Detected 198.18.0.0/15 Fake-IP DNS; auto-enabled DoH resolver https://dns.google/resolve');
+  }
 }
 
 function parseSmokeArgs(argv: string[]): { actorFilter: string | null } {
@@ -205,7 +226,7 @@ async function main(): Promise<void> {
     },
     {
       slug: 'google-news-rss-scraper',
-      scenario: 'OpenAI US 7d real-time headlines (5 articles)',
+      scenario: 'OpenAI US 7d real-time headlines (20 articles)',
       run: async () => {
         const { http, pushed, billing } = makeHarness('google-news-rss-scraper', googleNewsActorDefinition.events);
         const t0 = Date.now();
@@ -214,38 +235,38 @@ async function main(): Promise<void> {
           country: 'US',
           language: 'en-US',
           timeWindow: '7d',
-          maxArticles: 5,
+          maxArticles: 20,
         });
         for (const a of articles) await billing.chargeAndPush(a, { eventName: 'article-scraped' });
-        if (pushed.length < 2) throw new Error(`Expected >=2 Google News articles, got ${pushed.length}`);
+        if (pushed.length < 5) throw new Error(`Expected >=5 Google News articles, got ${pushed.length}`);
         return { pushedCount: pushed.length, report: billing.getTelemetryReport(), elapsed: Date.now() - t0 };
       },
     },
     {
       slug: 'shopify-store-products-scraper',
-      scenario: 'allbirds.com catalog & SKU variants (5 products)',
+      scenario: 'allbirds.com catalog & SKU variants (20 products)',
       run: async () => {
         const { http, pushed, billing } = makeHarness('shopify-store-products-scraper', shopifyProductsActorDefinition.events);
         const t0 = Date.now();
         const prods = await scrapeShopifyStoreProducts(http, {
           storeUrl: 'https://www.allbirds.com',
-          maxProducts: 5,
+          maxProducts: 20,
           onlyInStock: false,
         });
         for (const p of prods) await billing.chargeAndPush(p, { eventName: 'product-scraped' });
-        if (pushed.length < 2) throw new Error(`Expected >=2 Shopify products, got ${pushed.length}`);
+        if (pushed.length < 5) throw new Error(`Expected >=5 Shopify products, got ${pushed.length}`);
         return { pushedCount: pushed.length, report: billing.getTelemetryReport(), elapsed: Date.now() - t0 };
       },
     },
     {
       slug: 'website-contact-email-scraper',
-      scenario: 'apify.com + shopify.com emails, socials, company name & tech stack (2 domains)',
+      scenario: 'apify.com + shopify.com + cloudflare.com emails, socials & tech stack (3 domains)',
       run: async () => {
         const { http, pushed, billing } = makeHarness('website-contact-email-scraper', websiteContactsActorDefinition.events);
         const t0 = Date.now();
         const records = await Promise.all(
-          ['https://apify.com', 'https://www.shopify.com'].map((urlOrDomain) =>
-            extractContactsForDomain(http, { urlOrDomain, maxPagesPerDomain: 2 }),
+          ['https://apify.com', 'https://www.shopify.com', 'https://www.cloudflare.com'].map((urlOrDomain) =>
+            extractContactsForDomain(http, { urlOrDomain, maxPagesPerDomain: 1 }),
           ),
         );
         for (const rec of records) {
@@ -296,7 +317,7 @@ async function main(): Promise<void> {
           expansionMode: 'QUESTIONS',
           country: 'us',
           language: 'en',
-          maxSuggestions: 15,
+          maxSuggestions: 30,
         });
         for (const k of kws) await billing.chargeAndPush(k, { eventName: 'keyword-expanded' });
         if (pushed.length < 5) throw new Error(`Expected >=5 autocomplete keywords, got ${pushed.length}`);

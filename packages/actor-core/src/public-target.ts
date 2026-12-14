@@ -109,7 +109,12 @@ export async function pinPublicTarget(origin: URL, localProxyUrl?: string, cache
   if (family) {
     addresses = [{ address: host, family }];
   } else if (resolverUrl && localProxyUrl) {
-    const resolver = new URL(resolverUrl);
+    let resolver: URL;
+    try {
+      resolver = new URL(resolverUrl);
+    } catch {
+      throw new Error('[TargetGuard] Invalid ACTOR_PUBLIC_DNS_RESOLVER_URL');
+    }
     if (resolver.protocol !== 'https:') throw new Error('[TargetGuard] Public DNS resolver must use HTTPS');
     addresses = await resolvePublicDns(name, localProxyUrl, resolver, cache);
   } else {

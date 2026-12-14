@@ -7,6 +7,20 @@ import {
   type DualModeActorDefinition,
   type StandbyServerHandle,
 } from '@factory/actor-core';
+import { appleAppStoreActorDefinition } from '../actors/apple-app-store-scraper/src/actor-definition.js';
+import { atsTechJobsActorDefinition } from '../actors/ats-tech-jobs-scraper/src/actor-definition.js';
+import { emailVerifierActorDefinition } from '../actors/email-verifier-validator/src/actor-definition.js';
+import { googleAdsActorDefinition } from '../actors/google-ads-transparency-scraper/src/actor-definition.js';
+import { googleAutocompleteActorDefinition } from '../actors/google-autocomplete-scraper/src/actor-definition.js';
+import { googleNewsActorDefinition } from '../actors/google-news-rss-scraper/src/actor-definition.js';
+import { googlePlayActorDefinition } from '../actors/google-play-store-scraper/src/actor-definition.js';
+import { linkedinAdLibraryActorDefinition } from '../actors/linkedin-ad-library-scraper/src/actor-definition.js';
+import { shopifyProductsActorDefinition } from '../actors/shopify-store-products-scraper/src/actor-definition.js';
+import { websiteContactsActorDefinition } from '../actors/website-contact-email-scraper/src/actor-definition.js';
+import { websiteMarkdownRagActorDefinition } from '../actors/website-markdown-rag-scraper/src/actor-definition.js';
+import { youtubeChannelVideosActorDefinition } from '../actors/youtube-channel-videos-scraper/src/actor-definition.js';
+import { youtubeSearchCommentsActorDefinition } from '../actors/youtube-search-comments-scraper/src/actor-definition.js';
+import { youtubeTranscriptActorDefinition } from '../actors/youtube-transcript-extractor/src/actor-definition.js';
 
 describe('DualModeRunner Standby Server — Readiness Probe & Streamable HTTP /mcp', () => {
   let activeHandle: StandbyServerHandle | undefined;
@@ -383,6 +397,56 @@ describe('DualModeRunner Standby Server — Readiness Probe & Streamable HTTP /m
     expect(setValueSpy).toHaveBeenCalledWith('RUN_SUMMARY', expect.objectContaining({ aborted: true }));
     expect(exitSpy).toHaveBeenCalledTimes(1);
     expect(failSpy).not.toHaveBeenCalled();
+  });
+
+  it('exposes valid JSON Schema via MCP tools/list across all 14 real Actors', async () => {
+    const allDefinitions: DualModeActorDefinition<any>[] = [
+      appleAppStoreActorDefinition,
+      atsTechJobsActorDefinition,
+      emailVerifierActorDefinition,
+      googleAdsActorDefinition,
+      googleAutocompleteActorDefinition,
+      googleNewsActorDefinition,
+      googlePlayActorDefinition,
+      linkedinAdLibraryActorDefinition,
+      shopifyProductsActorDefinition,
+      websiteContactsActorDefinition,
+      websiteMarkdownRagActorDefinition,
+      youtubeChannelVideosActorDefinition,
+      youtubeSearchCommentsActorDefinition,
+      youtubeTranscriptActorDefinition,
+    ];
+
+    for (const def of allDefinitions) {
+      const handle = await startStandbyServer(def, { host: '127.0.0.1', port: 0, simulationMode: true });
+      try {
+        const res = await fetch(`http://127.0.0.1:${handle.port}/mcp`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            accept: 'application/json, text/event-stream',
+          },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+        });
+        expect(res.status).toBe(200);
+        const body = (await res.json()) as any;
+        const tools = body?.result?.tools ?? [];
+        expect(tools.length).toBeGreaterThanOrEqual(1);
+        for (const tool of tools) {
+          expect(typeof tool.name).toBe('string');
+          expect(typeof tool.description).toBe('string');
+          expect(tool.description.length).toBeGreaterThan(20);
+          expect(tool.inputSchema?.type).toBe('object');
+          expect(Object.keys(tool.inputSchema?.properties ?? {}).length).toBeGreaterThan(0);
+          if (def.name === 'linkedin-ad-library-scraper') {
+            expect(tool.inputSchema.properties.country?.default).toBe('ALL');
+            expect(tool.inputSchema.properties.country?.pattern).toBeTruthy();
+          }
+        }
+      } finally {
+        await handle.close();
+      }
+    }
   });
 
 });

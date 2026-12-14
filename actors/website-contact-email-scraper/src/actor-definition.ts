@@ -1,5 +1,12 @@
 import { z } from 'zod';
-import { defineMcpTool, withTargetDefaults, type DualModeActorDefinition } from '@factory/actor-core';
+import {
+  cleanStringList,
+  defineMcpTool,
+  isAbortError,
+  ProxyConfigurationSchema,
+  withTargetDefaults,
+  type DualModeActorDefinition,
+} from '@factory/actor-core';
 import {
   extractContactsForDomain,
   normalizeTargetUrl,
@@ -8,23 +15,16 @@ import {
 } from './contact-client.js';
 
 const inputFields = z.object({
-  urls: z
-    .array(z.string().min(1))
-    .default([])
-    .describe('Company domains or URLs to enrich with emails, phones, social links, and tech stack'),
+  urls: cleanStringList(0).describe(
+    'Company domains or URLs to enrich with emails, phones, social links, and tech stack',
+  ),
   bulkDomainsText: z
     .string()
     .optional()
     .describe('Optional CSV / newline / comma-separated bulk list of company domains or URLs (merged & auto-deduplicated with urls)'),
   maxPagesPerDomain: z.number().int().min(1).max(8).default(3),
   maxTotalChargeUsd: z.number().positive().optional(),
-  proxyConfiguration: z
-    .object({
-      useApifyProxy: z.boolean().optional(),
-      apifyProxyGroups: z.array(z.string()).optional(),
-      proxyUrls: z.array(z.string()).optional(),
-    })
-    .optional(),
+  proxyConfiguration: ProxyConfigurationSchema,
 });
 
 export const WebsiteContactsInputSchema = z.preprocess(
@@ -77,35 +77,64 @@ export const websiteContactsActorDefinition: DualModeActorDefinition<
       dedupedTargets.push(t);
     }
 
-    for (const target of dedupedTargets) {
-      if (isAborting() || billing.estimateMaxAffordableItems('domain-enriched') <= 0) break;
-      let rec: WebsiteContactRecord | null;
-      try {
-        rec = await extractContactsForDomain(http, {
-          urlOrDomain: target,
-          maxPagesPerDomain: input.maxPagesPerDomain,
-          shouldStop: () => isAborting() || billing.estimateMaxAffordableItems('domain-enriched') <= 0,
-        });
-      } catch (err) {
-        log.warning(
-          `[WebsiteContacts] Error on "${target}" (${err instanceof Error ? err.message : String(err)}).`,
-        );
-        continue;
-      }
-      if (!rec) {
-        log.warning(`[WebsiteContacts] Skipped unreachable target "${target}" — $0.00 charged.`);
-        continue;
-      }
-      const { pushed } = await billing.chargeAndPush(rec, { eventName: 'domain-enriched' });
-      if (pushed) {
-        enriched += 1;
-        log.info(
-          `[WebsiteContacts] ${rec.domain}: ${rec.emails.length} emails, ${rec.phones.length} phones, ${rec.techStack.length} tech signals (${rec.pagesCrawled} pages).`,
-        );
+    const WAVE_SIZE = 4;
+    let cursor = 0;
+    let failedTargets = 0;
+    let lastError: unknown;
+
+    while (cursor < dedupedTargets.length) {
+      if (isAborting()) break;
+      const affordable = billing.estimateMaxAffordableItems('domain-enriched');
+      if (affordable <= 0) break;
+      const step = Math.min(WAVE_SIZE, affordable);
+      const wave = dedupedTargets.slice(cursor, cursor + step);
+      cursor += wave.length;
+
+      const outcomes = await Promise.all(
+        wave.map(async (target) => {
+          try {
+            const rec = await extractContactsForDomain(http, {
+              urlOrDomain: target,
+              maxPagesPerDomain: input.maxPagesPerDomain,
+              shouldStop: () => isAborting() || billing.estimateMaxAffordableItems('domain-enriched') <= 0,
+            });
+            return { target, rec, error: null as unknown };
+          } catch (err) {
+            return { target, rec: null as WebsiteContactRecord | null, error: err };
+          }
+        }),
+      );
+
+      for (const { target, rec, error } of outcomes) {
+        if (error) {
+          if (isAbortError(error)) throw error;
+          failedTargets += 1;
+          lastError = error;
+          log.warning(
+            `[WebsiteContacts] Error on "${target}" (${error instanceof Error ? error.message : String(error)}).`,
+          );
+          continue;
+        }
+        if (isAborting() || billing.estimateMaxAffordableItems('domain-enriched') <= 0) break;
+        if (!rec) {
+          log.warning(`[WebsiteContacts] Skipped unreachable target "${target}" — $0.00 charged.`);
+          continue;
+        }
+        const { pushed } = await billing.chargeAndPush(rec, { eventName: 'domain-enriched' });
+        if (pushed) {
+          enriched += 1;
+          log.info(
+            `[WebsiteContacts] ${rec.domain}: ${rec.emails.length} emails, ${rec.phones.length} phones, ${rec.techStack.length} tech signals (${rec.pagesCrawled} pages).`,
+          );
+        }
       }
     }
 
-    return { targetsRequested: dedupedTargets.length, domainsEnriched: enriched };
+    if (dedupedTargets.length > 0 && failedTargets === dedupedTargets.length && enriched === 0 && lastError) {
+      throw lastError;
+    }
+
+    return { targetsRequested: dedupedTargets.length, failedTargets, domainsEnriched: enriched };
   },
   mcpTools: [
     defineMcpTool({
@@ -117,7 +146,7 @@ export const websiteContactsActorDefinition: DualModeActorDefinition<
         urlOrDomain: z.string().min(1).describe('Company domain or URL (e.g., "apify.com")'),
         maxPages: z.number().int().min(1).max(6).default(3),
       },
-      handler: async ({ args, http, billing }) => {
+      handler: async ({ args, http, billing, isAborting }) => {
         if (billing.estimateMaxAffordableItems('domain-enriched') <= 0) {
           return {
             items: [],
@@ -128,7 +157,7 @@ export const websiteContactsActorDefinition: DualModeActorDefinition<
         const rec = await extractContactsForDomain(http, {
           urlOrDomain: args.urlOrDomain,
           maxPagesPerDomain: args.maxPages,
-          shouldStop: () => billing.isBudgetExhausted(),
+          shouldStop: () => Boolean(isAborting?.()) || billing.isBudgetExhausted(),
         });
         return {
           items: rec ? [rec] : [],

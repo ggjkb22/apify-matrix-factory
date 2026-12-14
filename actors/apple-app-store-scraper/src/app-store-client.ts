@@ -90,10 +90,61 @@ export function extractAppStoreId(raw: string): string | null {
   return null;
 }
 
+function normalizeAppleCountry(country: string): string {
+  const lower = country.trim().toLowerCase();
+  return lower === 'uk' ? 'gb' : lower;
+}
+
+const APPLE_NAMED_ENTITIES: Record<string, string> = {
+  nbsp: ' ',
+  quot: '"',
+  apos: "'",
+  lt: '<',
+  gt: '>',
+  ndash: '–',
+  mdash: '—',
+  rsquo: '’',
+  lsquo: '‘',
+  rdquo: '”',
+  ldquo: '“',
+  hellip: '…',
+};
+
+function decodeReviewText(raw: string): string {
+  return raw
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/&(?:#x([0-9a-fA-F]+)|#(\d+)|([a-zA-Z]+));/g, (full, hex?: string, dec?: string, named?: string) => {
+      if (hex !== undefined || dec !== undefined) {
+        const code = hex !== undefined ? parseInt(hex, 16) : Number(dec);
+        return code > 0 && code <= 0x10ffff && (code < 0xd800 || code > 0xdfff)
+          ? String.fromCodePoint(code)
+          : full;
+      }
+      if (named) {
+        const mapped = APPLE_NAMED_ENTITIES[named.toLowerCase()];
+        if (mapped !== undefined) return mapped;
+      }
+      return full;
+    })
+    .replace(/&amp;/gi, '&')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function normalizeReviewDate(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const parsed = Date.parse(trimmed);
+  return Number.isFinite(parsed) ? new Date(parsed).toISOString() : trimmed;
+}
+
 export function normalizeAppStoreResult(
   raw: Record<string, any>,
   country: string,
 ): AppStoreAppRecord | null {
+  const cc = normalizeAppleCountry(country);
   if (typeof raw?.kind === 'string' && !/software/i.test(raw.kind)) return null;
   if (typeof raw?.wrapperType === 'string' && raw.wrapperType !== 'software' && raw.wrapperType !== 'track') {
     return null;
@@ -115,7 +166,7 @@ export function normalizeAppStoreResult(
     name,
     developer: String(raw.artistName ?? ''),
     developerId: raw.artistId !== undefined ? String(raw.artistId) : null,
-    country: country.toUpperCase(),
+    country: cc.toUpperCase(),
     primaryGenre: String(raw.primaryGenreName ?? ''),
     genres: Array.isArray(raw.genres) ? raw.genres.map(String) : [],
     price: typeof raw.price === 'number' ? raw.price : 0,
@@ -136,7 +187,7 @@ export function normalizeAppStoreResult(
     minimumOsVersion: typeof raw.minimumOsVersion === 'string' ? raw.minimumOsVersion : null,
     contentRating: typeof raw.trackContentRating === 'string' ? raw.trackContentRating : null,
     fileSizeMb,
-    appStoreUrl: String(raw.trackViewUrl ?? `https://apps.apple.com/${country.toLowerCase()}/app/id${appId}`),
+    appStoreUrl: String(raw.trackViewUrl ?? `https://apps.apple.com/${cc}/app/id${appId}`),
     iconUrl:
       typeof raw.artworkUrl512 === 'string' && raw.artworkUrl512
         ? raw.artworkUrl512
@@ -169,19 +220,20 @@ export function parseAppStoreReviewsFeed(
     const contentNode = Array.isArray(e?.content)
       ? (e.content.find((c: any) => c?.attributes?.type === 'text') ?? e.content[0])
       : e?.content;
-    const content = String(contentNode?.label ?? '').trim();
+    const content = decodeReviewText(String(contentNode?.label ?? ''));
     if (!reviewId || !content || !Number.isFinite(rating) || rating < 1 || rating > 5) continue;
 
-    const title = String(e?.title?.label ?? '').trim();
+    const title = decodeReviewText(String(e?.title?.label ?? ''));
     const nlp = analyzeReviewSentiment(`${title} ${content}`, rating);
 
     const linkList = Array.isArray(e?.link) ? e.link : e?.link ? [e.link] : [];
     const linkNode = linkList.find((l: any) => l?.attributes?.rel === 'alternate') ?? linkList[0];
-    const authorName = String(e?.author?.name?.label ?? '').trim() || 'App Store User';
+    const authorName = decodeReviewText(String(e?.author?.name?.label ?? '')) || 'App Store User';
+    const cc = normalizeAppleCountry(country);
     reviews.push({
       recordType: 'review',
       appId,
-      country: country.toUpperCase(),
+      country: cc.toUpperCase(),
       reviewId,
       author: authorName,
       rating,
@@ -193,7 +245,7 @@ export function parseAppStoreReviewsFeed(
       sentiment: nlp.sentiment,
       sentimentScore: nlp.sentimentScore,
       painPointTags: nlp.painPointTags,
-      updatedAt: typeof e?.updated?.label === 'string' ? e.updated.label : null,
+      updatedAt: normalizeReviewDate(e?.updated?.label),
       reviewUrl:
         typeof linkNode?.attributes?.href === 'string' && /^https?:\/\//i.test(linkNode.attributes.href)
           ? linkNode.attributes.href
@@ -209,6 +261,7 @@ export async function searchAppStoreApps(
   http: HttpEngine,
   params: { term: string; country: string; limit: number },
 ): Promise<AppStoreAppRecord[]> {
+  const cc = normalizeAppleCountry(params.country);
   const res = await http.getJson<{ results?: Array<Record<string, any>> }>(
     'https://itunes.apple.com/search',
     {
@@ -216,7 +269,7 @@ export async function searchAppStoreApps(
       useBrowserHeaders: false,
       searchParams: {
         term: params.term,
-        country: params.country.toLowerCase(),
+        country: cc,
         entity: 'software',
         limit: Math.min(200, Math.max(1, params.limit)),
       },
@@ -227,7 +280,7 @@ export async function searchAppStoreApps(
   }
   const seenApps = new Set<string>();
   return res.data.results
-    .map((r) => normalizeAppStoreResult(r, params.country))
+    .map((r) => normalizeAppStoreResult(r, cc))
     .filter((x): x is AppStoreAppRecord => {
       if (!x || seenApps.has(x.appId)) return false;
       seenApps.add(x.appId);
@@ -240,6 +293,7 @@ export async function lookupAppStoreAppById(
   appId: string,
   country: string,
 ): Promise<AppStoreAppRecord | null> {
+  const cc = normalizeAppleCountry(country);
   const res = await http.getJson<{ results?: Array<Record<string, any>> }>(
     'https://itunes.apple.com/lookup',
     {
@@ -247,7 +301,7 @@ export async function lookupAppStoreAppById(
       useBrowserHeaders: false,
       searchParams: {
         id: appId,
-        country: country.toLowerCase(),
+        country: cc,
       },
     },
   );
@@ -255,7 +309,7 @@ export async function lookupAppStoreAppById(
     return null;
   }
   for (const candidate of res.data.results) {
-    const normalized = normalizeAppStoreResult(candidate, country);
+    const normalized = normalizeAppStoreResult(candidate, cc);
     if (normalized) return normalized;
   }
   return null;
@@ -320,22 +374,23 @@ export function parseMzStoreReviewsResponse(
   const nowIso = new Date().toISOString();
   const reviews: AppStoreReviewRecord[] = [];
 
+  const cc = normalizeAppleCountry(country);
   for (const r of list) {
     const reviewId = r?.userReviewId !== undefined ? String(r.userReviewId).trim() : '';
-    const content = typeof r?.body === 'string' ? r.body.trim() : '';
+    const content = typeof r?.body === 'string' ? decodeReviewText(r.body) : '';
     const ratingNum = Number(r?.rating);
     const rating = Number.isFinite(ratingNum) ? Math.round(ratingNum) : NaN;
     if (!reviewId || !content || !Number.isFinite(rating) || rating < 1 || rating > 5) continue;
 
-    const title = typeof r?.title === 'string' ? r.title.trim() : '';
+    const title = typeof r?.title === 'string' ? decodeReviewText(r.title) : '';
     const nlp = analyzeReviewSentiment(`${title} ${content}`, rating);
 
     reviews.push({
       recordType: 'review',
       appId,
-      country: country.toUpperCase(),
+      country: cc.toUpperCase(),
       reviewId,
-      author: typeof r?.name === 'string' && r.name.trim() ? r.name.trim() : 'App Store User',
+      author: typeof r?.name === 'string' && r.name.trim() ? decodeReviewText(r.name) : 'App Store User',
       rating,
       title,
       content,
@@ -345,7 +400,7 @@ export function parseMzStoreReviewsResponse(
       sentiment: nlp.sentiment,
       sentimentScore: nlp.sentimentScore,
       painPointTags: nlp.painPointTags,
-      updatedAt: typeof r?.date === 'string' ? r.date : null,
+      updatedAt: normalizeReviewDate(r?.date),
       reviewUrl:
         typeof r?.viewUsersUserReviewsUrl === 'string' && /^https?:\/\//i.test(r.viewUsersUserReviewsUrl)
           ? r.viewUsersUserReviewsUrl
@@ -390,7 +445,7 @@ export async function fetchAppStoreReviews(
   if (params.maxReviews <= 0) return [];
   const collected: AppStoreReviewRecord[] = [];
   const seenIds = new Set<string>();
-  const cc = params.country.trim().toLowerCase();
+  const cc = normalizeAppleCountry(params.country);
   if (!/^[a-z]{2}$/.test(cc)) return [];
   if (
     params.minRating !== undefined &&
@@ -432,10 +487,10 @@ export async function fetchAppStoreReviews(
 
       const rawList = (res.data as Record<string, any> | undefined)?.userReviewList;
       if (res.statusCode !== 200 || !Array.isArray(rawList)) break;
-      mzStoreResponded = true;
       if (rawList.length === 0) break;
+      mzStoreResponded = true;
 
-      const pageReviews = parseMzStoreReviewsResponse(res.data, params.appId, params.country);
+      const pageReviews = parseMzStoreReviewsResponse(res.data, params.appId, cc);
       if (pageReviews.length === 0 && rawList.length < 15) break;
 
       const seenBeforePage = seenIds.size;
@@ -480,7 +535,7 @@ export async function fetchAppStoreReviews(
     });
     if (res.statusCode !== 200 || !res.data) break;
 
-    const pageReviews = parseAppStoreReviewsFeed(res.data, params.appId, params.country);
+    const pageReviews = parseAppStoreReviewsFeed(res.data, params.appId, cc);
     if (pageReviews.length === 0) break;
 
     const seenBeforePage = seenIds.size;

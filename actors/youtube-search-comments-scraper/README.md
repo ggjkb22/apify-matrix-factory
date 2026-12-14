@@ -6,6 +6,15 @@ Ideal for content research, audience pain-point mining, brand sentiment monitori
 
 ---
 
+## Why Use YouTube Search & Comments Scraper & Key Use Cases
+
+- **Audience & Product Sentiment Mining**: Search YouTube by keyword and extract paginated viewer comments, likes, and reply counts to capture unfiltered user questions and objections.
+- **Topic & Trend Discovery**: Benchmark top-ranking videos, channel URLs, durations, and view counts for any niche keyword via pure HTTP InnerTube calls.
+- **UGC & Content Ideation Workflows**: Pipe top viewer comments directly into n8n or LLM clustering pipelines to generate high-converting video scripts and FAQ docs.
+- **AI Research & Social Listening Agents (Standby MCP)**: Equip Claude or Cursor to search YouTube and inspect viewer discussions in real time via `/mcp`.
+
+---
+
 ## 1. Input Configuration
 
 Click **Start** right away using the pre-filled search query (`"AI agents tutorial"`), or pass your own keywords and target video URLs:

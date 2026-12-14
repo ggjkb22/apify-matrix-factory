@@ -1,4 +1,6 @@
-import { isUnusableHtmlPage, type HttpEngine } from '@factory/actor-core';
+import { isAbortError, isUnusableHtmlPage, type HttpEngine } from '@factory/actor-core';
+
+export class LinkedInAdLibraryBlockedError extends Error {}
 
 export interface LinkedInAdRecord {
   [key: string]: unknown;
@@ -127,7 +129,7 @@ export function parseLinkedInAdSearchHtml(
     if (!adId || seenIds.has(adId)) continue;
 
     const advertiserLinkMatch = card.match(
-      /href=["'](https?:\/\/(?:www\.)?linkedin\.com\/(?:company|in|showcase)\/[^"'\s?]+)/i,
+      /href=["'](https?:\/\/(?:www\.)?linkedin\.com\/(?:company|in|showcase)\/[^"'\s?#]+)/i,
     );
     const advertiserUrl = advertiserLinkMatch?.[1] ?? null;
 
@@ -163,14 +165,20 @@ export function parseLinkedInAdSearchHtml(
       card.match(/<img[^>]*src=["'](https?:\/\/media\.licdn\.com\/[^"']+)["']/i);
     const previewImageUrl = imgMatch?.[1] ? decodeHtml(imgMatch[1]) : null;
 
+    // Strip ad copy & headline text before format detection so copy mentioning "document" or "followers" does not misclassify the creative
+    const formatMarkup = card
+      .replace(/<p\b[^>]*\bclass=["'][^"']*commentary__content[^"']*["'][^>]*>[\s\S]*?<\/p>/gi, ' ')
+      .replace(/<h2\b[^>]*>[\s\S]*?<\/h2>/gi, ' ')
+      .replace(/<div\b[^>]*\bclass=["'][^"']*ad-preview__headline[^"']*["'][^>]*>[\s\S]*?<\/div>/gi, ' ');
+
     let adFormat: string | null = 'Single Image Ad';
-    if (/video_thumbnail|videocover|<video\b|video-ad/i.test(card)) {
+    if (/video_thumbnail|videocover|<video\b|video-ad/i.test(formatMarkup)) {
       adFormat = 'Video Ad';
-    } else if (/carousel/i.test(card)) {
+    } else if (/carousel/i.test(formatMarkup)) {
       adFormat = 'Carousel Ad';
-    } else if (/document/i.test(card)) {
+    } else if (/document-ad|document_ad|ad-preview--document|ssplayer|slideshare|data-document/i.test(formatMarkup)) {
       adFormat = 'Document Ad';
-    } else if (/spotlight|follower/i.test(card)) {
+    } else if (/spotlight-ad|spotlight_ad|follower-ad|follower_ad|follow-company/i.test(formatMarkup)) {
       adFormat = 'Spotlight / Follower Ad';
     } else if (!previewImageUrl) {
       adFormat = 'Text / Message Ad';
@@ -309,21 +317,34 @@ export async function scrapeLinkedInAdLibraryQuery(
   const querySeenIds = new Set<string>();
   const seenTokens = new Set<string>();
 
-  const firstRes = await http.request({
-    url: 'https://www.linkedin.com/ad-library/search',
-    searchParams,
-    http2: false,
-    maxRetries: 2,
-    timeoutMs: 18_000,
-  });
+  const fetchSearchPage = (proxyTier?: 'direct' | 'datacenter') =>
+    http.request({
+      url: 'https://www.linkedin.com/ad-library/search',
+      searchParams,
+      http2: false,
+      maxRetries: 2,
+      timeoutMs: 18_000,
+      ...(proxyTier ? { proxyTier } : {}),
+    });
 
-  if (
-    firstRes.statusCode !== 200 ||
-    !firstRes.text ||
-    isUnusableHtmlPage(firstRes.text, firstRes.headers) ||
-    /linkedin\.com\/(?:authwall|login)\b/i.test(firstRes.url)
-  ) {
-    return [];
+  const isBlockedLinkedInResponse = (res: Awaited<ReturnType<typeof fetchSearchPage>>): boolean =>
+    res.statusCode === 999 ||
+    res.statusCode === 403 ||
+    res.statusCode === 429 ||
+    res.statusCode >= 500 ||
+    !res.text ||
+    isUnusableHtmlPage(res.text, res.headers) ||
+    /linkedin\.com\/(?:authwall|login|checkpoint)\b/i.test(res.url);
+
+  let firstRes = await fetchSearchPage();
+  if (isBlockedLinkedInResponse(firstRes) && firstRes.proxyTierUsed === 'direct') {
+    firstRes = await fetchSearchPage('datacenter');
+  }
+
+  if (isBlockedLinkedInResponse(firstRes) || firstRes.statusCode !== 200) {
+    throw new LinkedInAdLibraryBlockedError(
+      `LinkedIn Ad Library blocked or returned HTTP ${firstRes.statusCode} (url=${firstRes.url})`,
+    );
   }
 
   let parsed = parseLinkedInAdSearchHtml(firstRes.text, {
@@ -405,7 +426,8 @@ export async function scrapeLinkedInAdLibraryQuery(
               return enrichAdFromDetailHtml(ad, det.text);
             }
             return ad;
-          } catch {
+          } catch (err) {
+            if (isAbortError(err)) throw err;
             return ad;
           }
         }),

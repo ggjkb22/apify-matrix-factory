@@ -1,4 +1,4 @@
-import type { HttpEngine } from '@factory/actor-core';
+import { isAbortError, type HttpEngine } from '@factory/actor-core';
 
 export interface ShopifyVariantInfo {
   variantId: string;
@@ -193,6 +193,7 @@ interface ShopifyCatalogOptions {
   storeUrl: string;
   collectionHandle?: string;
   maxProducts?: number;
+  pageLimitHint?: number;
   onlyInStock?: boolean;
   shouldStop?: () => boolean;
 }
@@ -214,7 +215,17 @@ export async function* streamShopifyStoreProducts(
 
   let yielded = 0;
   const seenIds = new Set<string>();
-  const limit = Math.min(250, Math.max(20, maxProducts));
+  const limit = Math.min(
+    250,
+    Math.max(
+      1,
+      params.onlyInStock
+        ? Math.max(20, maxProducts)
+        : params.pageLimitHint !== undefined
+          ? Math.max(1, Math.min(maxProducts, params.pageLimitHint))
+          : Math.max(20, maxProducts),
+    ),
+  );
   const maxPages = Math.min(
     80,
     Math.max(20, Math.ceil((maxProducts * (params.onlyInStock ? 2 : 1)) / 25) + 2),
@@ -232,6 +243,7 @@ export async function* streamShopifyStoreProducts(
         maxRetries: 3,
       });
     } catch (error) {
+      if (isAbortError(error)) throw error;
       throw new ShopifyCatalogError(`${normalized.domain} page ${page}: ${error instanceof Error ? error.message : String(error)}`);
     }
     if (res.statusCode !== 200) {

@@ -1,5 +1,5 @@
 import type { IncomingMessage, Server } from 'node:http';
-import type { z, ZodRawShape, ZodTypeAny } from 'zod';
+import { z, type ZodRawShape, type ZodTypeAny } from 'zod';
 import type { BillingGuard } from './billing-guard.js';
 import type { HttpEngine } from './http-engine.js';
 
@@ -94,7 +94,34 @@ export type ProxyTier = 'direct' | 'datacenter' | 'custom';
 export interface ProxyConfigurationInput {
   useApifyProxy?: boolean;
   apifyProxyGroups?: string[];
+  apifyProxyCountry?: string;
   proxyUrls?: string[];
+}
+
+export const ProxyConfigurationSchema = z
+  .object({
+    useApifyProxy: z.boolean().optional(),
+    apifyProxyGroups: z.array(z.string()).optional(),
+    apifyProxyCountry: z
+      .string()
+      .trim()
+      .regex(/^[a-zA-Z]{2}$/, 'Must be a 2-letter ISO country code')
+      .transform((s) => s.toUpperCase())
+      .optional(),
+    proxyUrls: z.array(z.string()).optional(),
+  })
+  .optional();
+
+/**
+ * Strips accidental blank/whitespace rows emitted by Apify Console's stringList editor
+ * so trailing empty rows never fail Zod validation for the whole batch.
+ */
+export function cleanStringList(minItems = 0) {
+  const base = minItems > 0 ? z.array(z.string().min(1)).min(minItems) : z.array(z.string().min(1)).default([]);
+  return z.preprocess(
+    (v) => (Array.isArray(v) ? v.map((x) => (typeof x === 'string' ? x.trim() : x)).filter((x) => x !== '') : v),
+    base,
+  );
 }
 
 export interface HttpEngineOptions {
@@ -174,6 +201,7 @@ export interface McpToolExecutionContext<TArgs> {
   billing: BillingGuard;
   log: ActorLogger;
   requestHeaders: IncomingMessage['headers'];
+  isAborting?: () => boolean;
 }
 
 export interface McpToolResult<TItem = unknown> {

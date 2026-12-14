@@ -35,7 +35,7 @@ function runBaselineSanityCheck(item, requiredFields) {
     return { valid: false, reason: "Payload object has zero keys" };
   }
   const statusCandidate = record.statusCode ?? record.httpStatus ?? record.status;
-  if (typeof statusCandidate === "number" && statusCandidate >= 400 && statusCandidate <= 599) {
+  if (typeof statusCandidate === "number" && (statusCandidate >= 400 && statusCandidate <= 599 || statusCandidate === 999)) {
     return { valid: false, reason: `Upstream returned error HTTP status ${statusCandidate}` };
   }
   if (record.isBlocked === true || record.isError === true) {
@@ -254,6 +254,85 @@ var BillingGuard = class {
       }
     }
     return cap;
+  }
+  /**
+   * Estimates how many times a multi-event bundle can be charged within the remaining budget,
+   * optionally after reserving one-time events (such as channel or app metadata lookups).
+   */
+  estimateMaxAffordableBundle(bundleEvents, options) {
+    const entries = Object.entries(bundleEvents).filter(([, count]) => Number.isFinite(count) && count > 0);
+    if (entries.length === 0) return 0;
+    const datasetItemsPerBundle = options?.datasetItemsPerBundle ?? 1;
+    const reserveDatasetItems = Math.max(0, Math.floor(options?.reserveDatasetItems ?? 0));
+    const reserveEvents = options?.reserveEvents ?? {};
+    if (datasetItemsPerBundle > 0 && this.budgetExhausted) return 0;
+    let bundlePriceUsd = 0;
+    for (const [name, count] of entries) {
+      if (!Object.hasOwn(this.events, name) || this.exhaustedEvents.has(name)) {
+        return 0;
+      }
+      bundlePriceUsd += this.events[name].priceUsd * count;
+    }
+    let reservePriceUsd = 0;
+    for (const [name, count] of Object.entries(reserveEvents)) {
+      if (!Number.isFinite(count) || count <= 0) continue;
+      if (!Object.hasOwn(this.events, name) || this.exhaustedEvents.has(name)) {
+        return 0;
+      }
+      reservePriceUsd += this.events[name].priceUsd * count;
+    }
+    let cap = Infinity;
+    if (datasetItemsPerBundle > 0 && this.maxPaidDatasetItems !== void 0) {
+      const remainingItems = Math.max(
+        0,
+        Math.floor(this.maxPaidDatasetItems) - this.totalDatasetItemsCharged - reserveDatasetItems
+      );
+      cap = Math.min(cap, Math.floor(remainingItems / datasetItemsPerBundle));
+    }
+    if (this.maxTotalChargeUsd !== void 0) {
+      const capNano = toSafeNanoUsd(this.maxTotalChargeUsd);
+      const spentNano = this.getSpentNanoUsd();
+      const reserveNano = toSafeNanoUsd(reservePriceUsd);
+      const bundleNano = toSafeNanoUsd(bundlePriceUsd);
+      if (capNano !== void 0 && spentNano !== void 0 && reserveNano !== void 0 && bundleNano !== void 0 && (bundlePriceUsd === 0 || bundleNano > 0)) {
+        const remainingNano = capNano - spentNano - reserveNano;
+        if (remainingNano < 0) return 0;
+        if (bundleNano > 0) {
+          cap = Math.min(cap, Math.floor(remainingNano / bundleNano));
+        } else if (capNano === 0) {
+          return 0;
+        }
+      } else {
+        const remaining = this.maxTotalChargeUsd - this.getExactGrossRevenueUsd() - reservePriceUsd;
+        const scaleEps = Math.max(Number.EPSILON, Math.abs(this.maxTotalChargeUsd) * Number.EPSILON * 4);
+        if (remaining < -scaleEps) return 0;
+        if (bundlePriceUsd > 0) {
+          cap = Math.min(cap, Math.max(0, Math.floor((remaining + scaleEps) / bundlePriceUsd)));
+        } else if (this.maxTotalChargeUsd === 0) {
+          return 0;
+        }
+      }
+    }
+    if (!this.simulationMode && !this.chargeAdapter) {
+      const manager = Actor.getChargingManager();
+      if (!manager.isMultiTenant) {
+        let minEstimatedRemainingUsd = Infinity;
+        for (const [name, count] of entries) {
+          const eventLimit = Math.max(0, manager.calculateMaxEventChargeCountWithinLimit(name));
+          const reservedForEvent = Math.max(0, reserveEvents[name] ?? 0);
+          cap = Math.min(cap, Math.floor(Math.max(0, eventLimit - reservedForEvent) / count));
+          const price = this.events[name].priceUsd;
+          if (price > 0 && Number.isFinite(eventLimit)) {
+            minEstimatedRemainingUsd = Math.min(minEstimatedRemainingUsd, (eventLimit + 1) * price);
+          }
+        }
+        if (Number.isFinite(minEstimatedRemainingUsd) && this.maxTotalChargeUsd === void 0 && bundlePriceUsd > 0) {
+          const remAfterReserve = Math.max(0, minEstimatedRemainingUsd - reservePriceUsd);
+          cap = Math.min(cap, Math.floor(remAfterReserve / bundlePriceUsd));
+        }
+      }
+    }
+    return Math.max(0, cap);
   }
   getGrossRevenueUsd() {
     return Math.round(this.getExactGrossRevenueUsd() * 1e6) / 1e6;
@@ -584,7 +663,12 @@ async function pinPublicTarget(origin, localProxyUrl, cache) {
   if (family) {
     addresses = [{ address: host, family }];
   } else if (resolverUrl && localProxyUrl) {
-    const resolver = new URL(resolverUrl);
+    let resolver;
+    try {
+      resolver = new URL(resolverUrl);
+    } catch {
+      throw new Error("[TargetGuard] Invalid ACTOR_PUBLIC_DNS_RESOLVER_URL");
+    }
     if (resolver.protocol !== "https:") throw new Error("[TargetGuard] Public DNS resolver must use HTTPS");
     addresses = await resolvePublicDns(name, localProxyUrl, resolver, cache);
   } else {
@@ -635,7 +719,7 @@ var BROWSER_PROFILES = [
   }
 ];
 var RETRIABLE_STATUS_CODES = /* @__PURE__ */ new Set([408, 425, 429, 500, 502, 503, 504]);
-var BLOCK_ESCALATION_CODES = /* @__PURE__ */ new Set([403, 429]);
+var BLOCK_ESCALATION_CODES = /* @__PURE__ */ new Set([403, 429, 999]);
 var AsyncSemaphore = class {
   constructor(maxConcurrency) {
     this.maxConcurrency = maxConcurrency;
@@ -740,6 +824,7 @@ var HttpEngine = class {
   defaultProxyTier;
   escalateToDatacenterOnBlock;
   proxyConfigInput;
+  customProxyUrls;
   customDatacenterResolver;
   semaphore;
   publicDnsCache = /* @__PURE__ */ new Map();
@@ -764,11 +849,12 @@ var HttpEngine = class {
     this.rejectMediaStreams = options.rejectMediaStreams ?? true;
     this.escalateToDatacenterOnBlock = options.escalateToDatacenterOnBlock ?? true;
     this.proxyConfigInput = options.proxyConfiguration;
+    this.customProxyUrls = options.proxyConfiguration?.proxyUrls?.map((u) => u.trim()).filter(Boolean) ?? [];
     this.customDatacenterResolver = options.datacenterProxyUrlResolver;
     this.semaphore = new AsyncSemaphore(this.maxConcurrency);
     if (options.defaultProxyTier) {
       this.defaultProxyTier = options.defaultProxyTier;
-    } else if (options.proxyConfiguration?.proxyUrls?.length || options.proxyConfiguration?.apifyProxyGroups?.some((g) => /residential/i.test(g))) {
+    } else if (this.customProxyUrls.length > 0 || options.proxyConfiguration?.apifyProxyGroups?.some((g) => /residential/i.test(g))) {
       crawleeLog2.warning(
         "[HttpEngine][CostGuard] Residential/custom proxy detected in input ($8+/GB risk). Media streams & oversize responses remain strictly blocked."
       );
@@ -814,9 +900,9 @@ var HttpEngine = class {
     if (tier === "direct") {
       return getEnvProxyUrl(targetUrl);
     }
-    if (tier === "custom" && this.proxyConfigInput?.proxyUrls?.length) {
-      const idx = (Math.max(1, this.totalRequests) - 1) % this.proxyConfigInput.proxyUrls.length;
-      return this.proxyConfigInput.proxyUrls[idx];
+    if (tier === "custom" && this.customProxyUrls.length > 0) {
+      const idx = (Math.max(1, this.totalRequests) - 1) % this.customProxyUrls.length;
+      return this.customProxyUrls[idx];
     }
     if (this.customDatacenterResolver) {
       const resolved = await this.customDatacenterResolver();
@@ -826,12 +912,16 @@ var HttpEngine = class {
       const configuredGroups = this.proxyConfigInput?.apifyProxyGroups?.filter(Boolean);
       const selectedGroups = tier === "custom" ? configuredGroups : configuredGroups?.filter((group) => !/residential/i.test(group));
       const groups = selectedGroups && selectedGroups.length > 0 ? selectedGroups : void 0;
-      const cacheKey = groups ? groups.join(",") : "__AUTO__";
+      const countryCode = this.proxyConfigInput?.apifyProxyCountry?.trim().toUpperCase() || void 0;
+      const cacheKey = `${groups ? groups.join(",") : "__AUTO__"}::${countryCode ?? "__ANY__"}`;
       let pending = this.apifyProxyCache.get(cacheKey);
       if (!pending) {
         pending = (async () => {
           try {
-            const cfg = groups ? await Actor2.createProxyConfiguration({ groups }) : await Actor2.createProxyConfiguration();
+            const proxyOpts = {};
+            if (groups) proxyOpts.groups = groups;
+            if (countryCode) proxyOpts.countryCode = countryCode;
+            const cfg = Object.keys(proxyOpts).length > 0 ? await Actor2.createProxyConfiguration(proxyOpts) : await Actor2.createProxyConfiguration();
             return cfg ?? null;
           } catch (err) {
             crawleeLog2.warning(
@@ -1257,7 +1347,8 @@ function buildMcpServerInstance(definition, reqHeaders, toolCapacity, signal, op
             http: httpEngine,
             billing,
             log,
-            requestHeaders: reqHeaders
+            requestHeaders: reqHeaders,
+            isAborting: () => signal.aborted || billing.isBudgetExhausted()
           });
           const billableItems = [];
           let partial = false;
@@ -1385,7 +1476,16 @@ async function startStandbyServer(definition, options = {}) {
         } catch {
           normalizedOrigin = void 0;
         }
-        const sameOrigin = normalizedOrigin === `http://${authority}` || cloud && normalizedOrigin === `https://${authority}`;
+        let sameOrigin = false;
+        if (authority && normalizedOrigin) {
+          try {
+            const httpOrigin = new URL(`http://${authority}`).origin;
+            const httpsOrigin = cloud ? new URL(`https://${authority}`).origin : void 0;
+            sameOrigin = normalizedOrigin === httpOrigin || httpsOrigin !== void 0 && normalizedOrigin === httpsOrigin;
+          } catch {
+            sameOrigin = false;
+          }
+        }
         if (!normalizedOrigin || !sameOrigin && !trustedOrigins.has(normalizedOrigin)) {
           sendJson(res, 403, { error: "Unrecognized Standby origin" });
           return;
@@ -1590,41 +1690,120 @@ async function runDualModeActor(definition) {
       isAborting: () => aborting || billing.isBudgetExhausted()
     });
     const telemetry = billing.printMarginReport();
-    await Actor3.setValue("RUN_SUMMARY", {
-      ...telemetry,
-      ...aborting ? { aborted: true } : {},
-      httpStats: httpEngine.getStats(),
-      ...customSummary ?? {}
-    });
-    await Actor3.exit();
+    await saveRunSummaryBounded(
+      {
+        ...telemetry,
+        ...aborting ? { aborted: true } : {},
+        httpStats: httpEngine.getStats(),
+        ...customSummary ?? {}
+      },
+      log
+    );
+    abortController.abort();
+    await exitActorBounded(0);
   } catch (err) {
     if (aborting) {
       log.warning(`[DualModeRunner] Run aborted cleanly during execution.`);
       if (billing && httpEngine) {
         const telemetry = billing.printMarginReport();
-        await Actor3.setValue("RUN_SUMMARY", {
-          ...telemetry,
-          aborted: true,
-          httpStats: httpEngine.getStats()
-        }).catch(() => void 0);
+        await saveRunSummaryBounded(
+          {
+            ...telemetry,
+            aborted: true,
+            httpStats: httpEngine.getStats()
+          },
+          log
+        );
       }
-      await Actor3.exit();
+      abortController.abort();
+      await exitActorBounded(0);
       return;
     }
     const message = err instanceof Error ? err.message : String(err);
     log.error(`[DualModeRunner] Batch run failed: ${message}`);
-    await Actor3.fail(message);
+    if (billing && httpEngine) {
+      const telemetry = billing.printMarginReport();
+      await saveRunSummaryBounded(
+        {
+          ...telemetry,
+          failed: true,
+          error: message,
+          httpStats: httpEngine.getStats()
+        },
+        log
+      );
+    }
+    abortController.abort();
+    await failActorBounded(message);
   } finally {
     Actor3.off("aborting", onBatchAborting);
   }
 }
+async function saveRunSummaryBounded(payload, log, timeoutMs = 8e3) {
+  let timer;
+  try {
+    await Promise.race([
+      Actor3.setValue("RUN_SUMMARY", payload),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`RUN_SUMMARY write timed out after ${timeoutMs}ms`)), timeoutMs);
+        timer.unref?.();
+      })
+    ]);
+  } catch (err) {
+    log.warning(
+      `[DualModeRunner] Skipping RUN_SUMMARY persistence: ${err instanceof Error ? err.message : String(err)}`
+    );
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+async function exitActorBounded(exitCode, timeoutMs = 1e4) {
+  const watchdog = Actor3.isAtHome() ? setTimeout(() => {
+    process.exit(exitCode);
+  }, timeoutMs) : void 0;
+  watchdog?.unref?.();
+  try {
+    await Actor3.exit();
+  } finally {
+    if (watchdog) clearTimeout(watchdog);
+  }
+}
+async function failActorBounded(message, timeoutMs = 1e4) {
+  const watchdog = Actor3.isAtHome() ? setTimeout(() => {
+    process.exit(1);
+  }, timeoutMs) : void 0;
+  watchdog?.unref?.();
+  try {
+    await Actor3.fail(message);
+  } finally {
+    if (watchdog) clearTimeout(watchdog);
+  }
+}
 
 // ../../packages/actor-core/src/types.ts
+import { z } from "zod";
+var ProxyConfigurationSchema = z.object({
+  useApifyProxy: z.boolean().optional(),
+  apifyProxyGroups: z.array(z.string()).optional(),
+  apifyProxyCountry: z.string().trim().regex(/^[a-zA-Z]{2}$/, "Must be a 2-letter ISO country code").transform((s) => s.toUpperCase()).optional(),
+  proxyUrls: z.array(z.string()).optional()
+}).optional();
+function cleanStringList(minItems = 0) {
+  const base = minItems > 0 ? z.array(z.string().min(1)).min(minItems) : z.array(z.string().min(1)).default([]);
+  return z.preprocess(
+    (v) => Array.isArray(v) ? v.map((x) => typeof x === "string" ? x.trim() : x).filter((x) => x !== "") : v,
+    base
+  );
+}
 function defineMcpTool(tool) {
   return tool;
 }
 
 // ../../packages/actor-core/src/index.ts
+function isAbortError(err) {
+  if (!(err instanceof Error)) return false;
+  return err.name === "AbortError" || /\baborted\b/i.test(err.message);
+}
 function withTargetDefaults(input, targetKeys, defaults) {
   if (!input || typeof input !== "object" || Array.isArray(input)) return input;
   const record = input;
@@ -1632,7 +1811,7 @@ function withTargetDefaults(input, targetKeys, defaults) {
 }
 
 // src/actor-definition.ts
-import { z } from "zod";
+import { z as z2 } from "zod";
 
 // src/google-ads-client.ts
 var RPC_BASE = "https://adstransparency.google.com/anji/_/rpc";
@@ -1836,8 +2015,8 @@ function parsePreviewJsContent(jsSource) {
     };
   }
   const unescaped = jsSource.replace(
-    /((?:\\x[0-9a-fA-F]{2})+)|\\u([0-9a-fA-F]{4})|\\(\/)/g,
-    (_, hexSeq, unicodeHex, slash) => {
+    /((?:\\x[0-9a-fA-F]{2})+)|\\u([0-9a-fA-F]{4})|\\(["'\\/nrt])/g,
+    (_, hexSeq, unicodeHex, esc) => {
       if (hexSeq) {
         const rawHex = hexSeq.replace(/\\x/g, "");
         return Buffer.from(rawHex, "hex").toString("utf8");
@@ -1845,7 +2024,10 @@ function parsePreviewJsContent(jsSource) {
       if (unicodeHex) {
         return String.fromCharCode(parseInt(unicodeHex, 16));
       }
-      return slash ?? "";
+      if (esc === "n") return "\n";
+      if (esc === "r") return "\r";
+      if (esc === "t") return "	";
+      return esc ?? "";
     }
   );
   const ytMatch = unescaped.match(
@@ -1859,20 +2041,40 @@ function parsePreviewJsContent(jsSource) {
   const htmlStart = startMatch?.index ?? -1;
   const htmlEnd = endMatch?.index ?? -1;
   const htmlBody = htmlStart >= 0 && htmlEnd > htmlStart ? unescaped.slice(htmlStart, htmlEnd + 7) : "";
-  let landingPageUrl = null;
-  for (const match of unescaped.matchAll(/(?:adurl=|dest_url=)([^"&'\\\s<>]+)/gi)) {
+  const pickExternalLandingUrl = (rawCandidate) => {
     try {
-      const candidate = decodeURIComponent(match[1]);
+      const candidate = rawCandidate.replace(/&amp;/gi, "&").trim();
       const parsed = new URL(candidate);
       const host = parsed.hostname.toLowerCase();
-      const isAdServerHost = /(?:^|\.)(?:googleadservices\.com|googlesyndication\.com|doubleclick\.net|googleusercontent\.com|adstransparency\.google\.com)$/i.test(
+      const isAdServerHost = /(?:^|\.)(?:googleadservices\.com|googlesyndication\.com|doubleclick\.net|googleusercontent\.com|adstransparency\.google\.com|support\.google\.com|policies\.google\.com)$/i.test(
         host
       ) || /(?:^|\.)google\./i.test(host) && /^\/(?:aclk|pagead|url)\b/i.test(parsed.pathname);
       if ((parsed.protocol === "https:" || parsed.protocol === "http:") && !isAdServerHost) {
-        landingPageUrl = candidate;
+        return candidate;
+      }
+    } catch {
+    }
+    return null;
+  };
+  let landingPageUrl = null;
+  for (const match of unescaped.matchAll(/(?:adurl=|dest_url=)([^"&'\\\s<>]+)/gi)) {
+    try {
+      const decoded = decodeURIComponent(match[1]);
+      const picked = pickExternalLandingUrl(decoded);
+      if (picked) {
+        landingPageUrl = picked;
         break;
       }
     } catch {
+    }
+  }
+  if (!landingPageUrl && htmlBody) {
+    for (const match of htmlBody.matchAll(/<a\b[^>]*\bhref=["'](https?:\/\/[^"']+)["']/gi)) {
+      const picked = pickExternalLandingUrl(match[1]);
+      if (picked) {
+        landingPageUrl = picked;
+        break;
+      }
     }
   }
   if (!htmlBody) {
@@ -1921,7 +2123,7 @@ function parseCreativeDetailResponse(raw, previewJsSource) {
   const legalEntityName = typeof item?.["22"]?.["1"] === "string" ? item["22"]["1"].trim() : null;
   const variations = Array.isArray(item?.["5"]) ? item["5"] : [];
   const rawRegions = Array.isArray(item?.["17"]) ? item["17"] : [];
-  const regionalBreakdown = rawRegions.filter((r) => typeof r?.["1"] === "number").map((r) => {
+  const regionalBreakdown = rawRegions.filter((r) => r?.["1"] !== void 0 && r?.["1"] !== null && Number.isFinite(Number(r["1"]))).map((r) => {
     const geoId = Number(r["1"]);
     const lowerBound = r["3"] !== void 0 ? Number(r["3"]) : null;
     return {
@@ -2008,7 +2210,8 @@ async function enrichCreativeRecord(http2, creative, geoCode = 2840) {
     }
     const parsed = parseCreativeDetailResponse(rpcData, jsSource);
     return hasMeaningfulEnrichment(parsed) ? parsed : null;
-  } catch {
+  } catch (err) {
+    if (isAbortError(err)) throw err;
     return null;
   }
 }
@@ -2024,8 +2227,13 @@ async function scrapeGoogleAdsForTarget(target, options) {
     isAborting
   } = options;
   const affordableAds = billing ? billing.estimateMaxAffordableItems("ad-scraped") : Infinity;
-  const effectiveMaxAds = Math.min(maxAds, affordableAds);
+  const affordableEnriched = enrichDetails && billing ? billing.estimateMaxAffordableBundle({ "ad-scraped": 1, "ad-detail-enriched": 1 }) : enrichDetails ? Infinity : 0;
+  const effectiveMaxAds = Math.min(
+    maxAds,
+    enrichDetails && affordableEnriched > 0 ? affordableEnriched : affordableAds
+  );
   if (effectiveMaxAds <= 0) return [];
+  let enrichSlotsRemaining = affordableEnriched;
   const normalizedRegion = region.trim().toUpperCase();
   const geoCode = normalizedRegion === "ALL" || normalizedRegion === "ANYWHERE" ? void 0 : REGION_GEO_CODES[normalizedRegion];
   if (geoCode === void 0 && normalizedRegion !== "ALL" && normalizedRegion !== "ANYWHERE") {
@@ -2090,24 +2298,43 @@ async function scrapeGoogleAdsForTarget(target, options) {
     });
     if (parsed.creatives.length === 0) break;
     const sizeBeforePage = seenCreatives.size;
+    const pageCandidates = [];
     for (const creative of parsed.creatives) {
-      if (results.length >= effectiveMaxAds || isAborting?.() || billing?.isBudgetExhausted()) break;
+      if (results.length + pageCandidates.length >= effectiveMaxAds || isAborting?.() || billing?.isBudgetExhausted()) {
+        break;
+      }
       const id = `${creative.advertiserId}/${creative.creativeId}`;
       if (seenCreatives.has(id)) continue;
       seenCreatives.add(id);
       if (excludeCreativeKeys?.has(id)) continue;
-      if (enrichDetails && (!billing || billing.estimateMaxAffordableItems("ad-detail-enriched", false) > 0)) {
-        const details = await enrichCreativeRecord(http2, creative, geoCode ?? 2840);
-        if (details) {
-          creative.enrichedDetails = details;
-          if (details.landingPageUrl) {
-            creative.landingPageUrl = details.landingPageUrl;
-            if (!creative.domain) {
-              creative.domain = normalizeDomain(details.landingPageUrl) || null;
+      pageCandidates.push(creative);
+    }
+    if (enrichDetails && enrichSlotsRemaining > 0 && pageCandidates.length > 0) {
+      const ENRICH_WAVE_SIZE = 3;
+      const toEnrich = pageCandidates.slice(0, enrichSlotsRemaining);
+      for (let i = 0; i < toEnrich.length; i += ENRICH_WAVE_SIZE) {
+        if (isAborting?.() || billing?.isBudgetExhausted() || enrichSlotsRemaining <= 0) break;
+        const wave = toEnrich.slice(i, i + Math.min(ENRICH_WAVE_SIZE, enrichSlotsRemaining));
+        const waveDetails = await Promise.all(
+          wave.map((creative) => enrichCreativeRecord(http2, creative, geoCode ?? 2840))
+        );
+        for (let j = 0; j < wave.length; j++) {
+          const details = waveDetails[j];
+          const creative = wave[j];
+          if (details && enrichSlotsRemaining > 0) {
+            enrichSlotsRemaining -= 1;
+            creative.enrichedDetails = details;
+            if (details.landingPageUrl) {
+              creative.landingPageUrl = details.landingPageUrl;
+              if (!creative.domain) {
+                creative.domain = normalizeDomain(details.landingPageUrl) || null;
+              }
             }
           }
         }
       }
+    }
+    for (const creative of pageCandidates) {
       results.push(creative);
     }
     if (seenCreatives.size === sizeBeforePage || !parsed.nextPageToken || seenTokens.has(parsed.nextPageToken)) break;
@@ -2124,24 +2351,27 @@ function extractTransparencyAdvertiserId(raw) {
   const urlMatch = trimmed.match(/adstransparency\.google\.com\/advertiser\/(AR\d+)/i);
   return urlMatch?.[1] ? urlMatch[1].toUpperCase() : null;
 }
-var inputFields = z.object({
-  domains: z.array(z.string().min(1)).default([]).describe('Advertiser domains to search in Google Ads Transparency Center (e.g., "shopify.com", "monday.com")'),
-  advertiserNames: z.array(z.string().min(1)).default([]).describe("Optional advertiser brand or legal names (resolved via SearchSuggestions RPC)"),
-  advertiserIds: z.array(
-    z.string().trim().transform((s) => extractTransparencyAdvertiserId(s) ?? s.toUpperCase()).pipe(z.string().regex(/^AR\d+$/, "Advertiser ID must start with AR followed by digits"))
-  ).default([]).describe('Optional exact Google Advertiser IDs (e.g., "AR01625195283841286145")'),
-  region: z.string().trim().min(1).default("US").describe('ISO country code (e.g., "US", "GB", "DE", "CA", "AU", "FR", "JP") or "ALL" for worldwide'),
-  adFormat: z.enum(["ALL", "TEXT", "IMAGE", "VIDEO"]).default("ALL").describe("Filter creatives by format"),
-  maxAdsPerTarget: z.number().int().min(1).max(2e3).default(15).describe("Maximum creatives to extract per target domain/advertiser"),
-  enrichDetails: z.boolean().default(false).describe("Fetch deep creative breakdown (headline, ad copy, YouTube video link, per-country impressions); triggers optional ad-detail-enriched event"),
-  maxTotalChargeUsd: z.number().positive().optional().describe("Optional hard USD spend cap for this run"),
-  proxyConfiguration: z.object({
-    useApifyProxy: z.boolean().optional(),
-    apifyProxyGroups: z.array(z.string()).optional(),
-    proxyUrls: z.array(z.string()).optional()
-  }).optional()
+var inputFields = z2.object({
+  domains: cleanStringList(0).describe(
+    'Advertiser domains to search in Google Ads Transparency Center (e.g., "shopify.com", "monday.com")'
+  ),
+  advertiserNames: cleanStringList(0).describe(
+    "Optional advertiser brand or legal names (resolved via SearchSuggestions RPC)"
+  ),
+  advertiserIds: z2.preprocess(
+    (v) => Array.isArray(v) ? v.map((x) => typeof x === "string" ? x.trim() : x).filter((x) => x !== "") : v,
+    z2.array(
+      z2.string().trim().transform((s) => extractTransparencyAdvertiserId(s) ?? s.toUpperCase()).pipe(z2.string().regex(/^AR\d+$/, "Advertiser ID must start with AR followed by digits"))
+    ).default([])
+  ).describe('Optional exact Google Advertiser IDs (e.g., "AR01625195283841286145")'),
+  region: z2.string().trim().min(1).default("US").describe('ISO country code (e.g., "US", "GB", "DE", "CA", "AU", "FR", "JP") or "ALL" for worldwide'),
+  adFormat: z2.enum(["ALL", "TEXT", "IMAGE", "VIDEO"]).default("ALL").describe("Filter creatives by format"),
+  maxAdsPerTarget: z2.number().int().min(1).max(2e3).default(15).describe("Maximum creatives to extract per target domain/advertiser"),
+  enrichDetails: z2.boolean().default(false).describe("Fetch deep creative breakdown (headline, ad copy, YouTube video link, per-country impressions); triggers optional ad-detail-enriched event"),
+  maxTotalChargeUsd: z2.number().positive().optional().describe("Optional hard USD spend cap for this run"),
+  proxyConfiguration: ProxyConfigurationSchema
 });
-var GoogleAdsInputSchema = z.preprocess(
+var GoogleAdsInputSchema = z2.preprocess(
   (input) => withTargetDefaults(input, ["domains", "advertiserNames", "advertiserIds"], {
     domains: ["shopify.com"]
   }),
@@ -2234,33 +2464,49 @@ var googleAdsActorDefinition = {
       }
     }
     let totalEmitted = 0;
+    let succeededTargets = 0;
+    let failedTargets = 0;
+    let lastError;
     const seen = /* @__PURE__ */ new Set();
     for (const target of targets) {
-      if (isAborting()) break;
+      if (isAborting() || billing.estimateMaxAffordableItems("ad-scraped") <= 0) break;
       log.info(
         `[GoogleAds] Scraping ${target.type}="${target.query}" (region=${input.region}, format=${input.adFormat}, max=${input.maxAdsPerTarget}, enrich=${input.enrichDetails})`
       );
-      const creatives = await scrapeGoogleAdsForTarget(target, {
-        http: http2,
-        billing,
-        region: input.region,
-        adFormat: input.adFormat,
-        maxAds: input.maxAdsPerTarget,
-        enrichDetails: input.enrichDetails,
-        excludeCreativeKeys: seen,
-        isAborting
-      });
+      let creatives;
+      try {
+        creatives = await scrapeGoogleAdsForTarget(target, {
+          http: http2,
+          billing,
+          region: input.region,
+          adFormat: input.adFormat,
+          maxAds: input.maxAdsPerTarget,
+          enrichDetails: input.enrichDetails,
+          excludeCreativeKeys: seen,
+          isAborting
+        });
+        succeededTargets += 1;
+      } catch (err) {
+        if (isAbortError(err)) throw err;
+        failedTargets += 1;
+        lastError = err;
+        log.warning(
+          `[GoogleAds] Target ${target.type}="${target.query}" failed: ${err instanceof Error ? err.message : String(err)} \u2014 continuing ($0.00 charged).`
+        );
+        continue;
+      }
       let targetPushed = 0;
       for (const creative of creatives) {
         if (isAborting()) break;
         const id = `${creative.advertiserId}/${creative.creativeId}`;
         if (seen.has(id)) continue;
-        const { pushed } = await billing.chargeAndPush(creative, {
+        const recordToPush = creative.enrichedDetails && billing.estimateMaxAffordableBundle({ "ad-scraped": 1, "ad-detail-enriched": 1 }) <= 0 ? { ...creative, enrichedDetails: null } : creative;
+        const { pushed } = await billing.chargeAndPush(recordToPush, {
           eventName: "ad-scraped"
         });
         if (pushed) {
           seen.add(id);
-          await chargeDeliveredDetails(billing, creative);
+          await chargeDeliveredDetails(billing, recordToPush);
           targetPushed += 1;
           totalEmitted += 1;
         }
@@ -2269,7 +2515,10 @@ var googleAdsActorDefinition = {
         `[GoogleAds] Completed ${target.type}="${target.query}" -> pushed ${targetPushed} verified creatives.`
       );
     }
-    return { targetsProcessed: targets.length, totalCreativesEmitted: totalEmitted };
+    if (targets.length > 0 && succeededTargets === 0 && totalEmitted === 0 && lastError) {
+      throw lastError;
+    }
+    return { targetsProcessed: targets.length, failedTargets, totalCreativesEmitted: totalEmitted };
   },
   mcpTools: [
     defineMcpTool({
@@ -2277,20 +2526,20 @@ var googleAdsActorDefinition = {
       name: "search_google_ads_by_domain",
       description: 'Search Google Ads Transparency Center for live competitor ads by domain (e.g. "shopify.com"), advertiser name, or AR advertiser ID. Returns verified advertiser info, creative IDs, formats (TEXT/IMAGE/VIDEO), active timestamps, target regions, and optional ad copy/video links.',
       inputShape: {
-        domain: z.string().min(1).describe('Competitor domain (e.g. "shopify.com", "monday.com"), advertiser name, or AR... ID'),
-        region: z.string().default("US").describe('ISO country code such as "US", "GB", "DE", or "ALL"'),
-        adFormat: z.enum(["ALL", "TEXT", "IMAGE", "VIDEO"]).default("ALL").describe("Creative format filter"),
-        maxAds: z.number().int().min(1).max(100).default(10).describe("Maximum number of verified ads to return"),
-        enrichDetails: z.boolean().default(false).describe("Set true to also fetch ad headline/copy, YouTube video ID, and regional impression breakdown")
+        domain: z2.string().min(1).describe('Competitor domain (e.g. "shopify.com", "monday.com"), advertiser name, or AR... ID'),
+        region: z2.string().default("US").describe('ISO country code such as "US", "GB", "DE", or "ALL"'),
+        adFormat: z2.enum(["ALL", "TEXT", "IMAGE", "VIDEO"]).default("ALL").describe("Creative format filter"),
+        maxAds: z2.number().int().min(1).max(100).default(10).describe("Maximum number of verified ads to return"),
+        enrichDetails: z2.boolean().default(false).describe("Set true to also fetch ad headline/copy, YouTube video ID, and regional impression breakdown")
       },
-      handler: async ({ args, http: http2, billing }) => {
+      handler: async ({ args, http: http2, billing, isAborting }) => {
         const rawQuery = args.domain.trim();
         if (!rawQuery) {
           throw new Error("domain must not be empty");
         }
         const extractedAdvId = extractTransparencyAdvertiserId(rawQuery);
         const normalizedDom = !extractedAdvId && !rawQuery.includes(" ") ? normalizeDomain(rawQuery) : "";
-        const searchType = extractedAdvId ? "advertiserId" : normalizedDom && /\.[a-z]{2,}$/i.test(normalizedDom) ? "domain" : "advertiserName";
+        const searchType = extractedAdvId ? "advertiserId" : normalizedDom && /\.(?:[a-z]{2,}|xn--[a-z0-9-]{2,})$/i.test(normalizedDom) ? "domain" : "advertiserName";
         const effectiveQuery = searchType === "advertiserId" ? extractedAdvId : searchType === "domain" ? normalizedDom : rawQuery;
         const creatives = await scrapeGoogleAdsForTarget(
           { query: effectiveQuery, type: searchType },
@@ -2300,7 +2549,8 @@ var googleAdsActorDefinition = {
             region: args.region,
             adFormat: args.adFormat,
             maxAds: args.maxAds,
-            enrichDetails: args.enrichDetails
+            enrichDetails: args.enrichDetails,
+            isAborting
           }
         );
         return {

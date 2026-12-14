@@ -13,6 +13,24 @@
       "type": "string",
       "title": "YouTube Results Overview Table",
       "template": "{{links.apiDefaultDatasetUrl}}/items?view=overview"
+    },
+    "videos": {
+      "type": "string",
+      "title": "Search Videos Table",
+      "description": "Table view of scraped YouTube search video results.",
+      "template": "{{links.apiDefaultDatasetUrl}}/items?view=videos"
+    },
+    "comments": {
+      "type": "string",
+      "title": "Viewer Comments Table",
+      "description": "Table view of scraped YouTube viewer comments.",
+      "template": "{{links.apiDefaultDatasetUrl}}/items?view=comments"
+    },
+    "runSummary": {
+      "type": "string",
+      "title": "Run Summary & PPE Margin Telemetry",
+      "description": "Execution summary, event counts, and unit-economics telemetry stored in Default Key-Value Store.",
+      "template": "{{links.apiDefaultKeyValueStoreUrl}}/records/RUN_SUMMARY"
     }
   }
 }

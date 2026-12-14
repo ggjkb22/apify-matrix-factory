@@ -1,5 +1,5 @@
 import { domainToASCII } from 'node:url';
-import type { HttpEngine } from '@factory/actor-core';
+import { isAbortError, type HttpEngine } from '@factory/actor-core';
 
 export type EmailVerificationStatus = 'valid' | 'risky' | 'disposable' | 'invalid';
 
@@ -185,7 +185,7 @@ const DOMAIN_TYPO_MAP: Record<string, string> = {
 };
 
 const EMAIL_SYNTAX_RE =
-  /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*\.(?:[a-zA-Z]{2,63}|xn--[a-zA-Z0-9-]{2,59})$/;
+  /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*\.(?:[a-zA-Z]{2,63}|xn--[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,57}[a-zA-Z0-9])?)$/;
 
 const SINKHOLE_MX_HOSTS = new Set(['localhost', '0.0.0.0', '~']);
 
@@ -224,14 +224,14 @@ export function normalizeCandidateEmail(raw: string): string {
 export function parseBulkEmailsText(rawText?: string): string[] {
   if (!rawText || !rawText.trim()) return [];
   const found = new Set<string>();
-  for (const m of rawText.matchAll(/[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+/gi)) {
-    const email = m[0]
-      .replace(/^['*._]+/, '')
-      .replace(/['*._]+$/, '')
-      .toLowerCase();
+  const pattern =
+    /(?<![\p{L}\p{N}.!#$%&'*+/=?^_`{|}~-])([a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)+)/giu;
+  for (const m of rawText.matchAll(pattern)) {
+    const rawCandidate = (m[1] ?? '').replace(/^['*._]+/, '').replace(/['*._]+$/, '');
+    const email = normalizeCandidateEmail(rawCandidate);
     const local = email.split('@', 1)[0] ?? '';
-    const domain = email.slice(local.length + 1);
-    const labelsOk = domain.split('.').every((lbl) => lbl.length >= 1 && lbl.length <= 63);
+    const domain = email.includes('@') ? email.slice(local.length + 1) : '';
+    const labelsOk = domain.length > 0 && domain.split('.').every((lbl) => lbl.length >= 1 && lbl.length <= 63);
     if (
       email.length <= 254 &&
       labelsOk &&
@@ -311,7 +311,8 @@ async function queryDoh(
     if (res.statusCode === 200 && (res.data?.Status === 0 || res.data?.Status === 3)) {
       return res.data;
     }
-  } catch {
+  } catch (err) {
+    if (isAbortError(err)) throw err;
     // Fall through to Cloudflare DoH
   }
 
@@ -327,7 +328,8 @@ async function queryDoh(
     if (cf.statusCode === 200 && (cf.data?.Status === 0 || cf.data?.Status === 3)) {
       return cf.data;
     }
-  } catch {
+  } catch (err) {
+    if (isAbortError(err)) throw err;
     // Both DoH resolvers unreachable
   }
 
@@ -348,7 +350,7 @@ function normalizeDnsTxtData(raw: unknown): string {
   return raw
     .trim()
     .replace(/^"|"$/g, '')
-    .replace(/"\s+"/g, '')
+    .replace(/"\s*"/g, '')
     .trim();
 }
 
@@ -401,12 +403,12 @@ export async function resolveDomainDnsProfile(
         queryDoh(http, domain, 'TXT'),
         queryDoh(http, `_dmarc.${domain}`, 'TXT'),
       ]);
-      hasSpf =
-        txtRes &&
-        (txtRes.Answer ?? []).some((a) => a.type === 16 && /^v=spf1\b/i.test(normalizeDnsTxtData(a.data)));
-      hasDmarc =
-        dmarcRes &&
-        (dmarcRes.Answer ?? []).some((a) => a.type === 16 && /^v=DMARC1\b/i.test(normalizeDnsTxtData(a.data)));
+      hasSpf = txtRes
+        ? (txtRes.Answer ?? []).some((a) => a.type === 16 && /^v=spf1(?:\s|$)/i.test(normalizeDnsTxtData(a.data)))
+        : null;
+      hasDmarc = dmarcRes
+        ? (dmarcRes.Answer ?? []).some((a) => a.type === 16 && /^v=DMARC1(?:\s*;|$)/i.test(normalizeDnsTxtData(a.data)))
+        : null;
     }
 
     const profile: DomainDnsProfile = {
@@ -417,8 +419,11 @@ export async function resolveDomainDnsProfile(
       hasSpf,
       hasDmarc,
     };
-    if (cache.size >= 10_000) cache.delete(cache.keys().next().value!);
-    cache.set(key, profile);
+    const isTransientSpfDmarcFailure = checkSpfDmarc && hasMx && (hasSpf === null || hasDmarc === null);
+    if (!isTransientSpfDmarcFailure) {
+      if (cache.size >= 10_000) cache.delete(cache.keys().next().value!);
+      cache.set(key, profile);
+    }
     return profile;
   })();
 

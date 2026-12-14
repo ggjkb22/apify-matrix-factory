@@ -12,7 +12,12 @@ export {
   type ReviewSentiment,
 } from './review-nlp.js';
 export type * from './types.js';
-export { defineMcpTool } from './types.js';
+export { cleanStringList, defineMcpTool, ProxyConfigurationSchema } from './types.js';
+
+export function isAbortError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  return err.name === 'AbortError' || /\baborted\b/i.test(err.message);
+}
 
 /** Apply sample targets only when the caller supplied no target field. */
 export function withTargetDefaults(input: unknown, targetKeys: string[], defaults: Record<string, unknown>): unknown {

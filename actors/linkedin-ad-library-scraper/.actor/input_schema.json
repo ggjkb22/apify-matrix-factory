@@ -1,5 +1,7 @@
 {
+  "$schema": "https://apify.com/schemas/v1/input.ide.json",
   "title": "LinkedIn Ad Library Scraper Input",
+  "description": "Specify B2B advertiser names or ad copy keywords, target country, date range, and optional detail-page enrichment without cookies. Pre-filled to run immediately.",
   "type": "object",
   "schemaVersion": 1,
   "properties": {
@@ -8,13 +10,21 @@
       "type": "array",
       "description": "Company or advertiser names to search in LinkedIn Ad Library (e.g., 'Shopify', 'Stripe', 'HubSpot'). Pre-filled so clicking Start works immediately.",
       "editor": "stringList",
-      "prefill": ["Shopify"]
+      "prefill": [
+        "Shopify"
+      ],
+      "items": {
+        "type": "string"
+      }
     },
     "keywords": {
       "title": "Ad Copy Keywords (Optional)",
       "type": "array",
       "description": "Optional keywords to search across all LinkedIn ad creatives (e.g., 'AI agent', 'CRM software').",
-      "editor": "stringList"
+      "editor": "stringList",
+      "items": {
+        "type": "string"
+      }
     },
     "country": {
       "title": "Target Country Code (Optional)",
@@ -29,8 +39,14 @@
       "title": "Date Window",
       "type": "string",
       "description": "Filter ads by recent activity window in LinkedIn Ad Library.",
-      "enum": ["last-30-days", "current-year", "last-year", "all-time"],
-      "default": "last-30-days"
+      "enum": [
+        "last-30-days",
+        "current-year",
+        "last-year",
+        "all-time"
+      ],
+      "default": "last-30-days",
+      "editor": "select"
     },
     "maxAdsPerQuery": {
       "title": "Max Ads Per Query",
@@ -51,7 +67,7 @@
       "title": "Max Total Charge (USD Cap)",
       "type": "number",
       "description": "Optional hard spend ceiling in USD. Execution stops cleanly once budget is reached.",
-      "minimum": 0.01,
+      "minimum": 0.0001,
       "sectionCaption": "Cost Control & Proxy Settings"
     },
     "proxyConfiguration": {

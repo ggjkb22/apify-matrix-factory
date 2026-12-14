@@ -1,204 +1,245 @@
 {
+  "$schema": "https://apify.com/schemas/v1/dataset.ide.json",
   "actorSpecification": 1,
+  "title": "Apple App Store Apps & Customer Reviews Dataset",
+  "description": "Verified iOS App Store app metadata profiles and sentiment-tagged customer reviews.",
   "fields": {
     "type": "object",
     "properties": {
       "recordType": {
         "type": "string",
-        "title": "Type"
+        "title": "Type",
+        "description": "Discriminator indicating the record schema variant (e.g., app vs review, channel vs video, or video vs comment)."
       },
       "appId": {
         "type": "string",
-        "title": "App ID"
+        "title": "App ID",
+        "description": "Unique storefront application identifier (numeric Apple ID or Android package name)."
       },
       "name": {
         "type": "string",
-        "title": "App Name"
+        "title": "App Name",
+        "description": "Official storefront display name of the application."
       },
       "title": {
         "type": "string",
-        "title": "Review Title"
+        "title": "Review Title",
+        "description": "Primary headline, title, or display heading of the extracted record."
       },
       "rating": {
         "type": "integer",
-        "title": "Stars"
+        "title": "Stars",
+        "description": "Customer review star rating on a 1–5 scale, or average store rating where applicable."
       },
       "sentiment": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Sentiment"
+        "title": "Sentiment",
+        "description": "Automated polarity classification (positive, neutral, or negative) derived from text and rating."
       },
       "sentimentScore": {
         "type": [
           "number",
           "null"
         ],
-        "title": "Sentiment Score"
+        "title": "Sentiment Score",
+        "description": "Numeric sentiment confidence score from -1.0 (most negative) to +1.0 (most positive)."
       },
       "painPointTags": {
         "type": "array",
         "items": {
           "type": "string"
         },
-        "title": "Pain Points"
+        "title": "Pain Points",
+        "description": "Actionable product complaint categories detected in the review (e.g., crashes_bugs, pricing_billing, login_account)."
       },
       "content": {
         "type": "string",
-        "title": "Review Content"
+        "title": "Review Content",
+        "description": "Cleaned plain-text body of the customer review."
       },
       "author": {
         "type": "string",
-        "title": "Author"
+        "title": "Author",
+        "description": "Display name of the reviewer, author, or content creator."
       },
       "appVersion": {
         "type": "string",
-        "title": "Version"
+        "title": "Version",
+        "description": "Application version string associated with the review."
       },
       "updatedAt": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Date"
+        "title": "Date",
+        "description": "ISO-8601 timestamp (or upstream date string) when the record was last updated or posted."
       },
       "bundleId": {
         "type": "string",
-        "title": "Bundle ID"
+        "title": "Bundle ID",
+        "description": "Apple reverse-DNS bundle identifier (e.g., com.burbn.instagram)."
       },
       "developer": {
         "type": "string",
-        "title": "Developer"
+        "title": "Developer",
+        "description": "Publisher or developer organization name."
       },
       "developerId": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Developer ID"
+        "title": "Developer ID",
+        "description": "Storefront numeric developer account identifier."
       },
       "country": {
         "type": "string",
-        "title": "Storefront"
+        "title": "Storefront",
+        "description": "Two-letter ISO country code of the queried storefront or edition."
       },
       "primaryGenre": {
         "type": "string",
-        "title": "Primary Genre"
+        "title": "Primary Genre",
+        "description": "Primary App Store category assigned to the app."
       },
       "genres": {
         "type": "array",
         "items": {
           "type": "string"
         },
-        "title": "Genres"
+        "title": "Genres",
+        "description": "All App Store categories and sub-genres associated with the app."
       },
       "price": {
         "type": "number",
-        "title": "Price"
+        "title": "Price",
+        "description": "Numeric storefront purchase price (0 for free apps)."
       },
       "formattedPrice": {
         "type": "string",
-        "title": "Formatted Price"
+        "title": "Formatted Price",
+        "description": "Localized formatted price label (e.g., Free, $4.99)."
       },
       "currency": {
         "type": "string",
-        "title": "Currency"
+        "title": "Currency",
+        "description": "Three-letter ISO currency code for the storefront price."
       },
       "averageRating": {
         "type": [
           "number",
           "null"
         ],
-        "title": "Average Rating"
+        "title": "Average Rating",
+        "description": "Average user rating score reported by the store (rounded to 2 decimals)."
       },
       "ratingCount": {
         "type": "integer",
-        "title": "Rating Count"
+        "title": "Rating Count",
+        "description": "Total number of user ratings recorded on the storefront."
       },
       "version": {
         "type": "string",
-        "title": "Latest Version"
+        "title": "Latest Version",
+        "description": "Latest published release version string."
       },
       "releaseDate": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Initial Release"
+        "title": "Initial Release",
+        "description": "ISO-8601 timestamp of the initial store launch date."
       },
       "currentVersionReleaseDate": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Version Release Date"
+        "title": "Version Release Date",
+        "description": "ISO-8601 timestamp when the current app version was released."
       },
       "minimumOsVersion": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Min iOS Version"
+        "title": "Min iOS Version",
+        "description": "Minimum operating system version required to install the app."
       },
       "contentRating": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Age Rating"
+        "title": "Age Rating",
+        "description": "Storefront age or content advisory rating (e.g., 12+, 4+)."
       },
       "fileSizeMb": {
         "type": [
           "number",
           "null"
         ],
-        "title": "File Size (MB)"
+        "title": "File Size (MB)",
+        "description": "App download bundle size in megabytes."
       },
       "appStoreUrl": {
         "type": "string",
-        "title": "App Store URL"
+        "title": "App Store URL",
+        "description": "Canonical Apple App Store web URL for the app."
       },
       "iconUrl": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Icon URL"
+        "title": "Icon URL",
+        "description": "High-resolution app icon image URL."
       },
       "description": {
         "type": "string",
-        "title": "App Description"
+        "title": "App Description",
+        "description": "Cleaned description text extracted from the listing or channel."
       },
       "releaseNotes": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Release Notes"
+        "title": "Release Notes",
+        "description": "What-is-new changelog text for the latest app release."
       },
       "reviewId": {
         "type": "string",
-        "title": "Review ID"
+        "title": "Review ID",
+        "description": "Unique upstream identifier for the customer review."
       },
       "voteCount": {
         "type": "integer",
-        "title": "Vote Count"
+        "title": "Vote Count",
+        "description": "Total number of helpfulness votes cast on the review."
       },
       "voteSum": {
         "type": "integer",
-        "title": "Helpful Votes"
+        "title": "Helpful Votes",
+        "description": "Sum of positive helpfulness votes on the review."
       },
       "reviewUrl": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Review URL"
+        "title": "Review URL",
+        "description": "Direct link to the customer review when exposed by the storefront."
       },
       "scrapedAt": {
         "type": "string",
-        "title": "Scraped At"
+        "title": "Scraped At",
+        "description": "ISO-8601 UTC timestamp when this record was scraped."
       }
     }
   },
@@ -261,6 +302,68 @@
           "updatedAt": {
             "label": "Updated",
             "format": "date"
+          }
+        }
+      }
+    },
+    "apps": {
+      "title": "Apps Metadata",
+      "transformation": {
+        "fields": [
+          "appId",
+          "name",
+          "developer",
+          "country",
+          "primaryGenre",
+          "formattedPrice",
+          "averageRating",
+          "ratingCount",
+          "version",
+          "appStoreUrl"
+        ]
+      },
+      "display": {
+        "component": "table",
+        "properties": {
+          "appId": {
+            "label": "App ID",
+            "format": "text"
+          },
+          "name": {
+            "label": "App Name",
+            "format": "text"
+          },
+          "developer": {
+            "label": "Developer",
+            "format": "text"
+          },
+          "country": {
+            "label": "Storefront",
+            "format": "text"
+          },
+          "primaryGenre": {
+            "label": "Genre",
+            "format": "text"
+          },
+          "formattedPrice": {
+            "label": "Price",
+            "format": "text"
+          },
+          "averageRating": {
+            "label": "Avg Rating",
+            "format": "number"
+          },
+          "ratingCount": {
+            "label": "Ratings",
+            "format": "number"
+          },
+          "version": {
+            "label": "Version",
+            "format": "text"
+          },
+          "appStoreUrl": {
+            "label": "App Store URL",
+            "format": "link"
           }
         }
       }

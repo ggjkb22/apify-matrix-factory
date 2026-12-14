@@ -1,5 +1,11 @@
 import { z } from 'zod';
-import { defineMcpTool, type DualModeActorDefinition } from '@factory/actor-core';
+import {
+  cleanStringList,
+  defineMcpTool,
+  isAbortError,
+  ProxyConfigurationSchema,
+  type DualModeActorDefinition,
+} from '@factory/actor-core';
 import {
   searchGoogleNewsArticles,
   type GoogleNewsArticleRecord,
@@ -16,9 +22,7 @@ const TimeWindowSchema = z.preprocess((val) => {
 }, z.enum(['ANY', '1h', '1d', '7d', '30d']));
 
 export const GoogleNewsInputSchema = z.object({
-  queries: z
-    .array(z.string().trim().min(1))
-    .min(1)
+  queries: cleanStringList(1)
     .default(['artificial intelligence', 'Shopify'])
     .describe('Keywords, brand names, stock tickers, or boolean queries (e.g. "OpenAI OR Anthropic")'),
   country: z
@@ -35,13 +39,7 @@ export const GoogleNewsInputSchema = z.object({
   timeWindow: TimeWindowSchema.default('7d').describe('Recency window for breaking news monitoring'),
   maxArticlesPerQuery: z.number().int().min(1).max(100).default(15),
   maxTotalChargeUsd: z.number().positive().optional(),
-  proxyConfiguration: z
-    .object({
-      useApifyProxy: z.boolean().optional(),
-      apifyProxyGroups: z.array(z.string()).optional(),
-      proxyUrls: z.array(z.string()).optional(),
-    })
-    .optional(),
+  proxyConfiguration: ProxyConfigurationSchema,
 });
 
 export const googleNewsActorDefinition: DualModeActorDefinition<typeof GoogleNewsInputSchema> = {
@@ -104,6 +102,7 @@ export const googleNewsActorDefinition: DualModeActorDefinition<typeof GoogleNew
           excludeGuids: seenGuids,
         });
       } catch (err) {
+        if (isAbortError(err)) throw err;
         queriesFailed += 1;
         log.warning(
           `[GoogleNews] Failed query "${q}": ${err instanceof Error ? err.message : String(err)}`,
@@ -148,7 +147,10 @@ export const googleNewsActorDefinition: DualModeActorDefinition<typeof GoogleNew
           .default('US')
           .describe('2-letter ISO country edition'),
         language: z.string().trim().optional().describe('Optional BCP-47 language override (e.g. en-US, zh-CN, ja)'),
-        timeWindow: TimeWindowSchema.default('7d'),
+        timeWindow: z
+          .enum(['ANY', '1h', '1d', '7d', '30d'])
+          .default('7d')
+          .describe('Recency window: ANY, 1h, 1d, 7d, or 30d'),
         maxArticles: z.number().int().min(1).max(50).default(10),
       },
       handler: async ({ args, http, billing }) => {

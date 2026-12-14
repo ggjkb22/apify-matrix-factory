@@ -1,145 +1,175 @@
 {
+  "$schema": "https://apify.com/schemas/v1/dataset.ide.json",
   "actorSpecification": 1,
+  "title": "Google Play Apps & Customer Reviews Dataset",
+  "description": "Verified Android app metadata profiles and sentiment-tagged Google Play customer reviews.",
   "fields": {
     "type": "object",
     "properties": {
       "recordType": {
         "type": "string",
-        "title": "Type"
+        "title": "Type",
+        "description": "Discriminator indicating the record schema variant (e.g., app vs review, channel vs video, or video vs comment)."
       },
       "appId": {
         "type": "string",
-        "title": "Package ID"
+        "title": "Package ID",
+        "description": "Unique storefront application identifier (numeric Apple ID or Android package name)."
       },
       "title": {
         "type": "string",
-        "title": "App Name"
+        "title": "App Name",
+        "description": "Primary headline, title, or display heading of the extracted record."
       },
       "rating": {
         "type": [
           "number",
           "null"
         ],
-        "title": "Stars"
+        "title": "Stars",
+        "description": "Customer review star rating on a 1–5 scale, or average store rating where applicable."
       },
       "sentiment": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Sentiment"
+        "title": "Sentiment",
+        "description": "Automated polarity classification (positive, neutral, or negative) derived from text and rating."
       },
       "sentimentScore": {
         "type": [
           "number",
           "null"
         ],
-        "title": "Sentiment Score"
+        "title": "Sentiment Score",
+        "description": "Numeric sentiment confidence score from -1.0 (most negative) to +1.0 (most positive)."
       },
       "painPointTags": {
         "type": "array",
         "items": {
           "type": "string"
         },
-        "title": "Pain Points"
+        "title": "Pain Points",
+        "description": "Actionable product complaint categories detected in the review (e.g., crashes_bugs, pricing_billing, login_account)."
       },
       "content": {
         "type": "string",
-        "title": "Review Text"
+        "title": "Review Text",
+        "description": "Cleaned plain-text body of the customer review."
       },
       "author": {
         "type": "string",
-        "title": "Reviewer"
+        "title": "Reviewer",
+        "description": "Display name of the reviewer, author, or content creator."
       },
       "thumbsUpCount": {
         "type": "integer",
-        "title": "Helpful"
+        "title": "Helpful",
+        "description": "Number of thumbs-up helpful votes received by the Google Play review."
       },
       "developer": {
         "type": "string",
-        "title": "Developer"
+        "title": "Developer",
+        "description": "Publisher or developer organization name."
       },
       "updatedAt": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Date"
+        "title": "Date",
+        "description": "ISO-8601 timestamp (or upstream date string) when the record was last updated or posted."
       },
       "genre": {
         "type": "string",
-        "title": "Genre"
+        "title": "Genre",
+        "description": "Primary Google Play app category."
       },
       "ratingCount": {
         "type": "integer",
-        "title": "Rating Count"
+        "title": "Rating Count",
+        "description": "Total number of user ratings recorded on the storefront."
       },
       "reviewCount": {
         "type": "integer",
-        "title": "Review Count"
+        "title": "Review Count",
+        "description": "Total number of written user reviews reported by the store."
       },
       "installs": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Installs"
+        "title": "Installs",
+        "description": "Formatted install range reported by Google Play (e.g., 1,000,000,000+)."
       },
       "priceText": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Price"
+        "title": "Price",
+        "description": "Localized purchase price label on Google Play (e.g., Free)."
       },
       "iconUrl": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Icon URL"
+        "title": "Icon URL",
+        "description": "High-resolution app icon image URL."
       },
       "description": {
         "type": "string",
-        "title": "Description"
+        "title": "Description",
+        "description": "Cleaned description text extracted from the listing or channel."
       },
       "playStoreUrl": {
         "type": "string",
-        "title": "Play Store URL"
+        "title": "Play Store URL",
+        "description": "Canonical Google Play Store web URL for the app."
       },
       "reviewId": {
         "type": "string",
-        "title": "Review ID"
+        "title": "Review ID",
+        "description": "Unique upstream identifier for the customer review."
       },
       "appVersion": {
         "type": "string",
-        "title": "App Version"
+        "title": "App Version",
+        "description": "Application version string associated with the review."
       },
       "developerReplyText": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Developer Reply"
+        "title": "Developer Reply",
+        "description": "Official response posted by the app developer, if present."
       },
       "developerReplyAt": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Developer Reply Date"
+        "title": "Developer Reply Date",
+        "description": "ISO-8601 timestamp of the developer reply, if present."
       },
       "country": {
         "type": "string",
-        "title": "Country"
+        "title": "Country",
+        "description": "Two-letter ISO country code of the queried storefront or edition."
       },
       "language": {
         "type": "string",
-        "title": "Language"
+        "title": "Language",
+        "description": "BCP-47 or ISO language code of the queried edition or detected page."
       },
       "scrapedAt": {
         "type": "string",
-        "title": "Scraped At"
+        "title": "Scraped At",
+        "description": "ISO-8601 UTC timestamp when this record was scraped."
       }
     }
   },
@@ -202,6 +232,68 @@
           "updatedAt": {
             "label": "Date",
             "format": "text"
+          }
+        }
+      }
+    },
+    "apps": {
+      "title": "Apps Metadata",
+      "transformation": {
+        "fields": [
+          "appId",
+          "title",
+          "developer",
+          "genre",
+          "rating",
+          "ratingCount",
+          "installs",
+          "priceText",
+          "updatedAt",
+          "playStoreUrl"
+        ]
+      },
+      "display": {
+        "component": "table",
+        "properties": {
+          "appId": {
+            "label": "Package ID",
+            "format": "text"
+          },
+          "title": {
+            "label": "App Name",
+            "format": "text"
+          },
+          "developer": {
+            "label": "Developer",
+            "format": "text"
+          },
+          "genre": {
+            "label": "Genre",
+            "format": "text"
+          },
+          "rating": {
+            "label": "Rating",
+            "format": "number"
+          },
+          "ratingCount": {
+            "label": "Ratings",
+            "format": "number"
+          },
+          "installs": {
+            "label": "Installs",
+            "format": "text"
+          },
+          "priceText": {
+            "label": "Price",
+            "format": "text"
+          },
+          "updatedAt": {
+            "label": "Updated",
+            "format": "text"
+          },
+          "playStoreUrl": {
+            "label": "Play Store URL",
+            "format": "link"
           }
         }
       }

@@ -95,6 +95,10 @@ jobs:
             echo "::error::Invalid APIFY_USERNAME format"
             exit 1
           fi
+          if [[ ! "$APIFY_API_TOKEN" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::Invalid APIFY_API_TOKEN format"
+            exit 1
+          fi
           ACTORS=(
             google-ads-transparency-scraper
             youtube-transcript-extractor
@@ -146,8 +150,8 @@ jobs:
           for slug in "${ACTORS[@]}"; do
             echo "Checking ${slug} with a dual-layer 0.01 USD per-run cap"
             payload=$(canary_input_for "$slug" | jq -c '. + {maxTotalChargeUsd: 0.01}')
-            if ! run=$(curl -fsS --max-time 80 -K "$auth_cfg" -X POST -H "Content-Type: application/json" \
-              -d "$payload" "${api}/acts/${APIFY_USERNAME}~${slug}/runs?waitForFinish=60&timeout=120&maxTotalChargeUsd=0.01"); then
+            if ! run=$(curl -fsS --max-time 30 -K "$auth_cfg" -X POST -H "Content-Type: application/json" \
+              -d "$payload" "${api}/acts/${APIFY_USERNAME}~${slug}/runs?waitForFinish=0&timeout=120&maxTotalChargeUsd=0.01"); then
               echo "::error::Could not confirm run creation for ${slug}"
               failed=1
               continue
@@ -160,7 +164,7 @@ jobs:
             fi
             current_run_id="$id"
             poll_failed=0
-            for poll in 1 2; do
+            for poll in 1 2 3; do
               status=$(jq -r '.data.status // empty' <<< "$run" || true)
               case "$status" in READY|RUNNING|TIMING-OUT|ABORTING) ;; *) break ;; esac
               if ! run=$(curl -fsS --retry 2 --retry-delay 2 --max-time 75 -K "$auth_cfg" "${api}/actor-runs/${id}?waitForFinish=60"); then
@@ -202,7 +206,7 @@ jobs:
       always() && (
         needs.unit-and-bundle-check.result == 'failure' ||
         needs.live-canary-smoke.result == 'failure' ||
-        (github.event_name == 'schedule' && needs.live-canary-smoke.result == 'cancelled')
+        (github.event_name == 'schedule' && (needs.unit-and-bundle-check.result == 'cancelled' || needs.live-canary-smoke.result == 'cancelled'))
       )
     runs-on: ubuntu-latest
     timeout-minutes: 5

@@ -97,11 +97,110 @@ function decodePlayHtml(raw: string): string {
     .trim();
 }
 
+function normalizePlayCountry(country: string): string {
+  const up = country.trim().toUpperCase();
+  return up === 'UK' ? 'GB' : up;
+}
+
 function unixSecondsToIso(sec: unknown): string | null {
   const n = Number(sec);
   if (!Number.isFinite(n) || n <= 0) return null;
   const date = new Date(n * 1000);
   return Number.isFinite(date.getTime()) ? date.toISOString() : null;
+}
+
+function extractWizDetailNode(html: string): any[] | null {
+  const parseBlock = (block: string): any[] | null => {
+    const m =
+      block.match(/data:([\s\S]*?),\s*sideChannel:/) ??
+      block.match(/sideChannel:\s*\{[\s\S]*?\},\s*data:([\s\S]*?)\}\);/);
+    if (!m?.[1]) return null;
+    try {
+      const arr = JSON.parse(m[1]);
+      const candidate = arr?.[1]?.[2];
+      if (Array.isArray(candidate) && typeof candidate?.[0]?.[0] === 'string' && candidate[0][0].trim().length > 0) {
+        return candidate;
+      }
+    } catch {
+      // Ignore malformed AF_initDataCallback block
+    }
+    return null;
+  };
+
+  // Fast path: historical Wiz ds:5 payload
+  const ds5Match = html.match(/AF_initDataCallback\(\{key:\s*['"]ds:5['"][\s\S]*?\}\);\s*(?:<\/script>|$)/);
+  if (ds5Match) {
+    const direct = parseBlock(ds5Match[0]);
+    if (direct) return direct;
+  }
+
+  // Dynamic fallback: scan all AF_initDataCallback blocks in case Google shifts Wiz key numbers
+  for (const match of html.matchAll(/AF_initDataCallback\(\{[\s\S]*?\}\);\s*(?:<\/script>|$)/g)) {
+    const node = parseBlock(match[0]);
+    if (
+      node &&
+      (typeof node?.[68]?.[0] === 'string' ||
+        typeof node?.[51]?.[0]?.[1] === 'number' ||
+        typeof node?.[72]?.[0]?.[1] === 'string')
+    ) {
+      return node;
+    }
+  }
+  return null;
+}
+
+function parseJsonLdSoftwareApp(
+  html: string,
+  appId: string,
+  cc: string,
+  language: string,
+): GooglePlayAppRecord | null {
+  for (const m of html.matchAll(/<script\b[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)) {
+    const raw = (m[1] ?? '').trim();
+    if (!raw || raw.length > 300_000) continue;
+    try {
+      const parsed = JSON.parse(raw);
+      const nodes = Array.isArray(parsed) ? parsed : [parsed];
+      for (const node of nodes) {
+        if (!/SoftwareApplication/i.test(String(node?.['@type'] ?? ''))) continue;
+        const title = typeof node?.name === 'string' ? decodePlayHtml(node.name) : '';
+        if (!title) continue;
+        const rawRating = Number(node?.aggregateRating?.ratingValue);
+        const rating = Number.isFinite(rawRating) && rawRating > 0 ? Math.round(rawRating * 100) / 100 : null;
+        const ratingCount = Math.max(0, Math.trunc(Number(node?.aggregateRating?.ratingCount ?? 0) || 0));
+        const offer = Array.isArray(node?.offers) ? node.offers[0] : node?.offers;
+        const priceNum = offer?.price !== undefined ? Number(offer.price) : NaN;
+        const priceText =
+          Number.isFinite(priceNum)
+            ? priceNum === 0
+              ? 'Free'
+              : `${offer?.priceCurrency ?? ''} ${priceNum}`.trim()
+            : null;
+        return {
+          recordType: 'app',
+          appId,
+          title,
+          developer: typeof node?.author?.name === 'string' ? decodePlayHtml(node.author.name) : '',
+          genre: typeof node?.applicationCategory === 'string' ? decodePlayHtml(node.applicationCategory) : '',
+          rating,
+          ratingCount,
+          reviewCount: 0,
+          installs: null,
+          priceText,
+          updatedAt: null,
+          iconUrl: typeof node?.image === 'string' ? node.image : null,
+          description: typeof node?.description === 'string' ? decodePlayHtml(node.description).slice(0, 1500) : '',
+          playStoreUrl: `https://play.google.com/store/apps/details?id=${encodeURIComponent(appId)}&hl=${encodeURIComponent(language)}&gl=${encodeURIComponent(cc)}`,
+          country: cc,
+          language,
+          scrapedAt: new Date().toISOString(),
+        };
+      }
+    } catch {
+      // Ignore invalid JSON-LD
+    }
+  }
+  return null;
 }
 
 export function parseGooglePlayDetailHtml(
@@ -110,25 +209,14 @@ export function parseGooglePlayDetailHtml(
   country: string,
   language: string,
 ): GooglePlayAppRecord | null {
-  const blockMatch = html.match(/AF_initDataCallback\(\{key:\s*['"]ds:5['"][\s\S]*?\}\);\s*(?:<\/script>|$)/);
-  const scope = blockMatch ? blockMatch[0] : html;
-  const m =
-    scope.match(/AF_initDataCallback\(\{key:\s*['"]ds:5['"][\s\S]*?data:([\s\S]*?),\s*sideChannel:/) ??
-    scope.match(/AF_initDataCallback\(\{key:\s*['"]ds:5['"][\s\S]*?sideChannel:\s*\{[\s\S]*?\},\s*data:([\s\S]*?)\}\);/);
-  if (!m?.[1]) return null;
-
-  let arr: any;
-  try {
-    arr = JSON.parse(m[1]);
-  } catch {
-    return null;
+  const cc = normalizePlayCountry(country);
+  const a = extractWizDetailNode(html);
+  if (!a) {
+    return parseJsonLdSoftwareApp(html, appId, cc, language);
   }
 
-  const a = arr?.[1]?.[2];
-  if (!Array.isArray(a)) return null;
-
   const title = typeof a?.[0]?.[0] === 'string' ? a[0][0].trim() : '';
-  if (!title) return null;
+  if (!title) return parseJsonLdSoftwareApp(html, appId, cc, language);
 
   const rawScore = Number(a?.[51]?.[0]?.[1]);
   const rating = Number.isFinite(rawScore) && rawScore > 0 ? Math.round(rawScore * 100) / 100 : null;
@@ -167,8 +255,8 @@ export function parseGooglePlayDetailHtml(
     updatedAt,
     iconUrl,
     description,
-    playStoreUrl: `https://play.google.com/store/apps/details?id=${encodeURIComponent(appId)}&hl=${encodeURIComponent(language)}&gl=${encodeURIComponent(country.toUpperCase())}`,
-    country: country.toUpperCase(),
+    playStoreUrl: `https://play.google.com/store/apps/details?id=${encodeURIComponent(appId)}&hl=${encodeURIComponent(language)}&gl=${encodeURIComponent(cc)}`,
+    country: cc,
     language,
     scrapedAt: new Date().toISOString(),
   };
@@ -242,7 +330,7 @@ export function parseGooglePlayReviewsBatchResponse(
           developerReplyText,
           developerReplyAt,
           updatedAt,
-          country: country.toUpperCase(),
+          country: normalizePlayCountry(country),
           language,
           scrapedAt: nowIso,
         });
@@ -261,18 +349,19 @@ export async function fetchGooglePlayAppDetails(
   http: HttpEngine,
   params: { appId: string; country: string; language: string },
 ): Promise<GooglePlayAppRecord | null> {
+  const cc = normalizePlayCountry(params.country);
   const res = await http.request({
     url: 'https://play.google.com/store/apps/details',
     searchParams: {
       id: params.appId,
       hl: params.language,
-      gl: params.country.toUpperCase(),
+      gl: cc,
     },
     http2: false,
     maxRetries: 2,
   });
   if (res.statusCode !== 200 || !res.text) return null;
-  return parseGooglePlayDetailHtml(res.text, params.appId, params.country, params.language);
+  return parseGooglePlayDetailHtml(res.text, params.appId, cc, params.language);
 }
 
 export async function searchGooglePlayAppIds(
@@ -281,13 +370,14 @@ export async function searchGooglePlayAppIds(
 ): Promise<string[]> {
   const cleanTerm = params.term.trim();
   if (!cleanTerm || params.limit <= 0) return [];
+  const cc = normalizePlayCountry(params.country);
   const res = await http.request({
     url: 'https://play.google.com/store/search',
     searchParams: {
       q: cleanTerm,
       c: 'apps',
       hl: params.language,
-      gl: params.country.toUpperCase(),
+      gl: cc,
     },
     http2: false,
     maxRetries: 2,
@@ -340,13 +430,14 @@ export async function fetchGooglePlayReviews(
     ]);
     const fReq = JSON.stringify([[['oCPfdb', rpcPayload, null, 'generic']]]);
 
+    const cc = normalizePlayCountry(params.country);
     const res = await http.request({
       url: 'https://play.google.com/_/PlayStoreUi/data/batchexecute',
       method: 'POST',
       searchParams: {
         rpcids: 'oCPfdb',
         hl: params.language,
-        gl: params.country.toUpperCase(),
+        gl: cc,
       },
       form: { 'f.req': fReq },
       http2: false,
@@ -357,7 +448,7 @@ export async function fetchGooglePlayReviews(
     const parsed = parseGooglePlayReviewsBatchResponse(
       res.text,
       params.appId,
-      params.country,
+      cc,
       params.language,
     );
     if (parsed.reviews.length === 0) break;

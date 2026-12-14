@@ -6,6 +6,15 @@ Every email is checked for **RFC syntax validity, live MX mail-server records, m
 
 ---
 
+## Why Use Bulk Email Verifier & Key Use Cases
+
+- **Cold Outreach Bounce Protection**: Clean CSV lead lists via live Google & Cloudflare DNS-over-HTTPS MX, SPF, and DMARC checks before launching outbound campaigns.
+- **Disposable & Role-Inbox Filtering**: Automatically flag throwaway domains (`mailinator.com`, `yopmail.com`, etc.), catch-all risks, and shared role accounts (`info@`, `noreply@`) with 0–100 deliverability scores.
+- **Signup Typo Recovery**: Detect high-frequency domain typos (`gmial.com`, `hotmial.com`, `yaho.com`) and return actionable `suggestedFix` values.
+- **AI SDR & CRM Enrichment (Standby MCP)**: Validate lead emails in real time inside Claude, Cursor, or n8n workflows at $0.80 / 1,000 unique addresses.
+
+---
+
 ## 1. Input Configuration
 
 Click **Start** right away using the pre-filled sample emails, or paste raw CSV/spreadsheet columns directly into `bulkEmailsText`:

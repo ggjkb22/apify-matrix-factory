@@ -6,6 +6,15 @@ Every customer review is automatically enriched at zero latency with **sentiment
 
 ---
 
+## Why Use Google Play Store Scraper & Key Use Cases
+
+- **Android Competitor Review & Bug Intelligence**: Extract paginated Google Play reviews with 1–5 star filtering, built-in sentiment scoring, `painPointTags`, and developer replies.
+- **Mobile ASO & Release Monitoring**: Track Android app ratings, install brackets, category rankings, and update cadence across global Play Store locales without browsers.
+- **Product Feedback Automation**: Sync negative Android reviews directly into Jira, Linear, Notion, or Slack via n8n and webhooks.
+- **AI Product Analyst Tooling (Standby MCP)**: Query live Google Play app metadata and customer pain points directly from Claude or Cursor over `/mcp`.
+
+---
+
 ## 1. Input Configuration
 
 Click **Start** right away using the pre-filled sample (`com.instagram.android`), or customize your own apps and ASO queries:
@@ -45,6 +54,28 @@ Click **Start** right away using the pre-filled sample (`com.instagram.android`)
 ---
 
 ## 2. Sample JSON Output
+
+### App Metadata Record (`recordType: "app"`)
+
+```json
+{
+  "recordType": "app",
+  "appId": "com.instagram.android",
+  "title": "Instagram",
+  "developer": "Instagram",
+  "genre": "Social",
+  "rating": 4.42,
+  "ratingCount": 158400000,
+  "installs": "5,000,000,000+",
+  "priceText": "Free",
+  "playStoreUrl": "https://play.google.com/store/apps/details?id=com.instagram.android&hl=en&gl=US",
+  "country": "US",
+  "language": "en",
+  "scrapedAt": "2026-12-14T10:00:00.000Z"
+}
+```
+
+### Customer Review Record (`recordType: "review"`)
 
 ```json
 {

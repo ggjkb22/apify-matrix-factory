@@ -1,5 +1,10 @@
 import { z } from 'zod';
-import { defineMcpTool, type DualModeActorDefinition } from '@factory/actor-core';
+import {
+  cleanStringList,
+  defineMcpTool,
+  ProxyConfigurationSchema,
+  type DualModeActorDefinition,
+} from '@factory/actor-core';
 import {
   normalizeStoreOrigin,
   scrapeShopifyStoreProducts,
@@ -9,9 +14,7 @@ import {
 } from './shopify-client.js';
 
 export const ShopifyProductsInputSchema = z.object({
-  storeUrls: z
-    .array(z.string().min(1))
-    .min(1)
+  storeUrls: cleanStringList(1)
     .default(['https://www.allbirds.com'])
     .describe('One or more Shopify store domains or URLs (e.g., allbirds.com, gymshark.com, colourpop.com)'),
   collectionHandle: z
@@ -24,13 +27,7 @@ export const ShopifyProductsInputSchema = z.object({
     .default(false)
     .describe('Return only products with at least 1 in-stock variant'),
   maxTotalChargeUsd: z.number().positive().optional(),
-  proxyConfiguration: z
-    .object({
-      useApifyProxy: z.boolean().optional(),
-      apifyProxyGroups: z.array(z.string()).optional(),
-      proxyUrls: z.array(z.string()).optional(),
-    })
-    .optional(),
+  proxyConfiguration: ProxyConfigurationSchema,
 });
 
 export const shopifyProductsActorDefinition: DualModeActorDefinition<
@@ -77,15 +74,37 @@ export const shopifyProductsActorDefinition: DualModeActorDefinition<
       return stopReason !== undefined;
     };
 
-    for (const storeUrl of input.storeUrls) {
+    // Pre-deduplicate valid (domain, collection) pairs to avoid re-streaming multi-MB catalogs
+    const seenStoreTargets = new Set<string>();
+    const dedupedStoreUrls: string[] = [];
+    for (const rawUrl of input.storeUrls) {
+      const norm = normalizeStoreOrigin(rawUrl);
+      if (!norm) {
+        dedupedStoreUrls.push(rawUrl);
+        continue;
+      }
+      const effectiveCollection = (input.collectionHandle?.trim() || norm.collectionHandle || '').toLowerCase();
+      const targetKey = `${norm.domain}::${effectiveCollection}`;
+      if (seenStoreTargets.has(targetKey)) continue;
+      seenStoreTargets.add(targetKey);
+      dedupedStoreUrls.push(rawUrl);
+    }
+
+    for (const storeUrl of dedupedStoreUrls) {
       if (shouldStop()) break;
       const domain = normalizeStoreOrigin(storeUrl)?.domain ?? null;
+      const affordable = billing.estimateMaxAffordableItems('product-scraped');
+      const pageLimitHint =
+        Number.isFinite(affordable) && affordable > 0
+          ? Math.min(250, Math.min(input.maxProductsPerStore, affordable))
+          : undefined;
       let storePushed = 0;
       try {
         const products = streamShopifyStoreProducts(http, {
           storeUrl,
           collectionHandle: input.collectionHandle,
           maxProducts: input.maxProductsPerStore,
+          pageLimitHint,
           onlyInStock: input.onlyInStock,
           shouldStop,
         });
@@ -124,12 +143,12 @@ export const shopifyProductsActorDefinition: DualModeActorDefinition<
       storesPartial: storeResults.filter((s) => s.status === 'partial').length,
       storesFailed: storeResults.filter((s) => s.status === 'failed').length,
       storesInterrupted,
-      storesNotAttempted: input.storeUrls.length - storeResults.length,
+      storesNotAttempted: dedupedStoreUrls.length - storeResults.length,
       stopReason: stopReason ?? null,
       totalProductsEmitted: totalEmitted,
       storeResults,
     };
-    if (summary.storesFailed > 0 && summary.storesFailed === input.storeUrls.length) {
+    if (summary.storesFailed > 0 && summary.storesFailed === dedupedStoreUrls.length) {
       log.error('[ShopifyProducts] All requested stores failed', summary);
       throw new Error(`All ${summary.storesFailed} requested Shopify stores failed. ${storeResults[0]?.reason}`);
     }
@@ -147,7 +166,7 @@ export const shopifyProductsActorDefinition: DualModeActorDefinition<
         maxProducts: z.number().int().min(1).max(100).default(15),
         onlyInStock: z.boolean().default(false),
       },
-      handler: async ({ args, http, billing }) => {
+      handler: async ({ args, http, billing, isAborting }) => {
         const affordable = billing.estimateMaxAffordableItems('product-scraped');
         if (affordable <= 0) {
           return {
@@ -156,12 +175,14 @@ export const shopifyProductsActorDefinition: DualModeActorDefinition<
             summaryText: `Budget insufficient to extract products from Shopify store "${args.storeUrl}".`,
           };
         }
+        const maxProducts = Math.min(args.maxProducts, affordable);
         const products = await scrapeShopifyStoreProducts(http, {
           storeUrl: args.storeUrl,
           collectionHandle: args.collectionHandle,
-          maxProducts: Math.min(args.maxProducts, affordable),
+          maxProducts,
+          pageLimitHint: maxProducts,
           onlyInStock: args.onlyInStock,
-          shouldStop: () => billing.isBudgetExhausted(),
+          shouldStop: () => Boolean(isAborting?.()) || billing.isBudgetExhausted(),
         });
         return {
           items: products,

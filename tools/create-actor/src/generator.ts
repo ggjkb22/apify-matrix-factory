@@ -39,7 +39,7 @@ export async function scaffoldActor(options: CreateActorOptions): Promise<{
   const actorDir = path.resolve(options.rootDir, 'actors', options.slug);
   const title = (options.title?.trim() || slugToTitle(options.slug));
   const eventName = options.eventName ?? 'item-scraped';
-  const pricePerThousand = options.pricePerThousandUsd ?? 3.0;
+  const pricePerThousand = options.pricePerThousandUsd ?? 2.5;
   const pricePerItem = Number((pricePerThousand / 1000).toFixed(6));
   if (
     eventName.length > 64 ||
@@ -62,6 +62,7 @@ export async function scaffoldActor(options: CreateActorOptions): Promise<{
     buildTag: 'latest',
     usesStandbyMode: true,
     webServerMcpPath: '/mcp',
+    categories: ['AUTOMATION', 'AI', 'DEVELOPER_TOOLS'],
     meta: {
       templateId: 'apify-matrix-factory-ppe-mcp',
     },
@@ -74,13 +75,16 @@ export async function scaffoldActor(options: CreateActorOptions): Promise<{
   };
 
   const inputSchemaJson = {
+    $schema: 'https://apify.com/schemas/v1/input.ide.json',
     title: `${title} Input`,
+    description: `Configure target queries or URLs, result limit, and optional USD spend cap for ${title}. Pre-filled to run immediately.`,
     type: 'object',
     schemaVersion: 1,
     properties: {
       queries: {
         title: 'Target Queries or URLs',
         type: 'array',
+        items: { type: 'string' },
         description: 'Enter one or more target queries, domains, or URLs. Pre-filled so you can click Start immediately!',
         editor: 'stringList',
         default: ['apify.com'],
@@ -100,12 +104,12 @@ export async function scaffoldActor(options: CreateActorOptions): Promise<{
         title: 'Max Total Charge (USD Safety Cap)',
         type: 'number',
         description: 'Optional hard budget ceiling in USD for this run.',
-        minimum: 0.01,
+        minimum: 0.0001,
       },
       proxyConfiguration: {
         title: 'Proxy Configuration (Optional)',
         type: 'object',
-        description: 'Defaults to $0 direct HTTP/2 fingerprint rotation. Configure datacenter proxies only if needed.',
+        description: 'Defaults to $0 direct HTTP fingerprint rotation. Configure datacenter proxies only if needed.',
         editor: 'proxy',
         sectionCaption: 'Advanced & Proxy Settings',
       },
@@ -114,14 +118,17 @@ export async function scaffoldActor(options: CreateActorOptions): Promise<{
   };
 
   const datasetSchemaJson = {
+    $schema: 'https://apify.com/schemas/v1/dataset.ide.json',
     actorSpecification: 1,
+    title: `${title} Dataset`,
+    description: `Verified structured records extracted by ${title}.`,
     fields: {
       type: 'object',
       properties: {
-        query: { type: 'string', title: 'Query' },
-        title: { type: 'string', title: 'Title' },
-        url: { type: 'string', title: 'URL' },
-        scrapedAt: { type: 'string', title: 'Scraped At' },
+        query: { type: 'string', title: 'Query', description: 'Original target query or URL supplied in input.' },
+        title: { type: 'string', title: 'Title', description: 'Extracted primary page title or headline.' },
+        url: { type: 'string', title: 'URL', description: 'Final resolved canonical target URL.' },
+        scrapedAt: { type: 'string', title: 'Scraped At', description: 'ISO-8601 UTC timestamp when the record was scraped.' },
       },
     },
     views: {
@@ -163,7 +170,7 @@ export async function scaffoldActor(options: CreateActorOptions): Promise<{
       zod: '^4.6.7',
     },
     overrides: {
-      '@crawlee/core@3.18.2': { minimatch: '11.0.10' },
+      '@crawlee/core': { minimatch: '11.0.10' },
       'get-uri@6.0.5': { 'basic-ftp': '6.2.6' },
     },
   };
@@ -234,13 +241,13 @@ tsup.config.ts
 dist/*.map
 `;
 
-  const mainTs = `import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { z } from 'zod';
+  const actorDefinitionTs = `import { z } from 'zod';
 import {
+  cleanStringList,
   defineMcpTool,
+  isAbortError,
   isUnusableHtmlPage,
-  runDualModeActor,
+  ProxyConfigurationSchema,
   type DualModeActorDefinition,
   type HttpEngine,
 } from '@factory/actor-core';
@@ -248,16 +255,10 @@ import {
 const actorTitle = ${JSON.stringify(title)};
 
 export const InputSchema = z.object({
-  queries: z.array(z.string().min(1)).min(1).default(['apify.com']),
+  queries: cleanStringList(1).default(['apify.com']),
   maxItems: z.number().int().min(1).max(10000).default(20),
   maxTotalChargeUsd: z.number().positive().optional(),
-  proxyConfiguration: z
-    .object({
-      useApifyProxy: z.boolean().optional(),
-      apifyProxyGroups: z.array(z.string()).optional(),
-      proxyUrls: z.array(z.string()).optional(),
-    })
-    .optional(),
+  proxyConfiguration: ProxyConfigurationSchema,
 });
 
 export type ActorInput = z.infer<typeof InputSchema>;
@@ -270,15 +271,39 @@ export interface ScrapedRecord {
   scrapedAt: string;
 }
 
-async function fetchVerifiedPage(http: HttpEngine, query: string): Promise<ScrapedRecord | null> {
-  const cleanedQuery = query.trim();
-  if (!cleanedQuery) return null;
-  const targetUrl = cleanedQuery.includes('://') ? cleanedQuery : \`https://\${cleanedQuery}\`;
-  const res = await http.request({ url: targetUrl, method: 'GET', publicTarget: true });
+function normalizeTargetUrl(rawQuery: string): string | null {
+  const trimmed = rawQuery.trim();
+  if (!trimmed) return null;
+  const candidate = /^https?:\\/\\//i.test(trimmed) ? trimmed : \`https://\${trimmed}\`;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    parsed.hash = '';
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
+
+function decodeTitleEntities(raw: string): string {
+  return raw
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;|&#x27;/gi, "'")
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/\\s+/g, ' ')
+    .trim();
+}
+
+async function fetchVerifiedPage(http: HttpEngine, targetUrl: string, query: string): Promise<ScrapedRecord | null> {
+  const res = await http.request({ url: targetUrl, method: 'GET', publicTarget: true, http2: false });
   if (res.statusCode !== 200 || isUnusableHtmlPage(res.text, res.headers)) return null;
-  const title = res.text.match(/<title[^>]*>([^<]+)<\\/title>/i)?.[1]?.replace(/\\s+/g, ' ').trim();
+  const rawTitle = res.text.match(/<title\\b[^>]*>([\\s\\S]*?)<\\/title>/i)?.[1];
+  const title = rawTitle ? decodeTitleEntities(rawTitle.replace(/<[^>]+>/g, ' ')) : '';
   if (!title) return null;
-  return { query: cleanedQuery, title, url: res.url, scrapedAt: new Date().toISOString() };
+  return { query, title, url: res.url || targetUrl, scrapedAt: new Date().toISOString() };
 }
 
 export const actorDefinition: DualModeActorDefinition<typeof InputSchema> = {
@@ -298,16 +323,20 @@ export const actorDefinition: DualModeActorDefinition<typeof InputSchema> = {
   extractMaxChargeUsd: (input) => input.maxTotalChargeUsd,
   runBatch: async ({ input, http, billing, log, isAborting }) => {
     let emitted = 0;
-    const seenQueries = new Set<string>();
+    let attempted = 0;
+    let failed = 0;
+    let lastError: unknown;
+    const seenUrls = new Set<string>();
     const limit = Math.min(input.maxItems, billing.estimateMaxAffordableItems('${eventName}'));
     for (const rawQuery of input.queries) {
       if (isAborting() || billing.isBudgetExhausted() || emitted >= limit) break;
-      const dedupeKey = rawQuery.trim().toLowerCase();
-      if (!dedupeKey || seenQueries.has(dedupeKey)) continue;
-      seenQueries.add(dedupeKey);
+      const canonicalUrl = normalizeTargetUrl(rawQuery);
+      if (!canonicalUrl || seenUrls.has(canonicalUrl)) continue;
+      seenUrls.add(canonicalUrl);
+      attempted += 1;
 
       try {
-        const record = await fetchVerifiedPage(http, rawQuery);
+        const record = await fetchVerifiedPage(http, canonicalUrl, rawQuery.trim());
         if (!record) continue;
 
         const { pushed } = await billing.chargeAndPush(record, {
@@ -318,10 +347,16 @@ export const actorDefinition: DualModeActorDefinition<typeof InputSchema> = {
           log.info(\`Scraped verified item #\${emitted}: \${record.title}\`);
         }
       } catch (err) {
+        if (isAbortError(err)) throw err;
+        failed += 1;
+        lastError = err;
         log.warning(\`Skipping "\${rawQuery}": \${err instanceof Error ? err.message : String(err)}\`);
       }
     }
-    return { emitted };
+    if (attempted > 0 && failed === attempted && emitted === 0 && lastError) {
+      throw lastError;
+    }
+    return { emitted, failed };
   },
   mcpTools: [
     defineMcpTool({
@@ -329,22 +364,23 @@ export const actorDefinition: DualModeActorDefinition<typeof InputSchema> = {
       name: '${mcpToolName}',
       description: ${JSON.stringify('Run ' + title + ' in real time and return structured JSON records.')},
       inputShape: {
-        queries: z.array(z.string().min(1)).min(1).describe('Target queries or URLs'),
+        queries: z.array(z.string().trim().min(1)).min(1).describe('Target queries or URLs'),
         maxItems: z.number().int().min(1).max(100).default(10).describe('Max items to return'),
       },
-      handler: async ({ args, http, billing }) => {
+      handler: async ({ args, http, billing, isAborting }) => {
         const items: ScrapedRecord[] = [];
-        const seenQueries = new Set<string>();
+        const seenUrls = new Set<string>();
         const limit = Math.min(args.maxItems, billing.estimateMaxAffordableItems('${eventName}'));
         for (const rawQuery of args.queries) {
-          if (items.length >= limit || billing.isBudgetExhausted()) break;
-          const dedupeKey = rawQuery.trim().toLowerCase();
-          if (!dedupeKey || seenQueries.has(dedupeKey)) continue;
-          seenQueries.add(dedupeKey);
+          if (isAborting?.() || items.length >= limit || billing.isBudgetExhausted()) break;
+          const canonicalUrl = normalizeTargetUrl(rawQuery);
+          if (!canonicalUrl || seenUrls.has(canonicalUrl)) continue;
+          seenUrls.add(canonicalUrl);
           try {
-            const record = await fetchVerifiedPage(http, rawQuery);
+            const record = await fetchVerifiedPage(http, canonicalUrl, rawQuery.trim());
             if (record) items.push(record);
-          } catch {
+          } catch (err) {
+            if (isAbortError(err)) throw err;
             // Skip unreachable target in batch MCP call
           }
         }
@@ -357,15 +393,26 @@ export const actorDefinition: DualModeActorDefinition<typeof InputSchema> = {
     }),
   ],
 };
+`;
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  await runDualModeActor(actorDefinition);
-}
+  const mainTs = `import { runDualModeActor } from '@factory/actor-core';
+import { actorDefinition } from './actor-definition.js';
+
+await runDualModeActor(actorDefinition);
 `;
 
   const readmeMd = `# ${title} (Pay-Per-Event + MCP Server)
 
 Extract clean, structured data in seconds with **zero login cookies**, **zero browser overhead**, and **strict Pay-Per-Event protection** — you only pay for verified, non-empty results. Built-in **Apify Standby MCP Server** lets Claude Desktop, Cursor, n8n, and custom AI Agents invoke this scraper in real time.
+
+---
+
+## Why Use ${title} & Key Use Cases
+
+- **Zero-Browser Speed & Reliability**: Pure HTTP extraction avoids Chromium memory overhead and runs cleanly in 256 MB containers.
+- **Pay-Per-Event Quality Guard**: Built-in \`BillingGuard\` blocks charges on empty, 404, or anti-bot pages automatically.
+- **Workflow Automation**: Connect structured JSON outputs directly to n8n, Make, Zapier, Airtable, or data warehouses.
+- **Native AI Agent Integration**: Expose real-time extraction over Streamable HTTP MCP (\`/mcp\`) for Claude, Cursor, and custom LLM agents.
 
 ---
 
@@ -469,6 +516,12 @@ https://mcp.apify.com/?tools=<ACTOR-OWNER-USERNAME>/${options.slug}
         title: 'Overview Table',
         template: '{{links.apiDefaultDatasetUrl}}/items?view=overview',
       },
+      runSummary: {
+        type: 'string',
+        title: 'Run Summary & PPE Margin Telemetry',
+        description: 'Execution summary, event counts, and unit-economics telemetry stored in Default Key-Value Store.',
+        template: '{{links.apiDefaultKeyValueStoreUrl}}/records/RUN_SUMMARY',
+      },
     },
   };
 
@@ -482,6 +535,7 @@ https://mcp.apify.com/?tools=<ACTOR-OWNER-USERNAME>/${options.slug}
     ['tsup.config.ts', tsupConfigTs],
     ['Dockerfile', dockerfile],
     ['.dockerignore', dockerignore],
+    ['src/actor-definition.ts', actorDefinitionTs],
     ['src/main.ts', mainTs],
     ['README.md', readmeMd],
   ];

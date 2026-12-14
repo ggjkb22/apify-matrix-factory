@@ -25,7 +25,7 @@ async function main(): Promise<void> {
 Apify Matrix Factory — Commercial PPE + MCP Actor Generator
 ===========================================================
 Usage:
-  npm run create-actor -- <actor-slug> [--title "Custom Title"] [--price 3.0] [--event item-scraped] [--force]
+  npm run create-actor -- <actor-slug> [--title "Custom Title"] [--price 2.5] [--event item-scraped] [--force]
 
 Example:
   npm run create-actor -- shopify-store-leads-scraper
@@ -61,7 +61,7 @@ Example:
     console.log(`   ✔ ${f}`);
   }
   console.log(`\nNext steps:`);
-  console.log(`  1. Implement scraping logic in actors/${slug}/src/main.ts`);
+  console.log(`  1. Implement scraping logic in actors/${slug}/src/actor-definition.ts`);
   console.log(`  2. Build standalone bundle: cd actors/${slug} && npm run build`);
   console.log(`  3. Deploy to Apify Cloud  : cd actors/${slug} && npx apify-cli push\n`);
 }

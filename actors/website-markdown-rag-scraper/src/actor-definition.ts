@@ -1,5 +1,11 @@
 import { z } from 'zod';
-import { defineMcpTool, type DualModeActorDefinition } from '@factory/actor-core';
+import {
+  cleanStringList,
+  defineMcpTool,
+  isAbortError,
+  ProxyConfigurationSchema,
+  type DualModeActorDefinition,
+} from '@factory/actor-core';
 import {
   extractMarkdownPage,
   discoverSitemapPages,
@@ -7,9 +13,7 @@ import {
 } from './markdown-client.js';
 
 export const WebsiteMarkdownInputSchema = z.object({
-  urls: z
-    .array(z.string().min(1))
-    .min(1)
+  urls: cleanStringList(1)
     .default([
       'https://docs.apify.com/platform/actors',
       'https://modelcontextprotocol.io/introduction',
@@ -20,13 +24,7 @@ export const WebsiteMarkdownInputSchema = z.object({
   maxCharsPerPage: z.number().int().min(500).max(250_000).default(50_000),
   includeLinks: z.boolean().default(true),
   maxTotalChargeUsd: z.number().positive().optional(),
-  proxyConfiguration: z
-    .object({
-      useApifyProxy: z.boolean().optional(),
-      apifyProxyGroups: z.array(z.string()).optional(),
-      proxyUrls: z.array(z.string()).optional(),
-    })
-    .optional(),
+  proxyConfiguration: ProxyConfigurationSchema,
 });
 
 export const websiteMarkdownRagActorDefinition: DualModeActorDefinition<
@@ -120,11 +118,14 @@ export const websiteMarkdownRagActorDefinition: DualModeActorDefinition<
         }
         discoveredPerSite.set(origin, count);
       } catch (error) {
+        if (isAbortError(error)) throw error;
         log.warning(`[WebMarkdown] Failed to read sitemap ${sitemap}: ${String(error)}`);
       }
     }
 
     let pagesExtracted = 0;
+    let failedUrls = 0;
+    let lastError: unknown;
     const emittedFinalUrls = new Set<string>();
     const normalizeFinalKey = (rawUrl: string): string => {
       try {
@@ -147,6 +148,9 @@ export const websiteMarkdownRagActorDefinition: DualModeActorDefinition<
           includeLinks: input.includeLinks,
         });
       } catch (err) {
+        if (isAbortError(err)) throw err;
+        failedUrls += 1;
+        lastError = err;
         log.warning(
           `[WebMarkdown] Error on "${url}" (${err instanceof Error ? err.message : String(err)}).`,
         );
@@ -170,7 +174,11 @@ export const websiteMarkdownRagActorDefinition: DualModeActorDefinition<
       }
     }
 
-    return { urlsQueued: queue.length, pagesExtracted };
+    if (queue.length > 0 && failedUrls === queue.length && pagesExtracted === 0 && lastError) {
+      throw lastError;
+    }
+
+    return { urlsQueued: queue.length, failedUrls, pagesExtracted };
   },
   mcpTools: [
     defineMcpTool({
@@ -179,9 +187,9 @@ export const websiteMarkdownRagActorDefinition: DualModeActorDefinition<
       description:
         'Fetch any webpage URL via fast pure HTTP and convert its main content into clean, boilerplate-free Markdown with title, headings, metadata, and estimated LLM token count.',
       inputShape: {
-        url: z.string().min(1).describe('Webpage URL to fetch and convert to Markdown'),
+        url: z.string().trim().min(1).describe('Webpage URL to fetch and convert to Markdown'),
         maxChars: z.number().int().min(500).max(100_000).default(25_000),
-        includeLinks: z.boolean().default(false),
+        includeLinks: z.boolean().default(true),
       },
       handler: async ({ args, http, billing }) => {
         if (billing.estimateMaxAffordableItems('page-extracted') <= 0) {
@@ -194,7 +202,7 @@ export const websiteMarkdownRagActorDefinition: DualModeActorDefinition<
         const page = await extractMarkdownPage(http, {
           url: args.url,
           maxChars: args.maxChars,
-          includeLinks: args.includeLinks,
+          includeLinks: args.includeLinks ?? true,
         });
         return {
           items: page ? [page] : [],

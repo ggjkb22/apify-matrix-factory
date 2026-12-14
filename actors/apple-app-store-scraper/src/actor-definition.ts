@@ -1,5 +1,13 @@
 import { z } from 'zod';
-import { defineMcpTool, withTargetDefaults, type DualModeActorDefinition, type McpToolResult } from '@factory/actor-core';
+import {
+  cleanStringList,
+  defineMcpTool,
+  isAbortError,
+  ProxyConfigurationSchema,
+  withTargetDefaults,
+  type DualModeActorDefinition,
+  type McpToolResult,
+} from '@factory/actor-core';
 import {
   extractAppStoreId,
   fetchAppStoreReviews,
@@ -10,14 +18,8 @@ import {
 } from './app-store-client.js';
 
 const inputFields = z.object({
-  appIdsOrUrls: z
-    .array(z.string().min(1))
-    .default([])
-    .describe('Apple App Store URLs or numeric App IDs (e.g., 389801252)'),
-  searchTerms: z
-    .array(z.string().min(1))
-    .default([])
-    .describe('Optional App Store search keywords (e.g., "ai note taker", "habit tracker")'),
+  appIdsOrUrls: cleanStringList(0).describe('Apple App Store URLs or numeric App IDs (e.g., 389801252)'),
+  searchTerms: cleanStringList(0).describe('Optional App Store search keywords (e.g., "ai note taker", "habit tracker")'),
   country: z
     .string()
     .trim()
@@ -44,13 +46,7 @@ const inputFields = z.object({
     .default(false)
     .describe('When true, only emit & charge for reviews that match actionable product pain-point tags'),
   maxTotalChargeUsd: z.number().positive().optional(),
-  proxyConfiguration: z
-    .object({
-      useApifyProxy: z.boolean().optional(),
-      apifyProxyGroups: z.array(z.string()).optional(),
-      proxyUrls: z.array(z.string()).optional(),
-    })
-    .optional(),
+  proxyConfiguration: ProxyConfigurationSchema,
 });
 
 export const AppStoreInputSchema = z.preprocess(
@@ -65,7 +61,7 @@ export const AppStoreInputSchema = z.preprocess(
 
 export const appleAppStoreActorDefinition: DualModeActorDefinition<typeof AppStoreInputSchema> = {
   name: 'apple-app-store-scraper',
-  version: '1.1.0',
+  version: '1.0.0',
   description:
     'Extract Apple App Store app metadata, ASO keyword search rankings, and customer reviews (with 1–5 star filtering) across 175+ storefronts via pure HTTP + Standby MCP.',
   inputSchema: AppStoreInputSchema,
@@ -101,6 +97,10 @@ export const appleAppStoreActorDefinition: DualModeActorDefinition<typeof AppSto
   runBatch: async ({ input, http, billing, log, isAborting }) => {
     let appsEmitted = 0;
     let reviewsEmitted = 0;
+    let attemptedTargets = 0;
+    let succeededTargets = 0;
+    let failedTargets = 0;
+    let lastError: unknown;
     const directIds = new Set<string>();
     const emittedApps = new Set<string>();
 
@@ -115,43 +115,56 @@ export const appleAppStoreActorDefinition: DualModeActorDefinition<typeof AppSto
 
       if (directIds.has(appId)) continue;
       directIds.add(appId);
-      if (billing.estimateMaxAffordableItems('app-scraped') > 0) {
-        const appMeta = await lookupAppStoreAppById(http, appId, input.country);
-        if (appMeta) {
-          const { pushed } = await billing.chargeAndPush(appMeta, { eventName: 'app-scraped' });
-          if (pushed) {
-            emittedApps.add(appId);
-            appsEmitted += 1;
-          }
-        }
-      }
+      attemptedTargets += 1;
 
-      if (input.includeReviews && !isAborting()) {
-        const affordableReviews = Math.min(
-          input.maxReviewsPerApp,
-          billing.estimateMaxAffordableItems('review-scraped'),
-        );
-        if (affordableReviews <= 0) continue;
-        const reviews = await fetchAppStoreReviews(http, {
-          appId,
-          country: input.country,
-          maxReviews: affordableReviews,
-          minRating: input.minRating,
-          maxRating: input.maxRating,
-          onlyWithPainPoints: input.onlyWithPainPoints,
-          sortBy: input.reviewSortBy,
-          shouldStop: () => isAborting() || billing.estimateMaxAffordableItems('review-scraped') <= 0,
-        });
-        let appReviewsPushed = 0;
-        for (const rev of reviews) {
-          if (isAborting() || billing.estimateMaxAffordableItems('review-scraped') <= 0) break;
-          const { pushed } = await billing.chargeAndPush(rev, { eventName: 'review-scraped' });
-          if (pushed) {
-            appReviewsPushed += 1;
-            reviewsEmitted += 1;
+      try {
+        if (billing.estimateMaxAffordableItems('app-scraped') > 0) {
+          const appMeta = await lookupAppStoreAppById(http, appId, input.country);
+          if (appMeta) {
+            const { pushed } = await billing.chargeAndPush(appMeta, { eventName: 'app-scraped' });
+            if (pushed) {
+              emittedApps.add(appId);
+              appsEmitted += 1;
+            }
           }
         }
-        log.info(`[AppStore] App ${appId} (${input.country.toUpperCase()}): pushed ${appReviewsPushed} reviews.`);
+
+        if (input.includeReviews && !isAborting()) {
+          const affordableReviews = Math.min(
+            input.maxReviewsPerApp,
+            billing.estimateMaxAffordableItems('review-scraped'),
+          );
+          if (affordableReviews > 0) {
+            const reviews = await fetchAppStoreReviews(http, {
+              appId,
+              country: input.country,
+              maxReviews: affordableReviews,
+              minRating: input.minRating,
+              maxRating: input.maxRating,
+              onlyWithPainPoints: input.onlyWithPainPoints,
+              sortBy: input.reviewSortBy,
+              shouldStop: () => isAborting() || billing.estimateMaxAffordableItems('review-scraped') <= 0,
+            });
+            let appReviewsPushed = 0;
+            for (const rev of reviews) {
+              if (isAborting() || billing.estimateMaxAffordableItems('review-scraped') <= 0) break;
+              const { pushed } = await billing.chargeAndPush(rev, { eventName: 'review-scraped' });
+              if (pushed) {
+                appReviewsPushed += 1;
+                reviewsEmitted += 1;
+              }
+            }
+            log.info(`[AppStore] App ${appId} (${input.country.toUpperCase()}): pushed ${appReviewsPushed} reviews.`);
+          }
+        }
+        succeededTargets += 1;
+      } catch (err) {
+        if (isAbortError(err)) throw err;
+        failedTargets += 1;
+        lastError = err;
+        log.warning(
+          `[AppStore] App ${appId} failed: ${err instanceof Error ? err.message : String(err)} — continuing ($0.00 charged).`,
+        );
       }
     }
 
@@ -164,35 +177,50 @@ export const appleAppStoreActorDefinition: DualModeActorDefinition<typeof AppSto
       const termKey = term.toLowerCase();
       if (seenTerms.has(termKey)) continue;
       seenTerms.add(termKey);
+      attemptedTargets += 1;
 
       const affordableApps = billing.estimateMaxAffordableItems('app-scraped');
       if (affordableApps <= 0) break;
       const fetchLimit = Math.min(200, Math.min(input.maxAppsPerSearch, affordableApps) + emittedApps.size);
-      const foundApps = await searchAppStoreApps(http, {
-        term,
-        country: input.country,
-        limit: fetchLimit,
-      });
-      let pushedForTerm = 0;
-      for (const app of foundApps) {
-        if (
-          isAborting() ||
-          pushedForTerm >= input.maxAppsPerSearch ||
-          billing.estimateMaxAffordableItems('app-scraped') <= 0
-        ) {
-          break;
+      try {
+        const foundApps = await searchAppStoreApps(http, {
+          term,
+          country: input.country,
+          limit: fetchLimit,
+        });
+        let pushedForTerm = 0;
+        for (const app of foundApps) {
+          if (
+            isAborting() ||
+            pushedForTerm >= input.maxAppsPerSearch ||
+            billing.estimateMaxAffordableItems('app-scraped') <= 0
+          ) {
+            break;
+          }
+          if (emittedApps.has(app.appId)) continue;
+          const { pushed } = await billing.chargeAndPush(app, { eventName: 'app-scraped' });
+          if (pushed) {
+            emittedApps.add(app.appId);
+            appsEmitted += 1;
+            pushedForTerm += 1;
+          }
         }
-        if (emittedApps.has(app.appId)) continue;
-        const { pushed } = await billing.chargeAndPush(app, { eventName: 'app-scraped' });
-        if (pushed) {
-          emittedApps.add(app.appId);
-          appsEmitted += 1;
-          pushedForTerm += 1;
-        }
+        succeededTargets += 1;
+      } catch (err) {
+        if (isAbortError(err)) throw err;
+        failedTargets += 1;
+        lastError = err;
+        log.warning(
+          `[AppStore] Search "${term}" failed: ${err instanceof Error ? err.message : String(err)} — continuing ($0.00 charged).`,
+        );
       }
     }
 
-    return { appsEmitted, reviewsEmitted };
+    if (attemptedTargets > 0 && succeededTargets === 0 && appsEmitted === 0 && reviewsEmitted === 0 && lastError) {
+      throw lastError;
+    }
+
+    return { appsEmitted, reviewsEmitted, failedTargets };
   },
   mcpTools: [
     defineMcpTool({
@@ -224,14 +252,22 @@ export const appleAppStoreActorDefinition: DualModeActorDefinition<typeof AppSto
         reviewSortBy: z.enum(['mostrecent', 'mosthelpful']).default('mostrecent'),
         includeAppMetadata: z.boolean().default(false),
       },
-      handler: async ({ args, http, billing }): Promise<McpToolResult<AppStoreAppRecord | AppStoreReviewRecord>> => {
+      handler: async ({ args, http, billing, isAborting }): Promise<McpToolResult<AppStoreAppRecord | AppStoreReviewRecord>> => {
         if (args.minRating !== undefined && args.maxRating !== undefined && args.minRating > args.maxRating) {
           throw new Error('maxRating must be at least minRating');
         }
         const appId = extractAppStoreId(args.queryOrAppId);
         if (appId) {
           const canAffordApp = args.includeAppMetadata && billing.estimateMaxAffordableItems('app-scraped') > 0;
-          const maxReviews = Math.min(args.maxResults, billing.estimateMaxAffordableItems('review-scraped'));
+          const maxReviews = canAffordApp
+            ? Math.min(
+                args.maxResults,
+                billing.estimateMaxAffordableBundle(
+                  { 'review-scraped': 1 },
+                  { datasetItemsPerBundle: 1, reserveEvents: { 'app-scraped': 1 }, reserveDatasetItems: 1 },
+                ),
+              )
+            : Math.min(args.maxResults, billing.estimateMaxAffordableItems('review-scraped'));
           const [appMeta, reviews] = await Promise.all([
             canAffordApp ? lookupAppStoreAppById(http, appId, args.country) : Promise.resolve(null),
             maxReviews > 0
@@ -243,6 +279,7 @@ export const appleAppStoreActorDefinition: DualModeActorDefinition<typeof AppSto
                   maxRating: args.maxRating,
                   onlyWithPainPoints: args.onlyWithPainPoints,
                   sortBy: args.reviewSortBy,
+                  shouldStop: () => Boolean(isAborting?.()) || billing.estimateMaxAffordableItems('review-scraped') <= 0,
                 })
               : Promise.resolve([]),
           ]);

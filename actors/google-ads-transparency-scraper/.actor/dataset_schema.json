@@ -1,113 +1,135 @@
 {
+  "$schema": "https://apify.com/schemas/v1/dataset.ide.json",
   "actorSpecification": 1,
+  "title": "Google Ads Transparency Creatives Dataset",
+  "description": "Verified active Google Search, Display, and YouTube ad creatives with optional deep copy and regional impressions.",
   "fields": {
     "type": "object",
     "properties": {
       "advertiserName": {
         "type": "string",
-        "title": "Advertiser"
+        "title": "Advertiser",
+        "description": "Verified legal or brand name of the advertiser."
       },
       "advertiserId": {
         "type": "string",
-        "title": "Advertiser ID"
+        "title": "Advertiser ID",
+        "description": "Google Ads Transparency Center advertiser ID (AR...)."
       },
       "domain": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Domain"
+        "title": "Domain",
+        "description": "Normalized ASCII/punycode domain name."
       },
       "creativeId": {
         "type": "string",
-        "title": "Creative ID"
+        "title": "Creative ID",
+        "description": "Unique Google Ads Transparency creative ID (CR...)."
       },
       "format": {
         "type": "string",
-        "title": "Format"
+        "title": "Format",
+        "description": "Ad creative format category (TEXT, IMAGE, VIDEO, or UNKNOWN)."
       },
       "targetRegion": {
         "type": "string",
-        "title": "Region"
+        "title": "Region",
+        "description": "Queried target country code or ALL."
       },
       "firstShownAt": {
         "type": [
           "string",
           "null"
         ],
-        "title": "First Shown"
+        "title": "First Shown",
+        "description": "ISO-8601 UTC timestamp when the creative was first observed."
       },
       "lastShownAt": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Last Shown"
+        "title": "Last Shown",
+        "description": "ISO-8601 UTC timestamp when the creative was most recently observed."
       },
       "totalDaysShown": {
         "type": [
           "integer",
           "null"
         ],
-        "title": "Days Active"
+        "title": "Days Active",
+        "description": "Reported number of active days the creative ran."
       },
       "landingPageUrl": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Landing URL"
+        "title": "Landing URL",
+        "description": "Extracted destination landing URL for the ad creative."
       },
       "transparencyUrl": {
         "type": "string",
-        "title": "Transparency Link"
+        "title": "Transparency Link",
+        "description": "Canonical Google Ads Transparency Center permalink for the creative."
       },
       "searchQuery": {
         "type": "string",
-        "title": "Search Query"
+        "title": "Search Query",
+        "description": "Original input domain, brand name, or advertiser ID queried."
       },
       "searchType": {
         "type": "string",
-        "title": "Search Type"
+        "title": "Search Type",
+        "description": "Resolution mode used for the query (domain, advertiserId, or advertiserName)."
       },
       "advertiserVerified": {
         "type": [
           "boolean",
           "null"
         ],
-        "title": "Verified Advertiser"
+        "title": "Verified Advertiser",
+        "description": "Whether Google marked the advertiser identity as verified."
       },
       "advertiserLegalCountry": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Legal Country"
+        "title": "Legal Country",
+        "description": "Registered legal jurisdiction of the advertiser."
       },
       "previewImageUrl": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Preview Image URL"
+        "title": "Preview Image URL",
+        "description": "Direct URL to the ad creative preview thumbnail or image."
       },
       "previewScriptUrl": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Preview Script URL"
+        "title": "Preview Script URL",
+        "description": "Google preview bundle script URL used for deep ad copy extraction."
       },
       "enrichedDetails": {
         "type": [
           "object",
           "null"
         ],
-        "title": "Enriched Details"
+        "title": "Enriched Details",
+        "description": "Optional deep creative breakdown (headline, adCopy, YouTube link, regional impressions) when enrichDetails=true."
       },
       "scrapedAt": {
         "type": "string",
-        "title": "Scraped At"
+        "title": "Scraped At",
+        "description": "ISO-8601 UTC timestamp when this record was scraped."
       }
     }
   },

@@ -69,7 +69,7 @@ export function normalizeChannelInput(raw: string): { browseId?: string; resolve
     return { browseId: trimmed };
   }
 
-  const ucFromUrl = trimmed.match(/(?:^|youtube\.com\/channel\/)(UC[a-zA-Z0-9_-]{20,26})(?:[/?#]|$)/i);
+  const ucFromUrl = trimmed.match(/youtube\.com\/channel\/(UC[a-zA-Z0-9_-]{20,26})(?:[/?#]|$)/);
   if (ucFromUrl?.[1]) {
     return { browseId: ucFromUrl[1] };
   }
@@ -85,6 +85,7 @@ export function normalizeChannelInput(raw: string): { browseId?: string; resolve
   if (/^(?:https?:\/\/)?(?:www\.|m\.)?youtube\.com\//i.test(trimmed)) {
     try {
       const u = new URL(/^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`);
+      u.hostname = 'www.youtube.com';
       const rawSegments = u.pathname.split('/').filter(Boolean);
       if (rawSegments.length === 0) return null;
       const firstSeg = rawSegments[0]!.toLowerCase();
@@ -383,7 +384,11 @@ async function innertubePost(http: HttpEngine, path: string, body: Record<string
     timeoutMs: 15_000,
     maxRetries: 2,
   });
-  return res.statusCode === 200 ? res.data : null;
+  if (res.statusCode === 200) return res.data;
+  if (res.statusCode === 403 || res.statusCode === 429 || res.statusCode >= 500) {
+    throw new Error(`YouTube InnerTube ${path} returned HTTP ${res.statusCode}`);
+  }
+  return null;
 }
 
 export async function resolveChannelBrowseId(http: HttpEngine, rawInput: string): Promise<string | null> {

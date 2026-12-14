@@ -1,5 +1,7 @@
 {
+  "$schema": "https://apify.com/schemas/v1/input.ide.json",
   "title": "Google Ads Transparency Scraper Input",
+  "description": "Enter competitor domains, advertiser names, or AR... IDs with region, creative format, and optional deep copy/video enrichment. Pre-filled to run immediately.",
   "type": "object",
   "schemaVersion": 1,
   "properties": {
@@ -8,34 +10,100 @@
       "type": "array",
       "description": "Competitor domains to extract live Google Ads creatives for (e.g., shopify.com, monday.com, hubspot.com). Pre-filled so clicking Start works immediately!",
       "editor": "stringList",
-      "prefill": ["shopify.com"]
+      "prefill": [
+        "shopify.com"
+      ],
+      "items": {
+        "type": "string"
+      }
     },
     "advertiserNames": {
       "title": "Advertiser Names (Optional)",
       "type": "array",
       "description": "Search by brand or legal advertiser name (automatically resolved via Google Ads Transparency SearchSuggestions).",
-      "editor": "stringList"
+      "editor": "stringList",
+      "items": {
+        "type": "string"
+      }
     },
     "advertiserIds": {
       "title": "Google Advertiser IDs (Optional)",
       "type": "array",
       "description": "Exact Google Ads Transparency Advertiser IDs starting with AR (e.g., AR01625195283841286145).",
-      "editor": "stringList"
+      "editor": "stringList",
+      "items": {
+        "type": "string"
+      }
     },
     "region": {
       "title": "Target Country / Region",
       "type": "string",
       "description": "Select a supported market or ALL for worldwide ads.",
-      "enum": ["ALL", "US", "GB", "UK", "CA", "AU", "DE", "FR", "ES", "IT", "NL", "SE", "CH", "PL", "IE", "AT", "BE", "DK", "FI", "NO", "PT", "GR", "CZ", "RO", "HU", "TR", "BR", "MX", "AR", "CL", "CO", "IN", "JP", "KR", "SG", "HK", "TW", "TH", "VN", "ID", "MY", "PH", "AE", "SA", "IL", "ZA", "NZ"],
+      "enum": [
+        "ALL",
+        "US",
+        "GB",
+        "UK",
+        "CA",
+        "AU",
+        "DE",
+        "FR",
+        "ES",
+        "IT",
+        "NL",
+        "SE",
+        "CH",
+        "PL",
+        "IE",
+        "AT",
+        "BE",
+        "DK",
+        "FI",
+        "NO",
+        "PT",
+        "GR",
+        "CZ",
+        "RO",
+        "HU",
+        "TR",
+        "BR",
+        "MX",
+        "AR",
+        "CL",
+        "CO",
+        "IN",
+        "JP",
+        "KR",
+        "SG",
+        "HK",
+        "TW",
+        "TH",
+        "VN",
+        "ID",
+        "MY",
+        "PH",
+        "AE",
+        "SA",
+        "IL",
+        "ZA",
+        "NZ"
+      ],
       "default": "US",
-      "prefill": "US"
+      "prefill": "US",
+      "editor": "select"
     },
     "adFormat": {
       "title": "Ad Creative Format",
       "type": "string",
       "description": "Filter ads by creative format.",
-      "enum": ["ALL", "TEXT", "IMAGE", "VIDEO"],
-      "default": "ALL"
+      "enum": [
+        "ALL",
+        "TEXT",
+        "IMAGE",
+        "VIDEO"
+      ],
+      "default": "ALL",
+      "editor": "select"
     },
     "maxAdsPerTarget": {
       "title": "Max Ads Per Target",
@@ -56,7 +124,7 @@
       "title": "Max Total Charge (USD Budget Cap)",
       "type": "number",
       "description": "Optional hard spend cap in USD. Execution stops cleanly as soon as this limit is reached.",
-      "minimum": 0.01,
+      "minimum": 0.0001,
       "sectionCaption": "Cost Control & Proxy Settings"
     },
     "proxyConfiguration": {

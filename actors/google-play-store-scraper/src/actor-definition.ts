@@ -1,5 +1,13 @@
 import { z } from 'zod';
-import { defineMcpTool, withTargetDefaults, type DualModeActorDefinition, type McpToolResult } from '@factory/actor-core';
+import {
+  cleanStringList,
+  defineMcpTool,
+  isAbortError,
+  ProxyConfigurationSchema,
+  withTargetDefaults,
+  type DualModeActorDefinition,
+  type McpToolResult,
+} from '@factory/actor-core';
 import {
   extractGooglePlayAppId,
   fetchGooglePlayAppDetails,
@@ -10,14 +18,8 @@ import {
 } from './google-play-client.js';
 
 const inputFields = z.object({
-  appIdsOrUrls: z
-    .array(z.string().min(1))
-    .default([])
-    .describe('Google Play URLs or Android package IDs (e.g., com.instagram.android)'),
-  searchTerms: z
-    .array(z.string().min(1))
-    .default([])
-    .describe('Optional Play Store ASO search keywords'),
+  appIdsOrUrls: cleanStringList(0).describe('Google Play URLs or Android package IDs (e.g., com.instagram.android)'),
+  searchTerms: cleanStringList(0).describe('Optional Play Store ASO search keywords'),
   country: z.string().trim().regex(/^[a-zA-Z]{2}$/, 'Must be a 2-letter ISO country code').default('US'),
   language: z.string().trim().min(2).max(10).default('en'),
   includeReviews: z.boolean().default(true),
@@ -28,13 +30,7 @@ const inputFields = z.object({
   maxRating: z.number().int().min(1).max(5).optional(),
   onlyWithPainPoints: z.boolean().default(false),
   maxTotalChargeUsd: z.number().positive().optional(),
-  proxyConfiguration: z
-    .object({
-      useApifyProxy: z.boolean().optional(),
-      apifyProxyGroups: z.array(z.string()).optional(),
-      proxyUrls: z.array(z.string()).optional(),
-    })
-    .optional(),
+  proxyConfiguration: ProxyConfigurationSchema,
 });
 
 export const GooglePlayInputSchema = z.preprocess(
@@ -49,7 +45,7 @@ export const GooglePlayInputSchema = z.preprocess(
 
 export const googlePlayActorDefinition: DualModeActorDefinition<typeof GooglePlayInputSchema> = {
   name: 'google-play-store-scraper',
-  version: '1.1.0',
+  version: '1.0.0',
   description:
     'Extract Google Play Android app metadata, ratings, install counts, ASO search rankings, and paginated 1–5 star customer reviews via pure HTTP + Standby MCP.',
   inputSchema: GooglePlayInputSchema,
@@ -85,11 +81,21 @@ export const googlePlayActorDefinition: DualModeActorDefinition<typeof GooglePla
   runBatch: async ({ input, http, billing, log, isAborting }) => {
     let appsEmitted = 0;
     let reviewsEmitted = 0;
+    let attemptedTargets = 0;
+    let succeededTargets = 0;
+    let failedTargets = 0;
+    let lastError: unknown;
     const directIds = new Set<string>();
     const emittedApps = new Set<string>();
 
     for (const rawTarget of input.appIdsOrUrls) {
-      if (isAborting() || billing.isBudgetExhausted()) break;
+      if (
+        isAborting() ||
+        (billing.estimateMaxAffordableItems('app-scraped') <= 0 &&
+          (!input.includeReviews || billing.estimateMaxAffordableItems('review-scraped') <= 0))
+      ) {
+        break;
+      }
       const appId = extractGooglePlayAppId(rawTarget);
       if (!appId) {
         log.warning(`[GooglePlay] Invalid package ID/URL "${rawTarget}" — skipped ($0.00).`);
@@ -98,88 +104,123 @@ export const googlePlayActorDefinition: DualModeActorDefinition<typeof GooglePla
 
       if (directIds.has(appId)) continue;
       directIds.add(appId);
-      if (billing.estimateMaxAffordableItems('app-scraped') > 0) {
-        const appMeta = await fetchGooglePlayAppDetails(http, {
-          appId,
-          country: input.country,
-          language: input.language,
-        });
-        if (appMeta) {
-          const { pushed } = await billing.chargeAndPush(appMeta, { eventName: 'app-scraped' });
-          if (pushed) {
-            emittedApps.add(appId);
-            appsEmitted += 1;
-          }
-        }
-      }
+      attemptedTargets += 1;
 
-      if (input.includeReviews && !isAborting() && !billing.isBudgetExhausted()) {
-        const effectiveMaxReviews = Math.min(
-          input.maxReviewsPerApp,
-          billing.estimateMaxAffordableItems('review-scraped'),
-        );
-        if (effectiveMaxReviews <= 0) continue;
-        const reviews = await fetchGooglePlayReviews(http, {
-          appId,
-          country: input.country,
-          language: input.language,
-          maxReviews: effectiveMaxReviews,
-          sortBy: input.reviewSortBy,
-          minRating: input.minRating,
-          maxRating: input.maxRating,
-          onlyWithPainPoints: input.onlyWithPainPoints,
-          shouldStop: () => isAborting() || billing.isBudgetExhausted(),
-        });
-        let appReviewsPushed = 0;
-        for (const rev of reviews) {
-          if (isAborting() || billing.isBudgetExhausted()) break;
-          const { pushed } = await billing.chargeAndPush(rev, { eventName: 'review-scraped' });
-          if (pushed) {
-            appReviewsPushed += 1;
-            reviewsEmitted += 1;
+      try {
+        if (billing.estimateMaxAffordableItems('app-scraped') > 0) {
+          const appMeta = await fetchGooglePlayAppDetails(http, {
+            appId,
+            country: input.country,
+            language: input.language,
+          });
+          if (appMeta) {
+            const { pushed } = await billing.chargeAndPush(appMeta, { eventName: 'app-scraped' });
+            if (pushed) {
+              emittedApps.add(appId);
+              appsEmitted += 1;
+            }
           }
         }
-        log.info(`[GooglePlay] App ${appId} (${input.country.toUpperCase()}): pushed ${appReviewsPushed} reviews.`);
+
+        if (input.includeReviews && !isAborting() && billing.estimateMaxAffordableItems('review-scraped') > 0) {
+          const effectiveMaxReviews = Math.min(
+            input.maxReviewsPerApp,
+            billing.estimateMaxAffordableItems('review-scraped'),
+          );
+          if (effectiveMaxReviews > 0) {
+            const reviews = await fetchGooglePlayReviews(http, {
+              appId,
+              country: input.country,
+              language: input.language,
+              maxReviews: effectiveMaxReviews,
+              sortBy: input.reviewSortBy,
+              minRating: input.minRating,
+              maxRating: input.maxRating,
+              onlyWithPainPoints: input.onlyWithPainPoints,
+              shouldStop: () => isAborting() || billing.estimateMaxAffordableItems('review-scraped') <= 0,
+            });
+            let appReviewsPushed = 0;
+            for (const rev of reviews) {
+              if (isAborting() || billing.estimateMaxAffordableItems('review-scraped') <= 0) break;
+              const { pushed } = await billing.chargeAndPush(rev, { eventName: 'review-scraped' });
+              if (pushed) {
+                appReviewsPushed += 1;
+                reviewsEmitted += 1;
+              }
+            }
+            log.info(`[GooglePlay] App ${appId} (${input.country.toUpperCase()}): pushed ${appReviewsPushed} reviews.`);
+          }
+        }
+        succeededTargets += 1;
+      } catch (err) {
+        if (isAbortError(err)) throw err;
+        failedTargets += 1;
+        lastError = err;
+        log.warning(
+          `[GooglePlay] App ${appId} failed: ${err instanceof Error ? err.message : String(err)} — continuing ($0.00 charged).`,
+        );
       }
     }
 
     const seenTerms = new Set<string>();
     for (const rawTerm of input.searchTerms) {
-      if (isAborting() || billing.isBudgetExhausted()) break;
+      if (isAborting() || billing.estimateMaxAffordableItems('app-scraped') <= 0) break;
       const term = rawTerm.trim().replace(/\s+/g, ' ');
       const lowerTerm = term.toLowerCase();
       if (!term || seenTerms.has(lowerTerm)) continue;
       seenTerms.add(lowerTerm);
+      attemptedTargets += 1;
 
       const affordableApps = billing.estimateMaxAffordableItems('app-scraped');
       if (affordableApps <= 0) break;
 
-      const ids = await searchGooglePlayAppIds(http, {
-        term,
-        country: input.country,
-        language: input.language,
-        limit: input.maxAppsPerSearch,
-      });
-      for (const appId of ids) {
-        if (isAborting() || billing.isBudgetExhausted()) break;
-        if (emittedApps.has(appId)) continue;
-        if (billing.estimateMaxAffordableItems('app-scraped') <= 0) break;
-        const appMeta = await fetchGooglePlayAppDetails(http, {
-          appId,
+      try {
+        const ids = await searchGooglePlayAppIds(http, {
+          term,
           country: input.country,
           language: input.language,
+          limit: Math.min(50, Math.min(input.maxAppsPerSearch, affordableApps) + emittedApps.size),
         });
-        if (appMeta) {
-          const { pushed } = await billing.chargeAndPush(appMeta, { eventName: 'app-scraped' });
-          if (pushed) {
-            emittedApps.add(appId);
-            appsEmitted += 1;
+        let pushedForTerm = 0;
+        for (const appId of ids) {
+          if (
+            isAborting() ||
+            pushedForTerm >= input.maxAppsPerSearch ||
+            billing.estimateMaxAffordableItems('app-scraped') <= 0
+          ) {
+            break;
+          }
+          if (emittedApps.has(appId)) continue;
+          const appMeta = await fetchGooglePlayAppDetails(http, {
+            appId,
+            country: input.country,
+            language: input.language,
+          });
+          if (appMeta) {
+            const { pushed } = await billing.chargeAndPush(appMeta, { eventName: 'app-scraped' });
+            if (pushed) {
+              emittedApps.add(appId);
+              appsEmitted += 1;
+              pushedForTerm += 1;
+            }
           }
         }
+        succeededTargets += 1;
+      } catch (err) {
+        if (isAbortError(err)) throw err;
+        failedTargets += 1;
+        lastError = err;
+        log.warning(
+          `[GooglePlay] Search "${term}" failed: ${err instanceof Error ? err.message : String(err)} — continuing ($0.00 charged).`,
+        );
       }
     }
 
-    return { appsEmitted, reviewsEmitted };
+    if (attemptedTargets > 0 && succeededTargets === 0 && appsEmitted === 0 && reviewsEmitted === 0 && lastError) {
+      throw lastError;
+    }
+
+    return { appsEmitted, reviewsEmitted, failedTargets };
   },
   mcpTools: [
     defineMcpTool({
@@ -202,17 +243,22 @@ export const googlePlayActorDefinition: DualModeActorDefinition<typeof GooglePla
         reviewSortBy: z.enum(['newest', 'relevant']).default('newest'),
         includeAppMetadata: z.boolean().default(false),
       },
-      handler: async ({ args, http, billing }): Promise<McpToolResult<GooglePlayAppRecord | GooglePlayReviewRecord>> => {
+      handler: async ({ args, http, billing, isAborting }): Promise<McpToolResult<GooglePlayAppRecord | GooglePlayReviewRecord>> => {
         if (args.minRating !== undefined && args.maxRating !== undefined && args.minRating > args.maxRating) {
           throw new Error('maxRating must be at least minRating');
         }
         const appId = extractGooglePlayAppId(args.queryOrAppId);
         if (appId) {
           const wantAppMeta = args.includeAppMetadata && billing.estimateMaxAffordableItems('app-scraped') > 0;
-          const effectiveMaxReviews = Math.min(
-            args.maxResults,
-            billing.estimateMaxAffordableItems('review-scraped'),
-          );
+          const effectiveMaxReviews = wantAppMeta
+            ? Math.min(
+                args.maxResults,
+                billing.estimateMaxAffordableBundle(
+                  { 'review-scraped': 1 },
+                  { datasetItemsPerBundle: 1, reserveEvents: { 'app-scraped': 1 }, reserveDatasetItems: 1 },
+                ),
+              )
+            : Math.min(args.maxResults, billing.estimateMaxAffordableItems('review-scraped'));
           const [appMeta, reviews] = await Promise.all([
             wantAppMeta
               ? fetchGooglePlayAppDetails(http, {
@@ -231,7 +277,7 @@ export const googlePlayActorDefinition: DualModeActorDefinition<typeof GooglePla
                   maxRating: args.maxRating,
                   onlyWithPainPoints: args.onlyWithPainPoints,
                   sortBy: args.reviewSortBy,
-                  shouldStop: () => billing.isBudgetExhausted(),
+                  shouldStop: () => Boolean(isAborting?.()) || billing.estimateMaxAffordableItems('review-scraped') <= 0,
                 })
               : Promise.resolve([]),
           ]);
@@ -265,7 +311,9 @@ export const googlePlayActorDefinition: DualModeActorDefinition<typeof GooglePla
         });
         const apps: GooglePlayAppRecord[] = [];
         for (const id of ids) {
-          if (apps.length >= effectiveAppLimit || billing.isBudgetExhausted()) break;
+          if (isAborting?.() || apps.length >= effectiveAppLimit || billing.estimateMaxAffordableItems('app-scraped') <= 0) {
+            break;
+          }
           const a = await fetchGooglePlayAppDetails(http, {
             appId: id,
             country: args.country,

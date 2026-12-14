@@ -1,43 +1,55 @@
 {
+  "$schema": "https://apify.com/schemas/v1/dataset.ide.json",
   "actorSpecification": 1,
+  "title": "Google Autocomplete Long-Tail Keywords Dataset",
+  "description": "Deduplicated autocomplete keyword suggestions across Google Web, YouTube, News, and Shopping.",
   "fields": {
     "type": "object",
     "properties": {
       "seedKeyword": {
         "type": "string",
-        "title": "Seed"
+        "title": "Seed",
+        "description": "Original base keyword submitted for expansion."
       },
       "modifier": {
         "type": "string",
-        "title": "Modifier"
+        "title": "Modifier",
+        "description": "Expansion modifier applied (base, question prefix/suffix, or a-z letter)."
       },
       "suggestion": {
         "type": "string",
-        "title": "Keyword Suggestion"
+        "title": "Keyword Suggestion",
+        "description": "Cleaned autocomplete keyword suggestion returned by Google."
       },
       "rank": {
         "type": "integer",
-        "title": "Rank"
+        "title": "Rank",
+        "description": "1-based rank position of the suggestion within its query response."
       },
       "source": {
         "type": "string",
-        "title": "Engine"
+        "title": "Engine",
+        "description": "Google Autocomplete vertical queried (web, youtube, news, or shopping)."
       },
       "country": {
         "type": "string",
-        "title": "Country"
+        "title": "Country",
+        "description": "Two-letter ISO country code of the queried storefront or edition."
       },
       "language": {
         "type": "string",
-        "title": "Lang"
+        "title": "Lang",
+        "description": "BCP-47 or ISO language code of the queried edition or detected page."
       },
       "querySent": {
         "type": "string",
-        "title": "Expanded Query Sent"
+        "title": "Expanded Query Sent",
+        "description": "Exact modified query string sent to Google Suggest."
       },
       "scrapedAt": {
         "type": "string",
-        "title": "Scraped At"
+        "title": "Scraped At",
+        "description": "ISO-8601 UTC timestamp when this record was scraped."
       }
     }
   },

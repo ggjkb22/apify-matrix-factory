@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import dns from 'node:dns/promises';
 import fs from 'node:fs/promises';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import net from 'node:net';
@@ -224,15 +225,32 @@ async function probeLocalPort(host: string, port: number, timeoutMs = 350): Prom
   });
 }
 
+const BLOCKED_PROXY_METADATA_IPS = new net.BlockList();
+BLOCKED_PROXY_METADATA_IPS.addSubnet('169.254.0.0', 16, 'ipv4');
+BLOCKED_PROXY_METADATA_IPS.addSubnet('100.100.100.200', 32, 'ipv4');
+BLOCKED_PROXY_METADATA_IPS.addSubnet('fe80::', 10, 'ipv6');
+
 async function autoDetectLocalProxyIfUnset(): Promise<void> {
   if (activeProxyUrl) {
     applyProxyEnv(activeProxyUrl);
-    return;
+  } else {
+    const has7890 = await probeLocalPort('127.0.0.1', 7890);
+    if (has7890) {
+      applyProxyEnv('http://127.0.0.1:7890');
+      console.log('[WebConsole] Auto-detected local proxy on http://127.0.0.1:7890');
+    }
   }
-  const has7890 = await probeLocalPort('127.0.0.1', 7890);
-  if (has7890) {
-    applyProxyEnv('http://127.0.0.1:7890');
-    console.log('[WebConsole] Auto-detected local proxy on http://127.0.0.1:7890');
+  if (!process.env.ACTOR_PUBLIC_DNS_RESOLVER_URL) {
+    try {
+      const answers = await dns.lookup('apify.com', { all: true });
+      const hasFakeIp = answers.some((a) => a.family === 4 && /^198\.1[89]\./.test(a.address));
+      if (hasFakeIp) {
+        process.env.ACTOR_PUBLIC_DNS_RESOLVER_URL = 'https://dns.google/resolve';
+        console.log('[WebConsole] Detected 198.18.0.0/15 Fake-IP DNS; auto-enabled DoH resolver https://dns.google/resolve');
+      }
+    } catch {
+      // Ignore local DNS lookup error
+    }
   }
 }
 
@@ -283,7 +301,33 @@ async function mapConcurrent<T, R>(
   return results;
 }
 
-const SEO_PRESETS: Record<
+export const VALID_APIFY_CATEGORIES = new Set([
+  'AI',
+  'AGENTS',
+  'AUTOMATION',
+  'BUSINESS',
+  'COVID_19',
+  'DEVELOPER_TOOLS',
+  'ECOMMERCE',
+  'EDUCATION',
+  'FINANCE',
+  'GAMES',
+  'INTEGRATIONS',
+  'JOBS',
+  'LEAD_GENERATION',
+  'MARKETING',
+  'MCP_SERVERS',
+  'NEWS',
+  'OPEN_SOURCE',
+  'OTHER',
+  'REAL_ESTATE',
+  'SEO_TOOLS',
+  'SOCIAL_MEDIA',
+  'TRAVEL',
+  'VIDEOS',
+]);
+
+export const SEO_PRESETS: Record<
   string,
   {
     seoTitle: string;
@@ -464,6 +508,7 @@ async function scanLocalActors() {
         description: actorJson.description ?? pkgJson.description ?? '',
         zhGuide,
         version: pkgJson.version ?? '1.0.0',
+        actorVersion: actorJson.version ?? '1.0',
         usesStandbyMode: Boolean(actorJson.usesStandbyMode),
         mcpPath: actorJson.webServerMcpPath ?? '/mcp',
         bundleReady: Boolean(distStat && distStat.size > 0),
@@ -730,10 +775,17 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
         throw new RequestError(400, '代理地址仅允许包含协议、主机与端口');
       }
       const lowerHost = parsedProxy.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+      const ipFamily = net.isIP(lowerHost);
+      const isMappedV4Metadata =
+        lowerHost.startsWith('::ffff:') &&
+        net.isIPv4(lowerHost.slice(7)) &&
+        BLOCKED_PROXY_METADATA_IPS.check(lowerHost.slice(7), 'ipv4');
       if (
         lowerHost === 'metadata.google.internal' ||
-        lowerHost.startsWith('169.254.') ||
-        lowerHost.startsWith('fe80:')
+        lowerHost === 'metadata' ||
+        isMappedV4Metadata ||
+        (ipFamily === 4 && BLOCKED_PROXY_METADATA_IPS.check(lowerHost, 'ipv4')) ||
+        (ipFamily === 6 && BLOCKED_PROXY_METADATA_IPS.check(lowerHost, 'ipv6'))
       ) {
         throw new RequestError(400, '禁止将链路本地或云元数据地址配置为代理');
       }

@@ -1,4 +1,4 @@
-import type { HttpEngine } from '@factory/actor-core';
+import { isAbortError, type HttpEngine } from '@factory/actor-core';
 
 export type AutocompleteSource = 'web' | 'youtube' | 'news' | 'shopping';
 export type ExpansionMode = 'NONE' | 'QUESTIONS' | 'ALPHABET_AZ' | 'BOTH';
@@ -70,6 +70,13 @@ function cleanSuggestionText(raw: string): string {
     .replace(/&#39;|&apos;|&#x27;/gi, "'")
     .replace(/&lt;/gi, '<')
     .replace(/&gt;/gi, '>')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&#(?:x([0-9a-f]+)|(\d+));/gi, (_, hex?: string, dec?: string) => {
+      const code = hex ? parseInt(hex, 16) : Number(dec);
+      return code > 0 && code <= 0x10ffff && (code < 0xd800 || code > 0xdfff)
+        ? String.fromCodePoint(code)
+        : '';
+    })
     .replace(/&amp;/gi, '&')
     .replace(/\s+/g, ' ')
     .trim();
@@ -118,49 +125,79 @@ export async function expandGoogleAutocomplete(
   const seen = params.seenSuggestions ?? new Set<string>();
   const ds = SOURCE_DS_PARAM[params.source];
 
-  for (const item of queries) {
+  let succeededModifiers = 0;
+  let lastError: unknown;
+  let cursor = 0;
+
+  while (cursor < queries.length) {
     if (collected.length >= params.maxSuggestions || params.shouldStop?.()) break;
-    const res = await http.getJson<unknown>(
-      'https://suggestqueries.google.com/complete/search',
-      {
-        searchParams: {
-          client: 'chrome',
-          hl: params.language,
-          gl: params.country.toLowerCase(),
-          ie: 'utf-8',
-          oe: 'utf-8',
-          q: item.query,
-          ...(ds ? { ds } : {}),
-        },
-        http2: false,
-        useBrowserHeaders: false,
-        maxRetries: 2,
-      },
+    const remaining = params.maxSuggestions - collected.length;
+    const waveSize = remaining >= 10 ? 3 : 1;
+    const wave = queries.slice(cursor, cursor + waveSize);
+    cursor += wave.length;
+
+    const outcomes = await Promise.all(
+      wave.map(async (item) => {
+        try {
+          const res = await http.getJson<unknown>(
+            'https://suggestqueries.google.com/complete/search',
+            {
+              searchParams: {
+                client: 'chrome',
+                hl: params.language,
+                gl: params.country.toLowerCase(),
+                ie: 'utf-8',
+                oe: 'utf-8',
+                q: item.query,
+                ...(ds ? { ds } : {}),
+              },
+              http2: false,
+              useBrowserHeaders: false,
+              maxRetries: 2,
+            },
+          );
+          return { item, res, error: null as unknown };
+        } catch (err) {
+          return { item, res: null, error: err };
+        }
+      }),
     );
 
-    if (res.statusCode !== 200 || !res.data) continue;
-    const suggestions = parseGoogleSuggestPayload(res.data);
-    const nowIso = new Date().toISOString();
+    for (const { item, res, error } of outcomes) {
+      if (error) {
+        if (isAbortError(error)) throw error;
+        lastError = error;
+        continue;
+      }
+      if (!res || res.statusCode !== 200 || !res.data) continue;
+      succeededModifiers += 1;
+      const suggestions = parseGoogleSuggestPayload(res.data);
+      const nowIso = new Date().toISOString();
 
-    for (let i = 0; i < suggestions.length; i++) {
-      if (collected.length >= params.maxSuggestions || params.shouldStop?.()) break;
-      const suggestion = suggestions[i]!;
-      const normKey = suggestion.toLowerCase();
-      if (seen.has(normKey)) continue;
-      seen.add(normKey);
+      for (let i = 0; i < suggestions.length; i++) {
+        if (collected.length >= params.maxSuggestions || params.shouldStop?.()) break;
+        const suggestion = suggestions[i]!;
+        const normKey = suggestion.toLowerCase();
+        if (seen.has(normKey)) continue;
+        seen.add(normKey);
 
-      collected.push({
-        seedKeyword: cleanSeed,
-        querySent: item.query,
-        modifier: item.modifier,
-        suggestion,
-        rank: i + 1,
-        source: params.source,
-        country: params.country.toUpperCase(),
-        language: params.language,
-        scrapedAt: nowIso,
-      });
+        collected.push({
+          seedKeyword: cleanSeed,
+          querySent: item.query,
+          modifier: item.modifier,
+          suggestion,
+          rank: i + 1,
+          source: params.source,
+          country: params.country.toUpperCase(),
+          language: params.language,
+          scrapedAt: nowIso,
+        });
+      }
     }
+  }
+
+  if (queries.length > 0 && succeededModifiers === 0 && lastError) {
+    throw lastError;
   }
 
   return collected;

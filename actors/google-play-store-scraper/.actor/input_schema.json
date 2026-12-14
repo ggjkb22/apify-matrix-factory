@@ -1,5 +1,7 @@
 {
+  "$schema": "https://apify.com/schemas/v1/input.ide.json",
   "title": "Google Play Store & Reviews Scraper Input",
+  "description": "Provide Android package IDs/URLs or Play Store ASO keywords, locale, star rating range, and pain-point review filters. Pre-filled to run immediately.",
   "type": "object",
   "schemaVersion": 1,
   "properties": {
@@ -8,13 +10,21 @@
       "type": "array",
       "description": "Google Play app URLs or Android package IDs (e.g., com.instagram.android). Pre-filled so clicking Start works immediately.",
       "editor": "stringList",
-      "prefill": ["https://play.google.com/store/apps/details?id=com.instagram.android"]
+      "prefill": [
+        "https://play.google.com/store/apps/details?id=com.instagram.android"
+      ],
+      "items": {
+        "type": "string"
+      }
     },
     "searchTerms": {
       "title": "ASO Search Keywords (Optional)",
       "type": "array",
       "description": "Optional Play Store search queries (e.g., 'ai note taker', 'habit tracker') to extract top ranking Android apps.",
-      "editor": "stringList"
+      "editor": "stringList",
+      "items": {
+        "type": "string"
+      }
     },
     "country": {
       "title": "Country Code",
@@ -31,7 +41,9 @@
       "description": "Language code for app descriptions and reviews (en, es, de, fr, ja, pt, zh...).",
       "editor": "textfield",
       "default": "en",
-      "prefill": "en"
+      "prefill": "en",
+      "minLength": 2,
+      "maxLength": 10
     },
     "includeReviews": {
       "title": "Extract Customer Reviews",
@@ -60,8 +72,12 @@
       "title": "Review Sort Order",
       "type": "string",
       "description": "Sort customer reviews by newest or most relevant.",
-      "enum": ["newest", "relevant"],
-      "default": "newest"
+      "enum": [
+        "newest",
+        "relevant"
+      ],
+      "default": "newest",
+      "editor": "select"
     },
     "minRating": {
       "title": "Min Star Rating Filter (Optional)",
@@ -87,7 +103,7 @@
       "title": "Max Total Charge (USD Cap)",
       "type": "number",
       "description": "Optional hard spend ceiling in USD. Execution stops cleanly when limit is reached.",
-      "minimum": 0.01,
+      "minimum": 0.0001,
       "sectionCaption": "Cost Control & Proxy Settings"
     },
     "proxyConfiguration": {

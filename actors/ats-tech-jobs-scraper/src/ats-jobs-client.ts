@@ -1,4 +1,4 @@
-import type { HttpEngine } from '@factory/actor-core';
+import { isAbortError, type HttpEngine } from '@factory/actor-core';
 
 export type AtsProvider = 'greenhouse' | 'lever' | 'ashby';
 
@@ -20,6 +20,7 @@ export interface AtsJobRecord {
 }
 
 const SLUG_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
+const secondaryLocationsByJob = new WeakMap<AtsJobRecord, string[]>();
 
 function isSafeAtsSlug(slug: string): boolean {
   return SLUG_RE.test(slug) && !slug.includes('..');
@@ -155,13 +156,26 @@ export function normalizeGreenhouseJobs(
     let compensationSummary: string | null = null;
     if (Array.isArray(j?.pay_input_ranges) && j.pay_input_ranges.length > 0) {
       const range = j.pay_input_ranges[0];
-      const minCents = Number(range?.min_cents);
-      const maxCents = Number(range?.max_cents);
-      const cur = typeof range?.currency_type === 'string' ? range.currency_type.trim() : 'USD';
-      if (Number.isFinite(minCents) && Number.isFinite(maxCents) && (minCents > 0 || maxCents > 0)) {
+      const hasMin = range?.min_cents !== null && range?.min_cents !== undefined && range?.min_cents !== '';
+      const hasMax = range?.max_cents !== null && range?.max_cents !== undefined && range?.max_cents !== '';
+      const minCents = hasMin ? Number(range.min_cents) : NaN;
+      const maxCents = hasMax ? Number(range.max_cents) : NaN;
+      const validMin = Number.isFinite(minCents) && minCents > 0;
+      const validMax = Number.isFinite(maxCents) && maxCents > 0;
+      const cur =
+        typeof range?.currency_type === 'string' && range.currency_type.trim()
+          ? range.currency_type.trim()
+          : 'USD';
+      if (validMin && validMax) {
         const minAmt = Math.round(minCents / 100).toLocaleString('en-US');
         const maxAmt = Math.round(maxCents / 100).toLocaleString('en-US');
         compensationSummary = cur === 'USD' ? `$${minAmt} - $${maxAmt} USD` : `${cur} ${minAmt} - ${maxAmt}`;
+      } else if (validMin) {
+        const minAmt = Math.round(minCents / 100).toLocaleString('en-US');
+        compensationSummary = cur === 'USD' ? `$${minAmt}+ USD` : `${cur} ${minAmt}+`;
+      } else if (validMax) {
+        const maxAmt = Math.round(maxCents / 100).toLocaleString('en-US');
+        compensationSummary = cur === 'USD' ? `Up to $${maxAmt} USD` : `Up to ${cur} ${maxAmt}`;
       }
     }
 
@@ -180,7 +194,7 @@ export function normalizeGreenhouseJobs(
       employmentType,
       compensationSummary,
       applyUrl,
-      updatedAt: typeof j?.updated_at === 'string' ? j.updated_at : null,
+      updatedAt: typeof j?.updated_at === 'string' && j.updated_at.trim() ? j.updated_at.trim() : null,
       scrapedAt: nowIso,
     });
   }
@@ -193,13 +207,13 @@ export function normalizeLeverJobs(payload: unknown, companySlug: string): AtsJo
   const out: AtsJobRecord[] = [];
 
   for (const j of payload as Array<Record<string, any>>) {
-    const jobId = typeof j?.id === 'string' ? j.id : '';
+    const jobId = typeof j?.id === 'string' ? j.id.trim() : j?.id != null ? String(j.id).trim() : '';
     const title = typeof j?.text === 'string' ? j.text.trim() : '';
     const applyUrl =
       typeof j?.hostedUrl === 'string'
-        ? j.hostedUrl
+        ? j.hostedUrl.trim()
         : typeof j?.applyUrl === 'string'
-          ? j.applyUrl
+          ? j.applyUrl.trim()
           : '';
     if (!jobId || !title || !/^https?:\/\//i.test(applyUrl)) continue;
 
@@ -270,18 +284,21 @@ export function normalizeAshbyJobs(payload: unknown, companySlug: string): AtsJo
     const title = typeof j?.title === 'string' ? j.title.trim() : '';
     const applyUrl =
       typeof j?.jobUrl === 'string'
-        ? j.jobUrl
+        ? j.jobUrl.trim()
         : typeof j?.applyUrl === 'string'
-          ? j.applyUrl
+          ? j.applyUrl.trim()
           : '';
     const idFromUrl = applyUrl.match(/\/([\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12})(?:[/?#]|$)/i)?.[1];
     const jobId = typeof j?.id === 'string' && j.id.trim() ? j.id.trim() : idFromUrl;
     if (!jobId || !title || !/^https?:\/\//i.test(applyUrl)) continue;
 
     const location = (typeof j?.location === 'string' ? j.location.trim() : '') || 'Unspecified';
-    const secondaryRemote =
-      Array.isArray(j?.secondaryLocations) &&
-      j.secondaryLocations.some((s: any) => /\bremote\b/i.test(String(s?.location ?? '')));
+    const secondaryLocs = Array.isArray(j?.secondaryLocations)
+      ? j.secondaryLocations
+          .map((s: any) => String(s?.location ?? '').trim())
+          .filter(Boolean)
+      : [];
+    const secondaryRemote = secondaryLocs.some((locStr: string) => /\bremote\b/i.test(locStr));
     const department = (typeof j?.department === 'string' ? j.department.trim() : '') || 'General';
     const teamRaw = typeof j?.team === 'string' ? j.team.trim() : '';
     const team = teamRaw || null;
@@ -301,7 +318,7 @@ export function normalizeAshbyJobs(payload: unknown, companySlug: string): AtsJo
           : '';
     const compText = compRaw || null;
 
-    out.push({
+    const record: AtsJobRecord = {
       atsProvider: 'ashby',
       companySlug,
       jobId,
@@ -313,9 +330,13 @@ export function normalizeAshbyJobs(payload: unknown, companySlug: string): AtsJo
       employmentType,
       compensationSummary: compText,
       applyUrl,
-      updatedAt: typeof j?.publishedAt === 'string' ? j.publishedAt : null,
+      updatedAt: typeof j?.publishedAt === 'string' && j.publishedAt.trim() ? j.publishedAt.trim() : null,
       scrapedAt: nowIso,
-    });
+    };
+    if (secondaryLocs.length > 0) {
+      secondaryLocationsByJob.set(record, secondaryLocs);
+    }
+    out.push(record);
   }
   return out;
 }
@@ -430,16 +451,25 @@ export async function scrapeAtsCompanyJobs(
     jobs = res.jobs;
   } else {
     let anyBoardFound = false;
+    const probeErrors: string[] = [];
     for (const provider of ['greenhouse', 'ashby', 'lever'] as AtsProvider[]) {
-      const res = await fetchSingleProviderBoard(http, provider, parsed.slug);
-      if (res.ok) {
-        anyBoardFound = true;
-        jobs = res.jobs;
-        if (jobs.length > 0) break;
+      try {
+        const res = await fetchSingleProviderBoard(http, provider, parsed.slug);
+        if (res.ok) {
+          anyBoardFound = true;
+          jobs = res.jobs;
+          if (jobs.length > 0) break;
+        } else if (res.statusCode !== 404) {
+          probeErrors.push(`${provider}: HTTP ${res.statusCode}`);
+        }
+      } catch (err) {
+        if (isAbortError(err)) throw err;
+        probeErrors.push(`${provider}: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
     if (!anyBoardFound) {
-      throw new Error(`No public Greenhouse, Ashby, or Lever job board found for "${parsed.slug}"`);
+      const detail = probeErrors.length > 0 ? ` (upstream errors: ${probeErrors.join('; ')})` : '';
+      throw new Error(`No public Greenhouse, Ashby, or Lever job board found for "${parsed.slug}"${detail}`);
     }
   }
 
@@ -456,7 +486,11 @@ export async function scrapeAtsCompanyJobs(
       const hay = `${j.title} ${j.department} ${j.team ?? ''}`.toLowerCase();
       if (!hay.includes(kw)) return false;
     }
-    if (loc && !j.location.toLowerCase().includes(loc)) return false;
+    if (loc) {
+      const secondary = secondaryLocationsByJob.get(j) ?? [];
+      const allLocs = [j.location, ...secondary];
+      if (!allLocs.some((l) => l.toLowerCase().includes(loc))) return false;
+    }
     return true;
   });
 

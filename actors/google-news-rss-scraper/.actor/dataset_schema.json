@@ -1,65 +1,81 @@
 {
+  "$schema": "https://apify.com/schemas/v1/dataset.ide.json",
   "actorSpecification": 1,
+  "title": "Google News Articles Dataset",
+  "description": "Real-time deduplicated Google News headlines, publishers, timestamps, summaries, and links.",
   "fields": {
     "type": "object",
     "properties": {
       "query": {
         "type": "string",
-        "title": "Query"
+        "title": "Query",
+        "description": "Input keyword or advertiser query that produced this record."
       },
       "headline": {
         "type": "string",
-        "title": "Headline"
+        "title": "Headline",
+        "description": "Clean article or ad headline with redundant publisher suffix removed."
       },
       "publisher": {
         "type": "string",
-        "title": "Publisher"
+        "title": "Publisher",
+        "description": "News outlet or publication name."
       },
       "publishedAt": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Published At"
+        "title": "Published At",
+        "description": "ISO-8601 UTC publication timestamp."
       },
       "country": {
         "type": "string",
-        "title": "Country"
+        "title": "Country",
+        "description": "Two-letter ISO country code of the queried storefront or edition."
       },
       "googleNewsUrl": {
         "type": "string",
-        "title": "Article Link"
+        "title": "Article Link",
+        "description": "Canonical Google News article redirect link."
       },
       "guid": {
         "type": "string",
-        "title": "Article GUID"
+        "title": "Article GUID",
+        "description": "Unique RSS GUID used for cross-query deduplication."
       },
       "title": {
         "type": "string",
-        "title": "Raw Title"
+        "title": "Raw Title",
+        "description": "Primary headline, title, or display heading of the extracted record."
       },
       "publisherUrl": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Publisher URL"
+        "title": "Publisher URL",
+        "description": "Homepage URL of the publishing news outlet."
       },
       "timeWindow": {
         "type": "string",
-        "title": "Time Window"
+        "title": "Time Window",
+        "description": "Recency filter applied to the query (ANY, 1h, 1d, 7d, or 30d)."
       },
       "language": {
         "type": "string",
-        "title": "Language"
+        "title": "Language",
+        "description": "BCP-47 or ISO language code of the queried edition or detected page."
       },
       "summary": {
         "type": "string",
-        "title": "Summary"
+        "title": "Summary",
+        "description": "Plain-text article snippet extracted from the RSS description."
       },
       "scrapedAt": {
         "type": "string",
-        "title": "Scraped At"
+        "title": "Scraped At",
+        "description": "ISO-8601 UTC timestamp when this record was scraped."
       }
     }
   },

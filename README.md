@@ -45,7 +45,9 @@ apify-matrix-factory/
 
 ## Quick Commands
 
-Use Node.js 20.19+ on the 20.x line or 22.12+ and run `npm ci` from the repository root. Build all Actors before running the bundle-integrity tests. In local Fake-IP mode, the HTTP engine sends public target hostnames to the HTTPS DNS resolver you explicitly configure.
+Use Node.js 20.19+ on the 20.x line or 22.12+ and run `npm ci` from the repository root. Build all Actors before running the bundle-integrity tests. In local Clash Fake-IP mode (`198.18.0.0/15`), `npm run test:live` and `npm run web` automatically detect Fake-IP DNS and configure `ACTOR_PUBLIC_DNS_RESOLVER_URL=https://dns.google/resolve`.
+
+- **Public MCP Server & n8n Templates**: `https://github.com/ggjkb22/web-data-mcp-n8n-templates` (Live on [Glama.ai](https://glama.ai/mcp/servers/ggjkb22/web-data-mcp-n8n-templates), rated `A`; submitted to [awesome-mcp-servers#22959](https://github.com/punkpeye/awesome-mcp-servers/pull/22959))
 
 ```bash
 # 1. Start local visual Matrix Workbench (http://127.0.0.1:3300)

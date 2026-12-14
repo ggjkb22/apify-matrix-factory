@@ -6,6 +6,15 @@ Search by **advertiser/company name** or **keyword**, filter by **country** and 
 
 ---
 
+## Why Use LinkedIn Ad Library Scraper & Key Use Cases
+
+- **B2B Competitor Ad Monitoring (Zero Cookies)**: Track active Sponsored Content, Video, Carousel, and Document ads by advertiser name or keyword without risking LinkedIn accounts.
+- **Messaging & Positioning Analysis**: Capture full ad copy, headlines, CTA labels, preview media, unwrapped landing URLs, and optional EU impression/payer disclosures.
+- **RevOps & GTM Competitive Briefs**: Schedule weekly snapshots of target B2B competitors into Notion, Airtable, or n8n pipelines.
+- **AI Marketing & Sales Research (Standby MCP)**: Let Claude or Cursor inspect a prospect's or competitor's live LinkedIn ad strategy on demand via `/mcp`.
+
+---
+
 ## 1. Input Configuration
 
 Click **Start** right away using the pre-filled advertiser (`"Shopify"`), or search any B2B brand or topic keyword:

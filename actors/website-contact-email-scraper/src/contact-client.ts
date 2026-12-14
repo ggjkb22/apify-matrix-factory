@@ -1,4 +1,4 @@
-import { isUnusableHtmlPage, type HttpEngine } from '@factory/actor-core';
+import { isAbortError, isUnusableHtmlPage, type HttpEngine } from '@factory/actor-core';
 
 export interface WebsiteContactRecord {
   [key: string]: unknown;
@@ -214,7 +214,14 @@ function decodeCloudflareEmail(hex: string): string {
   for (let i = 2; i < hex.length; i += 2) {
     out += String.fromCharCode(parseInt(hex.slice(i, i + 2), 16) ^ key);
   }
-  return out.trim().toLowerCase();
+  return (
+    out
+      .trim()
+      .replace(/^mailto:/i, '')
+      .split(/[?#]/)[0]
+      ?.trim()
+      .toLowerCase() ?? ''
+  );
 }
 
 export function extractEmailsFromHtml(html: string): string[] {
@@ -229,13 +236,13 @@ export function extractEmailsFromHtml(html: string): string[] {
     }
   }
 
-  // 1b. Cloudflare Email Protection obfuscated hex attributes/links
-  for (const m of html.matchAll(/(?:data-cfemail=["']|\/cdn-cgi\/l\/email-protection#)([0-9a-fA-F]{6,256})/gi)) {
+  // 1b. Cloudflare Email Protection obfuscated hex attributes/links (quoted or unquoted)
+  for (const m of html.matchAll(/(?:data-cfemail=["']?|\/cdn-cgi\/l\/email-protection#)([0-9a-fA-F]{6,256})/gi)) {
     const decoded = decodeCloudflareEmail(m[1] ?? '');
     if (isValidBusinessEmail(decoded)) found.add(decoded);
   }
 
-  // 2. Visible text & inline ld+json (strip comments, executable <script>, & <style> noise first)
+  // 2. Visible text & inline ld+json (strip comments, executable <script>, <style>, JSON escape sequences & tags first)
   const cleaned = html
     .replace(/<!--[\s\S]*?-->/g, ' ')
     .replace(/<script\b(?![^>]*application\/ld\+json)[^>]*>[\s\S]*?<\/script>/gi, ' ')
@@ -243,6 +250,9 @@ export function extractEmailsFromHtml(html: string): string[] {
     .replace(/\\u0040|&#0*64;|&#x0*40;/gi, '@')
     .replace(/&#0*46;|&#x0*2e;/gi, '.')
     .replace(/\\u00[0-9a-f]{2}/gi, ' ')
+    .replace(/\\[nrtbf"\\/]/g, ' ')
+    .replace(/&nbsp;|&#0*160;|&#x0*a0;/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
     .replace(/\s*(?:\[at\]|\(at\))\s*/gi, '@')
     .replace(/\s*(?:\[dot\]|\(dot\))\s*/gi, '.');
 
@@ -287,13 +297,47 @@ function rankEmail(email: string, siteDomain?: string): number {
 
 export function extractPhonesFromHtml(html: string): string[] {
   const found = new Set<string>();
-  for (const m of html.matchAll(/href=["']tel:([^"'<>]+)["']/gi)) {
-    const cleaned = decodeContactLink(m[1] ?? '').replace(/[^\d+().\-\s]/g, '').trim();
+  const addPhone = (raw: string) => {
+    const cleaned = decodeContactLink(raw).replace(/[^\d+().\-\s]/g, '').trim();
     const digits = cleaned.replace(/\D/g, '');
     if (digits.length >= 7 && digits.length <= 15) {
       found.add(cleaned);
     }
+  };
+
+  for (const m of html.matchAll(/href=(?:["']tel:([^"'<>]+)["']|tel:([^\s"'<>]+))/gi)) {
+    addPhone(m[1] ?? m[2] ?? '');
   }
+
+  // Also extract structured JSON-LD telephone fields (Organization / LocalBusiness / ContactPoint)
+  const collectJsonLdPhones = (node: unknown, depth = 0) => {
+    if (!node || typeof node !== 'object' || depth > 5) return;
+    if (Array.isArray(node)) {
+      for (const item of node) collectJsonLdPhones(item, depth + 1);
+      return;
+    }
+    const rec = node as Record<string, unknown>;
+    const tel = rec.telephone;
+    if (typeof tel === 'string') {
+      addPhone(tel);
+    } else if (Array.isArray(tel)) {
+      for (const t of tel) {
+        if (typeof t === 'string') addPhone(t);
+      }
+    }
+    if (rec.contactPoint) collectJsonLdPhones(rec.contactPoint, depth + 1);
+    if (rec['@graph']) collectJsonLdPhones(rec['@graph'], depth + 1);
+  };
+  for (const m of html.matchAll(/<script\b[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)) {
+    const raw = (m[1] ?? '').trim();
+    if (!raw || raw.length > 200_000) continue;
+    try {
+      collectJsonLdPhones(JSON.parse(raw));
+    } catch {
+      // Ignore invalid JSON-LD blocks
+    }
+  }
+
   return Array.from(found).slice(0, 10);
 }
 
@@ -531,7 +575,8 @@ export async function extractContactsForDomain(
         ) {
           processPage(subRes.url || subUrl, subRes.text, subRes.headers);
         }
-      } catch {
+      } catch (err) {
+        if (isAbortError(err)) throw err;
         // Non-fatal subpage timeout
       }
     }

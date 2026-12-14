@@ -58,7 +58,7 @@ const BROWSER_PROFILES: Array<{
 ];
 
 const RETRIABLE_STATUS_CODES = new Set([408, 425, 429, 500, 502, 503, 504]);
-const BLOCK_ESCALATION_CODES = new Set([403, 429]);
+const BLOCK_ESCALATION_CODES = new Set([403, 429, 999]);
 
 class AsyncSemaphore {
   private active = 0;
@@ -189,6 +189,7 @@ export class HttpEngine {
   private readonly defaultProxyTier: ProxyTier;
   private readonly escalateToDatacenterOnBlock: boolean;
   private readonly proxyConfigInput?: ProxyConfigurationInput;
+  private readonly customProxyUrls: string[];
   private readonly customDatacenterResolver?: () => Promise<string | undefined>;
   private readonly semaphore: AsyncSemaphore;
 
@@ -218,13 +219,15 @@ export class HttpEngine {
     this.rejectMediaStreams = options.rejectMediaStreams ?? true;
     this.escalateToDatacenterOnBlock = options.escalateToDatacenterOnBlock ?? true;
     this.proxyConfigInput = options.proxyConfiguration;
+    this.customProxyUrls =
+      options.proxyConfiguration?.proxyUrls?.map((u) => u.trim()).filter(Boolean) ?? [];
     this.customDatacenterResolver = options.datacenterProxyUrlResolver;
     this.semaphore = new AsyncSemaphore(this.maxConcurrency);
 
     if (options.defaultProxyTier) {
       this.defaultProxyTier = options.defaultProxyTier;
     } else if (
-      options.proxyConfiguration?.proxyUrls?.length ||
+      this.customProxyUrls.length > 0 ||
       options.proxyConfiguration?.apifyProxyGroups?.some((g) => /residential/i.test(g))
     ) {
       crawleeLog.warning(
@@ -284,9 +287,9 @@ export class HttpEngine {
       return getEnvProxyUrl(targetUrl);
     }
 
-    if (tier === 'custom' && this.proxyConfigInput?.proxyUrls?.length) {
-      const idx = (Math.max(1, this.totalRequests) - 1) % this.proxyConfigInput.proxyUrls.length;
-      return this.proxyConfigInput.proxyUrls[idx];
+    if (tier === 'custom' && this.customProxyUrls.length > 0) {
+      const idx = (Math.max(1, this.totalRequests) - 1) % this.customProxyUrls.length;
+      return this.customProxyUrls[idx];
     }
 
     if (this.customDatacenterResolver) {
@@ -302,16 +305,21 @@ export class HttpEngine {
           ? configuredGroups
           : configuredGroups?.filter((group) => !/residential/i.test(group));
       const groups = selectedGroups && selectedGroups.length > 0 ? selectedGroups : undefined;
-      const cacheKey = groups ? groups.join(',') : '__AUTO__';
+      const countryCode = this.proxyConfigInput?.apifyProxyCountry?.trim().toUpperCase() || undefined;
+      const cacheKey = `${groups ? groups.join(',') : '__AUTO__'}::${countryCode ?? '__ANY__'}`;
 
       let pending = this.apifyProxyCache.get(cacheKey);
       if (!pending) {
         pending = (async () => {
           try {
             // Default to Apify's universal AUTO datacenter pool (available on all plans including Free)
-            const cfg = groups
-              ? await Actor.createProxyConfiguration({ groups })
-              : await Actor.createProxyConfiguration();
+            const proxyOpts: { groups?: string[]; countryCode?: string } = {};
+            if (groups) proxyOpts.groups = groups;
+            if (countryCode) proxyOpts.countryCode = countryCode;
+            const cfg =
+              Object.keys(proxyOpts).length > 0
+                ? await Actor.createProxyConfiguration(proxyOpts)
+                : await Actor.createProxyConfiguration();
             return cfg ?? null;
           } catch (err) {
             crawleeLog.warning(

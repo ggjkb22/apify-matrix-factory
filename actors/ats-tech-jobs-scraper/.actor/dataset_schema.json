@@ -1,68 +1,84 @@
 {
+  "$schema": "https://apify.com/schemas/v1/dataset.ide.json",
   "actorSpecification": 1,
+  "title": "ATS Tech Job Postings Dataset",
+  "description": "Structured live tech job openings extracted from Greenhouse, Lever, and Ashby career boards.",
   "fields": {
     "type": "object",
     "properties": {
       "atsProvider": {
         "type": "string",
-        "title": "ATS"
+        "title": "ATS",
+        "description": "Source ATS platform hosting the job board (greenhouse, lever, or ashby)."
       },
       "companySlug": {
         "type": "string",
-        "title": "Company"
+        "title": "Company",
+        "description": "Normalized company board slug on the ATS provider."
       },
       "title": {
         "type": "string",
-        "title": "Job Title"
+        "title": "Job Title",
+        "description": "Primary headline, title, or display heading of the extracted record."
       },
       "department": {
         "type": "string",
-        "title": "Department"
+        "title": "Department",
+        "description": "Primary hiring department or business unit."
       },
       "location": {
         "type": "string",
-        "title": "Location"
+        "title": "Location",
+        "description": "Primary job location or office string."
       },
       "isRemote": {
         "type": "boolean",
-        "title": "Remote"
+        "title": "Remote",
+        "description": "Boolean flag indicating whether the role supports remote work."
       },
       "employmentType": {
         "type": "string",
-        "title": "Type"
+        "title": "Type",
+        "description": "Employment commitment type (e.g., Full-time, Contract, Intern)."
       },
       "updatedAt": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Posted / Updated"
+        "title": "Posted / Updated",
+        "description": "ISO-8601 timestamp (or upstream date string) when the record was last updated or posted."
       },
       "applyUrl": {
         "type": "string",
-        "title": "Apply Link"
+        "title": "Apply Link",
+        "description": "Direct URL to view full details and apply for the job posting."
       },
       "jobId": {
         "type": "string",
-        "title": "Job ID"
+        "title": "Job ID",
+        "description": "Unique upstream job requisition identifier."
       },
       "team": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Team"
+        "title": "Team",
+        "description": "Sub-team or functional group within the department, if provided."
       },
       "compensationSummary": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Compensation"
+        "title": "Compensation",
+        "description": "Parsed salary range or compensation summary when published by the employer."
       },
       "scrapedAt": {
         "type": "string",
-        "title": "Scraped At"
+        "title": "Scraped At",
+        "description": "ISO-8601 UTC timestamp when this record was scraped."
       }
     }
   },

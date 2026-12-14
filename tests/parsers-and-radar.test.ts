@@ -705,4 +705,28 @@ describe('v1.1.0 Flagship Upgrades & Batch 3 Commercial Matrix Parsers', () => {
     const sm = parseSitemapXmlUrls('<urlset><url><loc>https://docs.example.com/a</loc></url><url><loc>https://docs.example.com/img.png</loc></url></urlset>');
     expect(sm).toEqual(['https://docs.example.com/a']);
   });
+
+  it('normalizes 0-review Market Radar ratings to null and ignores generic scraper noise tokens', () => {
+    const items = [
+      {
+        id: 'a1',
+        username: 'indie1',
+        name: 'tiktok-trends',
+        title: 'TikTok Trends Monitor',
+        stats: { totalUsers30Days: 400, totalUsers: 500, actorReviewCount: 0, actorReviewRating: 0 },
+        currentPricingInfo: { pricingModel: 'PAY_PER_EVENT' },
+      },
+      {
+        id: 'a2',
+        username: 'indie2',
+        name: 'generic-api-scraper',
+        title: 'Generic Web Scraper API',
+        stats: { totalUsers30Days: 2000, totalUsers: 2500, actorReviewCount: 10, actorReviewRating: 4.6 },
+        currentPricingInfo: { pricingModel: 'PAY_PER_EVENT' },
+      },
+    ];
+    const niche = analyzeNicheDemand('tiktok scraper api', items, 2);
+    expect(niche.topActors.map((a) => a.fullName)).toEqual(['indie1/tiktok-trends']);
+    expect(niche.topActors[0]?.rating).toBeNull();
+  });
 });

@@ -312,6 +312,15 @@ function uniqueActors(items: StoreActorItem[]): StoreActorItem[] {
   });
 }
 
+function normalizeStoreRating(stats?: StoreActorStats): number | null {
+  const reviewCount = stats?.actorReviewCount ?? 0;
+  const raw = stats?.actorReviewRating;
+  if (reviewCount <= 0 || typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) {
+    return null;
+  }
+  return Math.round(raw * 100) / 100;
+}
+
 export function filterBreakoutActors(
   items: StoreActorItem[],
   options: { minUsers30Days?: number; minFreshness?: number } = {},
@@ -343,10 +352,7 @@ export function filterBreakoutActors(
     // Unique active users over overlapping windows; this ratio measures concentration, not growth.
     const weeklyVelocityRatio = users30d > 0 ? (users7d * (30 / 7)) / users30d : 0;
     const fullName = `${item.username}/${item.name}`;
-    const ratingVal =
-      typeof item.stats?.actorReviewRating === 'number'
-        ? Math.round(item.stats.actorReviewRating * 100) / 100
-        : null;
+    const ratingVal = normalizeStoreRating(item.stats);
     const reviewCount = item.stats?.actorReviewCount ?? 0;
     const { zhSummary, difficultyTag } = summarizeActorInChinese(fullName, item.title);
 
@@ -412,11 +418,24 @@ export function analyzeNicheDemand(
   totalMatchingActors: number,
 ): NicheAnalysisResult {
   const TLD_STOPWORDS = new Set(['com', 'org', 'net', 'io', 'co', 'dev', 'www', 'http', 'https']);
+  const GENERIC_NOISE_STOPWORDS = new Set([
+    'scraper',
+    'scrapers',
+    'extractor',
+    'crawler',
+    'actor',
+    'actors',
+    'apify',
+    'api',
+    'tool',
+  ]);
   const SINGLE_CHAR_ALLOW = new Set(['x']);
-  const tokens = [...new Set(keyword
+  const rawTokens = [...new Set(keyword
     .toLowerCase()
     .split(/[^a-z0-9]+/)
     .filter((t) => (t.length >= 2 && !TLD_STOPWORDS.has(t)) || SINGLE_CHAR_ALLOW.has(t)))];
+  const meaningfulTokens = rawTokens.filter((t) => !GENERIC_NOISE_STOPWORDS.has(t));
+  const tokens = meaningfulTokens.length > 0 ? meaningfulTokens : rawTokens;
 
   // Filter out unrelated Apify Store fuzzy OR-fallback noise when searching multi-token phrases
   const relevantItems =
@@ -469,10 +488,7 @@ export function analyzeNicheDemand(
         users30d,
         users7d: item.stats?.totalUsers7Days ?? 0,
         freshnessPct: totalUsers > 0 ? Math.min(100, Math.round((users30d / totalUsers) * 1000) / 10) : 0,
-        rating:
-          typeof item.stats?.actorReviewRating === 'number'
-            ? Math.round(item.stats.actorReviewRating * 100) / 100
-            : null,
+        rating: normalizeStoreRating(item.stats),
         pricingModel: item.currentPricingInfo?.pricingModel ?? 'FREE',
         pricingSummary: formatPricingSummary(item.currentPricingInfo),
         zhPricingSummary: formatPricingSummaryZh(item.currentPricingInfo),
@@ -564,10 +580,7 @@ export function analyzeCreatorPortfolio(
         users7d: item.stats?.totalUsers7Days ?? 0,
         totalRuns: item.stats?.totalRuns ?? 0,
         freshnessPct: uTotal > 0 ? Math.min(100, Math.round((u30 / uTotal) * 1000) / 10) : 0,
-        rating:
-          typeof item.stats?.actorReviewRating === 'number'
-            ? Math.round(item.stats.actorReviewRating * 100) / 100
-            : null,
+        rating: normalizeStoreRating(item.stats),
         pricingSummary: formatPricingSummary(item.currentPricingInfo),
         zhPricingSummary: formatPricingSummaryZh(item.currentPricingInfo),
       };

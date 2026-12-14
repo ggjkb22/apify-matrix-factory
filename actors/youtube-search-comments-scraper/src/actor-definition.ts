@@ -1,5 +1,13 @@
 import { z } from 'zod';
-import { defineMcpTool, withTargetDefaults, type DualModeActorDefinition, type McpToolResult } from '@factory/actor-core';
+import {
+  cleanStringList,
+  defineMcpTool,
+  isAbortError,
+  ProxyConfigurationSchema,
+  withTargetDefaults,
+  type DualModeActorDefinition,
+  type McpToolResult,
+} from '@factory/actor-core';
 import {
   extractVideoId,
   extractVideoIdFromUrl,
@@ -10,26 +18,14 @@ import {
 } from './youtube-search-client.js';
 
 const inputFields = z.object({
-  searchQueries: z
-    .array(z.string().min(1))
-    .default([])
-    .describe('YouTube search keywords'),
-  videoUrls: z
-    .array(z.string().min(1))
-    .default([])
-    .describe('YouTube video URLs or 11-char IDs to extract comments from'),
+  searchQueries: cleanStringList(0).describe('YouTube search keywords'),
+  videoUrls: cleanStringList(0).describe('YouTube video URLs or 11-char IDs to extract comments from'),
   maxVideosPerQuery: z.number().int().min(1).max(200).default(10),
   maxCommentsPerVideo: z.number().int().min(1).max(500).default(15),
   country: z.string().trim().regex(/^[a-zA-Z]{2}$/, 'Must be a 2-letter ISO country code').default('US'),
   language: z.string().trim().min(2).max(10).default('en'),
   maxTotalChargeUsd: z.number().positive().optional(),
-  proxyConfiguration: z
-    .object({
-      useApifyProxy: z.boolean().optional(),
-      apifyProxyGroups: z.array(z.string()).optional(),
-      proxyUrls: z.array(z.string()).optional(),
-    })
-    .optional(),
+  proxyConfiguration: ProxyConfigurationSchema,
 });
 
 export const YoutubeSearchCommentsInputSchema = z.preprocess(
@@ -79,6 +75,10 @@ export const youtubeSearchCommentsActorDefinition: DualModeActorDefinition<
   runBatch: async ({ input, http, billing, log, isAborting }) => {
     let videosEmitted = 0;
     let commentsEmitted = 0;
+    let attemptedTargets = 0;
+    let succeededTargets = 0;
+    let failedTargets = 0;
+    let lastError: unknown;
     const seenQueryKeys = new Set<string>();
     const uniqueQueries: string[] = [];
     for (const rawQ of input.searchQueries) {
@@ -92,37 +92,48 @@ export const youtubeSearchCommentsActorDefinition: DualModeActorDefinition<
     const seenCommentVideos = new Set<string>();
 
     for (const q of uniqueQueries) {
-      if (isAborting() || billing.isBudgetExhausted()) break;
+      if (isAborting() || billing.estimateMaxAffordableItems('video-scraped') <= 0) break;
       const effectiveMaxVideos = Math.min(
         input.maxVideosPerQuery,
         billing.estimateMaxAffordableItems('video-scraped'),
       );
       if (effectiveMaxVideos <= 0) break;
+      attemptedTargets += 1;
 
-      const videos = await searchYoutubeVideos(http, {
-        query: q,
-        maxVideos: effectiveMaxVideos,
-        country: input.country,
-        language: input.language,
-        excludeVideoIds: seenSearchVideos,
-        shouldStop: () => isAborting() || billing.isBudgetExhausted(),
-      });
-      let queryPushed = 0;
-      for (const v of videos) {
-        if (isAborting() || billing.isBudgetExhausted()) break;
-        if (seenSearchVideos.has(v.videoId)) continue;
-        const { pushed } = await billing.chargeAndPush(v, { eventName: 'video-scraped' });
-        if (pushed) {
-          seenSearchVideos.add(v.videoId);
-          queryPushed += 1;
-          videosEmitted += 1;
+      try {
+        const videos = await searchYoutubeVideos(http, {
+          query: q,
+          maxVideos: effectiveMaxVideos,
+          country: input.country,
+          language: input.language,
+          excludeVideoIds: seenSearchVideos,
+          shouldStop: () => isAborting() || billing.estimateMaxAffordableItems('video-scraped') <= 0,
+        });
+        let queryPushed = 0;
+        for (const v of videos) {
+          if (isAborting() || billing.estimateMaxAffordableItems('video-scraped') <= 0) break;
+          if (seenSearchVideos.has(v.videoId)) continue;
+          const { pushed } = await billing.chargeAndPush(v, { eventName: 'video-scraped' });
+          if (pushed) {
+            seenSearchVideos.add(v.videoId);
+            queryPushed += 1;
+            videosEmitted += 1;
+          }
         }
+        succeededTargets += 1;
+        log.info(`[YouTubeSearch] Query "${q}" -> pushed ${queryPushed} unique videos.`);
+      } catch (err) {
+        if (isAbortError(err)) throw err;
+        failedTargets += 1;
+        lastError = err;
+        log.warning(
+          `[YouTubeSearch] Query "${q}" failed: ${err instanceof Error ? err.message : String(err)} — continuing ($0.00 charged).`,
+        );
       }
-      log.info(`[YouTubeSearch] Query "${q}" -> pushed ${queryPushed} unique videos.`);
     }
 
     for (const rawUrl of input.videoUrls) {
-      if (isAborting() || billing.isBudgetExhausted()) break;
+      if (isAborting() || billing.estimateMaxAffordableItems('comment-scraped') <= 0) break;
       const vid = extractVideoId(rawUrl);
       if (!vid) {
         log.warning(`[YouTubeComments] Invalid video URL/ID "${rawUrl}" — skipped ($0.00).`);
@@ -136,27 +147,42 @@ export const youtubeSearchCommentsActorDefinition: DualModeActorDefinition<
         billing.estimateMaxAffordableItems('comment-scraped'),
       );
       if (effectiveMaxComments <= 0) break;
+      attemptedTargets += 1;
 
-      const comments = await fetchYoutubeVideoComments(http, {
-        videoId: vid,
-        maxComments: effectiveMaxComments,
-        country: input.country,
-        language: input.language,
-        shouldStop: () => isAborting() || billing.isBudgetExhausted(),
-      });
-      let videoCommentsPushed = 0;
-      for (const c of comments) {
-        if (isAborting() || billing.isBudgetExhausted()) break;
-        const { pushed } = await billing.chargeAndPush(c, { eventName: 'comment-scraped' });
-        if (pushed) {
-          videoCommentsPushed += 1;
-          commentsEmitted += 1;
+      try {
+        const comments = await fetchYoutubeVideoComments(http, {
+          videoId: vid,
+          maxComments: effectiveMaxComments,
+          country: input.country,
+          language: input.language,
+          shouldStop: () => isAborting() || billing.estimateMaxAffordableItems('comment-scraped') <= 0,
+        });
+        let videoCommentsPushed = 0;
+        for (const c of comments) {
+          if (isAborting() || billing.estimateMaxAffordableItems('comment-scraped') <= 0) break;
+          const { pushed } = await billing.chargeAndPush(c, { eventName: 'comment-scraped' });
+          if (pushed) {
+            videoCommentsPushed += 1;
+            commentsEmitted += 1;
+          }
         }
+        succeededTargets += 1;
+        log.info(`[YouTubeComments] Video ${vid} -> pushed ${videoCommentsPushed} comments.`);
+      } catch (err) {
+        if (isAbortError(err)) throw err;
+        failedTargets += 1;
+        lastError = err;
+        log.warning(
+          `[YouTubeComments] Video ${vid} failed: ${err instanceof Error ? err.message : String(err)} — continuing ($0.00 charged).`,
+        );
       }
-      log.info(`[YouTubeComments] Video ${vid} -> pushed ${videoCommentsPushed} comments.`);
     }
 
-    return { videosEmitted, commentsEmitted };
+    if (attemptedTargets > 0 && succeededTargets === 0 && videosEmitted === 0 && commentsEmitted === 0 && lastError) {
+      throw lastError;
+    }
+
+    return { videosEmitted, commentsEmitted, failedTargets };
   },
   mcpTools: [
     defineMcpTool({
@@ -178,7 +204,7 @@ export const youtubeSearchCommentsActorDefinition: DualModeActorDefinition<
         country: z.string().trim().regex(/^[a-zA-Z]{2}$/, 'Must be a 2-letter ISO country code').default('US'),
         language: z.string().trim().min(2).max(10).default('en'),
       },
-      handler: async ({ args, http, billing }): Promise<McpToolResult<YoutubeSearchVideoRecord | YoutubeCommentRecord>> => {
+      handler: async ({ args, http, billing, isAborting }): Promise<McpToolResult<YoutubeSearchVideoRecord | YoutubeCommentRecord>> => {
         const raw = args.queryOrVideoUrl.trim();
         const urlVid = extractVideoIdFromUrl(raw);
         const bareVid = /^[A-Za-z0-9_-]{11}$/.test(raw) ? raw : null;
@@ -210,7 +236,7 @@ export const youtubeSearchCommentsActorDefinition: DualModeActorDefinition<
                   maxComments: effectiveMaxComments,
                   country: args.country,
                   language: args.language,
-                  shouldStop: () => billing.isBudgetExhausted(),
+                  shouldStop: () => Boolean(isAborting?.()) || billing.estimateMaxAffordableItems('comment-scraped') <= 0,
                 })
               : [];
           if (comments.length > 0 || args.mode === 'comments' || Boolean(urlVid) || effectiveMaxComments <= 0) {
@@ -232,7 +258,7 @@ export const youtubeSearchCommentsActorDefinition: DualModeActorDefinition<
                 maxVideos: effectiveMaxVideos,
                 country: args.country,
                 language: args.language,
-                shouldStop: () => billing.isBudgetExhausted(),
+                shouldStop: () => Boolean(isAborting?.()) || billing.estimateMaxAffordableItems('video-scraped') <= 0,
               })
             : [];
         return {

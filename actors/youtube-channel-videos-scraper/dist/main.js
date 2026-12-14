@@ -35,7 +35,7 @@ function runBaselineSanityCheck(item, requiredFields) {
     return { valid: false, reason: "Payload object has zero keys" };
   }
   const statusCandidate = record.statusCode ?? record.httpStatus ?? record.status;
-  if (typeof statusCandidate === "number" && statusCandidate >= 400 && statusCandidate <= 599) {
+  if (typeof statusCandidate === "number" && (statusCandidate >= 400 && statusCandidate <= 599 || statusCandidate === 999)) {
     return { valid: false, reason: `Upstream returned error HTTP status ${statusCandidate}` };
   }
   if (record.isBlocked === true || record.isError === true) {
@@ -254,6 +254,85 @@ var BillingGuard = class {
       }
     }
     return cap;
+  }
+  /**
+   * Estimates how many times a multi-event bundle can be charged within the remaining budget,
+   * optionally after reserving one-time events (such as channel or app metadata lookups).
+   */
+  estimateMaxAffordableBundle(bundleEvents, options) {
+    const entries = Object.entries(bundleEvents).filter(([, count]) => Number.isFinite(count) && count > 0);
+    if (entries.length === 0) return 0;
+    const datasetItemsPerBundle = options?.datasetItemsPerBundle ?? 1;
+    const reserveDatasetItems = Math.max(0, Math.floor(options?.reserveDatasetItems ?? 0));
+    const reserveEvents = options?.reserveEvents ?? {};
+    if (datasetItemsPerBundle > 0 && this.budgetExhausted) return 0;
+    let bundlePriceUsd = 0;
+    for (const [name, count] of entries) {
+      if (!Object.hasOwn(this.events, name) || this.exhaustedEvents.has(name)) {
+        return 0;
+      }
+      bundlePriceUsd += this.events[name].priceUsd * count;
+    }
+    let reservePriceUsd = 0;
+    for (const [name, count] of Object.entries(reserveEvents)) {
+      if (!Number.isFinite(count) || count <= 0) continue;
+      if (!Object.hasOwn(this.events, name) || this.exhaustedEvents.has(name)) {
+        return 0;
+      }
+      reservePriceUsd += this.events[name].priceUsd * count;
+    }
+    let cap = Infinity;
+    if (datasetItemsPerBundle > 0 && this.maxPaidDatasetItems !== void 0) {
+      const remainingItems = Math.max(
+        0,
+        Math.floor(this.maxPaidDatasetItems) - this.totalDatasetItemsCharged - reserveDatasetItems
+      );
+      cap = Math.min(cap, Math.floor(remainingItems / datasetItemsPerBundle));
+    }
+    if (this.maxTotalChargeUsd !== void 0) {
+      const capNano = toSafeNanoUsd(this.maxTotalChargeUsd);
+      const spentNano = this.getSpentNanoUsd();
+      const reserveNano = toSafeNanoUsd(reservePriceUsd);
+      const bundleNano = toSafeNanoUsd(bundlePriceUsd);
+      if (capNano !== void 0 && spentNano !== void 0 && reserveNano !== void 0 && bundleNano !== void 0 && (bundlePriceUsd === 0 || bundleNano > 0)) {
+        const remainingNano = capNano - spentNano - reserveNano;
+        if (remainingNano < 0) return 0;
+        if (bundleNano > 0) {
+          cap = Math.min(cap, Math.floor(remainingNano / bundleNano));
+        } else if (capNano === 0) {
+          return 0;
+        }
+      } else {
+        const remaining = this.maxTotalChargeUsd - this.getExactGrossRevenueUsd() - reservePriceUsd;
+        const scaleEps = Math.max(Number.EPSILON, Math.abs(this.maxTotalChargeUsd) * Number.EPSILON * 4);
+        if (remaining < -scaleEps) return 0;
+        if (bundlePriceUsd > 0) {
+          cap = Math.min(cap, Math.max(0, Math.floor((remaining + scaleEps) / bundlePriceUsd)));
+        } else if (this.maxTotalChargeUsd === 0) {
+          return 0;
+        }
+      }
+    }
+    if (!this.simulationMode && !this.chargeAdapter) {
+      const manager = Actor.getChargingManager();
+      if (!manager.isMultiTenant) {
+        let minEstimatedRemainingUsd = Infinity;
+        for (const [name, count] of entries) {
+          const eventLimit = Math.max(0, manager.calculateMaxEventChargeCountWithinLimit(name));
+          const reservedForEvent = Math.max(0, reserveEvents[name] ?? 0);
+          cap = Math.min(cap, Math.floor(Math.max(0, eventLimit - reservedForEvent) / count));
+          const price = this.events[name].priceUsd;
+          if (price > 0 && Number.isFinite(eventLimit)) {
+            minEstimatedRemainingUsd = Math.min(minEstimatedRemainingUsd, (eventLimit + 1) * price);
+          }
+        }
+        if (Number.isFinite(minEstimatedRemainingUsd) && this.maxTotalChargeUsd === void 0 && bundlePriceUsd > 0) {
+          const remAfterReserve = Math.max(0, minEstimatedRemainingUsd - reservePriceUsd);
+          cap = Math.min(cap, Math.floor(remAfterReserve / bundlePriceUsd));
+        }
+      }
+    }
+    return Math.max(0, cap);
   }
   getGrossRevenueUsd() {
     return Math.round(this.getExactGrossRevenueUsd() * 1e6) / 1e6;
@@ -584,7 +663,12 @@ async function pinPublicTarget(origin, localProxyUrl, cache) {
   if (family) {
     addresses = [{ address: host, family }];
   } else if (resolverUrl && localProxyUrl) {
-    const resolver = new URL(resolverUrl);
+    let resolver;
+    try {
+      resolver = new URL(resolverUrl);
+    } catch {
+      throw new Error("[TargetGuard] Invalid ACTOR_PUBLIC_DNS_RESOLVER_URL");
+    }
     if (resolver.protocol !== "https:") throw new Error("[TargetGuard] Public DNS resolver must use HTTPS");
     addresses = await resolvePublicDns(name, localProxyUrl, resolver, cache);
   } else {
@@ -635,7 +719,7 @@ var BROWSER_PROFILES = [
   }
 ];
 var RETRIABLE_STATUS_CODES = /* @__PURE__ */ new Set([408, 425, 429, 500, 502, 503, 504]);
-var BLOCK_ESCALATION_CODES = /* @__PURE__ */ new Set([403, 429]);
+var BLOCK_ESCALATION_CODES = /* @__PURE__ */ new Set([403, 429, 999]);
 var AsyncSemaphore = class {
   constructor(maxConcurrency) {
     this.maxConcurrency = maxConcurrency;
@@ -740,6 +824,7 @@ var HttpEngine = class {
   defaultProxyTier;
   escalateToDatacenterOnBlock;
   proxyConfigInput;
+  customProxyUrls;
   customDatacenterResolver;
   semaphore;
   publicDnsCache = /* @__PURE__ */ new Map();
@@ -764,11 +849,12 @@ var HttpEngine = class {
     this.rejectMediaStreams = options.rejectMediaStreams ?? true;
     this.escalateToDatacenterOnBlock = options.escalateToDatacenterOnBlock ?? true;
     this.proxyConfigInput = options.proxyConfiguration;
+    this.customProxyUrls = options.proxyConfiguration?.proxyUrls?.map((u) => u.trim()).filter(Boolean) ?? [];
     this.customDatacenterResolver = options.datacenterProxyUrlResolver;
     this.semaphore = new AsyncSemaphore(this.maxConcurrency);
     if (options.defaultProxyTier) {
       this.defaultProxyTier = options.defaultProxyTier;
-    } else if (options.proxyConfiguration?.proxyUrls?.length || options.proxyConfiguration?.apifyProxyGroups?.some((g) => /residential/i.test(g))) {
+    } else if (this.customProxyUrls.length > 0 || options.proxyConfiguration?.apifyProxyGroups?.some((g) => /residential/i.test(g))) {
       crawleeLog2.warning(
         "[HttpEngine][CostGuard] Residential/custom proxy detected in input ($8+/GB risk). Media streams & oversize responses remain strictly blocked."
       );
@@ -814,9 +900,9 @@ var HttpEngine = class {
     if (tier === "direct") {
       return getEnvProxyUrl(targetUrl);
     }
-    if (tier === "custom" && this.proxyConfigInput?.proxyUrls?.length) {
-      const idx = (Math.max(1, this.totalRequests) - 1) % this.proxyConfigInput.proxyUrls.length;
-      return this.proxyConfigInput.proxyUrls[idx];
+    if (tier === "custom" && this.customProxyUrls.length > 0) {
+      const idx = (Math.max(1, this.totalRequests) - 1) % this.customProxyUrls.length;
+      return this.customProxyUrls[idx];
     }
     if (this.customDatacenterResolver) {
       const resolved = await this.customDatacenterResolver();
@@ -826,12 +912,16 @@ var HttpEngine = class {
       const configuredGroups = this.proxyConfigInput?.apifyProxyGroups?.filter(Boolean);
       const selectedGroups = tier === "custom" ? configuredGroups : configuredGroups?.filter((group) => !/residential/i.test(group));
       const groups = selectedGroups && selectedGroups.length > 0 ? selectedGroups : void 0;
-      const cacheKey = groups ? groups.join(",") : "__AUTO__";
+      const countryCode = this.proxyConfigInput?.apifyProxyCountry?.trim().toUpperCase() || void 0;
+      const cacheKey = `${groups ? groups.join(",") : "__AUTO__"}::${countryCode ?? "__ANY__"}`;
       let pending = this.apifyProxyCache.get(cacheKey);
       if (!pending) {
         pending = (async () => {
           try {
-            const cfg = groups ? await Actor2.createProxyConfiguration({ groups }) : await Actor2.createProxyConfiguration();
+            const proxyOpts = {};
+            if (groups) proxyOpts.groups = groups;
+            if (countryCode) proxyOpts.countryCode = countryCode;
+            const cfg = Object.keys(proxyOpts).length > 0 ? await Actor2.createProxyConfiguration(proxyOpts) : await Actor2.createProxyConfiguration();
             return cfg ?? null;
           } catch (err) {
             crawleeLog2.warning(
@@ -1257,7 +1347,8 @@ function buildMcpServerInstance(definition, reqHeaders, toolCapacity, signal, op
             http: httpEngine,
             billing,
             log,
-            requestHeaders: reqHeaders
+            requestHeaders: reqHeaders,
+            isAborting: () => signal.aborted || billing.isBudgetExhausted()
           });
           const billableItems = [];
           let partial = false;
@@ -1385,7 +1476,16 @@ async function startStandbyServer(definition, options = {}) {
         } catch {
           normalizedOrigin = void 0;
         }
-        const sameOrigin = normalizedOrigin === `http://${authority}` || cloud && normalizedOrigin === `https://${authority}`;
+        let sameOrigin = false;
+        if (authority && normalizedOrigin) {
+          try {
+            const httpOrigin = new URL(`http://${authority}`).origin;
+            const httpsOrigin = cloud ? new URL(`https://${authority}`).origin : void 0;
+            sameOrigin = normalizedOrigin === httpOrigin || httpsOrigin !== void 0 && normalizedOrigin === httpsOrigin;
+          } catch {
+            sameOrigin = false;
+          }
+        }
         if (!normalizedOrigin || !sameOrigin && !trustedOrigins.has(normalizedOrigin)) {
           sendJson(res, 403, { error: "Unrecognized Standby origin" });
           return;
@@ -1590,42 +1690,123 @@ async function runDualModeActor(definition) {
       isAborting: () => aborting || billing.isBudgetExhausted()
     });
     const telemetry = billing.printMarginReport();
-    await Actor3.setValue("RUN_SUMMARY", {
-      ...telemetry,
-      ...aborting ? { aborted: true } : {},
-      httpStats: httpEngine.getStats(),
-      ...customSummary ?? {}
-    });
-    await Actor3.exit();
+    await saveRunSummaryBounded(
+      {
+        ...telemetry,
+        ...aborting ? { aborted: true } : {},
+        httpStats: httpEngine.getStats(),
+        ...customSummary ?? {}
+      },
+      log
+    );
+    abortController.abort();
+    await exitActorBounded(0);
   } catch (err) {
     if (aborting) {
       log.warning(`[DualModeRunner] Run aborted cleanly during execution.`);
       if (billing && httpEngine) {
         const telemetry = billing.printMarginReport();
-        await Actor3.setValue("RUN_SUMMARY", {
-          ...telemetry,
-          aborted: true,
-          httpStats: httpEngine.getStats()
-        }).catch(() => void 0);
+        await saveRunSummaryBounded(
+          {
+            ...telemetry,
+            aborted: true,
+            httpStats: httpEngine.getStats()
+          },
+          log
+        );
       }
-      await Actor3.exit();
+      abortController.abort();
+      await exitActorBounded(0);
       return;
     }
     const message = err instanceof Error ? err.message : String(err);
     log.error(`[DualModeRunner] Batch run failed: ${message}`);
-    await Actor3.fail(message);
+    if (billing && httpEngine) {
+      const telemetry = billing.printMarginReport();
+      await saveRunSummaryBounded(
+        {
+          ...telemetry,
+          failed: true,
+          error: message,
+          httpStats: httpEngine.getStats()
+        },
+        log
+      );
+    }
+    abortController.abort();
+    await failActorBounded(message);
   } finally {
     Actor3.off("aborting", onBatchAborting);
   }
 }
+async function saveRunSummaryBounded(payload, log, timeoutMs = 8e3) {
+  let timer;
+  try {
+    await Promise.race([
+      Actor3.setValue("RUN_SUMMARY", payload),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`RUN_SUMMARY write timed out after ${timeoutMs}ms`)), timeoutMs);
+        timer.unref?.();
+      })
+    ]);
+  } catch (err) {
+    log.warning(
+      `[DualModeRunner] Skipping RUN_SUMMARY persistence: ${err instanceof Error ? err.message : String(err)}`
+    );
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+async function exitActorBounded(exitCode, timeoutMs = 1e4) {
+  const watchdog = Actor3.isAtHome() ? setTimeout(() => {
+    process.exit(exitCode);
+  }, timeoutMs) : void 0;
+  watchdog?.unref?.();
+  try {
+    await Actor3.exit();
+  } finally {
+    if (watchdog) clearTimeout(watchdog);
+  }
+}
+async function failActorBounded(message, timeoutMs = 1e4) {
+  const watchdog = Actor3.isAtHome() ? setTimeout(() => {
+    process.exit(1);
+  }, timeoutMs) : void 0;
+  watchdog?.unref?.();
+  try {
+    await Actor3.fail(message);
+  } finally {
+    if (watchdog) clearTimeout(watchdog);
+  }
+}
 
 // ../../packages/actor-core/src/types.ts
+import { z } from "zod";
+var ProxyConfigurationSchema = z.object({
+  useApifyProxy: z.boolean().optional(),
+  apifyProxyGroups: z.array(z.string()).optional(),
+  apifyProxyCountry: z.string().trim().regex(/^[a-zA-Z]{2}$/, "Must be a 2-letter ISO country code").transform((s) => s.toUpperCase()).optional(),
+  proxyUrls: z.array(z.string()).optional()
+}).optional();
+function cleanStringList(minItems = 0) {
+  const base = minItems > 0 ? z.array(z.string().min(1)).min(minItems) : z.array(z.string().min(1)).default([]);
+  return z.preprocess(
+    (v) => Array.isArray(v) ? v.map((x) => typeof x === "string" ? x.trim() : x).filter((x) => x !== "") : v,
+    base
+  );
+}
 function defineMcpTool(tool) {
   return tool;
 }
 
+// ../../packages/actor-core/src/index.ts
+function isAbortError(err) {
+  if (!(err instanceof Error)) return false;
+  return err.name === "AbortError" || /\baborted\b/i.test(err.message);
+}
+
 // src/actor-definition.ts
-import { z } from "zod";
+import { z as z2 } from "zod";
 
 // src/youtube-channel-client.ts
 var YT_CONTEXT = {
@@ -1655,7 +1836,7 @@ function normalizeChannelInput(raw) {
   if (/^UC[a-zA-Z0-9_-]{20,26}$/.test(trimmed)) {
     return { browseId: trimmed };
   }
-  const ucFromUrl = trimmed.match(/(?:^|youtube\.com\/channel\/)(UC[a-zA-Z0-9_-]{20,26})(?:[/?#]|$)/i);
+  const ucFromUrl = trimmed.match(/youtube\.com\/channel\/(UC[a-zA-Z0-9_-]{20,26})(?:[/?#]|$)/);
   if (ucFromUrl?.[1]) {
     return { browseId: ucFromUrl[1] };
   }
@@ -1669,6 +1850,7 @@ function normalizeChannelInput(raw) {
   if (/^(?:https?:\/\/)?(?:www\.|m\.)?youtube\.com\//i.test(trimmed)) {
     try {
       const u = new URL(/^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`);
+      u.hostname = "www.youtube.com";
       const rawSegments = u.pathname.split("/").filter(Boolean);
       if (rawSegments.length === 0) return null;
       const firstSeg = rawSegments[0].toLowerCase();
@@ -1907,7 +2089,11 @@ async function innertubePost(http2, path, body) {
     timeoutMs: 15e3,
     maxRetries: 2
   });
-  return res.statusCode === 200 ? res.data : null;
+  if (res.statusCode === 200) return res.data;
+  if (res.statusCode === 403 || res.statusCode === 429 || res.statusCode >= 500) {
+    throw new Error(`YouTube InnerTube ${path} returned HTTP ${res.statusCode}`);
+  }
+  return null;
 }
 async function resolveChannelBrowseId(http2, rawInput) {
   const norm = normalizeChannelInput(rawInput);
@@ -2070,19 +2256,15 @@ async function scrapeYouTubeChannel(http2, params) {
 }
 
 // src/actor-definition.ts
-var YouTubeChannelInputSchema = z.object({
-  channels: z.array(z.string().trim().min(1)).min(1).default(["@Apify"]).describe("YouTube channel handles (@Apify), full channel URLs, or UC... channel IDs"),
-  includeChannelProfile: z.boolean().default(true),
-  includeVideos: z.boolean().default(true),
-  maxVideosPerChannel: z.number().int().min(1).max(500).default(20),
-  includeShorts: z.boolean().default(true),
-  maxShortsPerChannel: z.number().int().min(1).max(300).default(15),
-  maxTotalChargeUsd: z.number().positive().optional(),
-  proxyConfiguration: z.object({
-    useApifyProxy: z.boolean().optional(),
-    apifyProxyGroups: z.array(z.string()).optional(),
-    proxyUrls: z.array(z.string()).optional()
-  }).optional()
+var YouTubeChannelInputSchema = z2.object({
+  channels: cleanStringList(1).default(["@Apify"]).describe("YouTube channel handles (@Apify), full channel URLs, or UC... channel IDs"),
+  includeChannelProfile: z2.boolean().default(true),
+  includeVideos: z2.boolean().default(true),
+  maxVideosPerChannel: z2.number().int().min(1).max(500).default(20),
+  includeShorts: z2.boolean().default(true),
+  maxShortsPerChannel: z2.number().int().min(1).max(300).default(15),
+  maxTotalChargeUsd: z2.number().positive().optional(),
+  proxyConfiguration: ProxyConfigurationSchema
 });
 var youtubeChannelVideosActorDefinition = {
   name: "youtube-channel-videos-scraper",
@@ -2118,6 +2300,9 @@ var youtubeChannelVideosActorDefinition = {
   runBatch: async ({ input, http: http2, billing, log, isAborting }) => {
     let channelsEmitted = 0;
     let videosEmitted = 0;
+    let attemptedChannels = 0;
+    let failedChannels = 0;
+    let lastError;
     const seenInputs = /* @__PURE__ */ new Set();
     const seenChannels = /* @__PURE__ */ new Set();
     const seenVideos = /* @__PURE__ */ new Set();
@@ -2132,26 +2317,41 @@ var youtubeChannelVideosActorDefinition = {
       if (seenInputs.has(inputKey)) continue;
       seenInputs.add(inputKey);
       const wantProfile = input.includeChannelProfile && billing.estimateMaxAffordableItems("channel-scraped") > 0;
-      const affordableMedia = billing.estimateMaxAffordableItems("video-scraped");
+      const affordableMedia = wantProfile ? billing.estimateMaxAffordableBundle(
+        { "video-scraped": 1 },
+        { datasetItemsPerBundle: 1, reserveEvents: { "channel-scraped": 1 }, reserveDatasetItems: 1 }
+      ) : billing.estimateMaxAffordableItems("video-scraped");
       const wantVideos = input.includeVideos && affordableMedia > 0;
       const wantShorts = input.includeShorts && affordableMedia > 0;
       if (!wantProfile && !wantVideos && !wantShorts) break;
-      const res = await scrapeYouTubeChannel(http2, {
-        channelInput: ch,
-        includeChannelProfile: wantProfile,
-        includeVideos: wantVideos,
-        maxVideos: input.maxVideosPerChannel,
-        includeShorts: wantShorts,
-        maxShorts: input.maxShortsPerChannel,
-        maxCombinedMedia: affordableMedia,
-        shouldStop: () => isAborting() || billing.isBudgetExhausted()
-      });
+      attemptedChannels += 1;
+      let res;
+      try {
+        res = await scrapeYouTubeChannel(http2, {
+          channelInput: ch,
+          includeChannelProfile: wantProfile,
+          includeVideos: wantVideos,
+          maxVideos: input.maxVideosPerChannel,
+          includeShorts: wantShorts,
+          maxShorts: input.maxShortsPerChannel,
+          maxCombinedMedia: affordableMedia,
+          shouldStop: () => isAborting() || billing.isBudgetExhausted()
+        });
+      } catch (err) {
+        if (isAbortError(err)) throw err;
+        failedChannels += 1;
+        lastError = err;
+        log.warning(
+          `[YouTubeChannel] Channel "${ch}" failed: ${err instanceof Error ? err.message : String(err)} \u2014 continuing ($0.00 charged).`
+        );
+        continue;
+      }
       if (!res.profile && res.videos.length === 0 && res.shorts.length === 0) {
         log.warning(`[YouTubeChannel] Could not resolve channel "${ch}" \u2014 $0.00 charged.`);
         continue;
       }
       let profilePushed = false;
-      if (res.profile && !seenChannels.has(res.profile.channelId) && !isAborting() && !billing.isBudgetExhausted()) {
+      if (res.profile && !seenChannels.has(res.profile.channelId) && !isAborting() && billing.estimateMaxAffordableItems("channel-scraped") > 0) {
         const { pushed } = await billing.chargeAndPush(res.profile, {
           eventName: "channel-scraped"
         });
@@ -2163,7 +2363,7 @@ var youtubeChannelVideosActorDefinition = {
       }
       let chVideosPushed = 0;
       for (const v of [...res.videos, ...res.shorts]) {
-        if (isAborting() || billing.isBudgetExhausted()) break;
+        if (isAborting() || billing.estimateMaxAffordableItems("video-scraped") <= 0) break;
         if (seenVideos.has(v.videoId)) continue;
         const { pushed } = await billing.chargeAndPush(v, { eventName: "video-scraped" });
         if (pushed) {
@@ -2176,7 +2376,10 @@ var youtubeChannelVideosActorDefinition = {
         `[YouTubeChannel] ${ch}: profilePushed=${profilePushed}, videosAndShortsPushed=${chVideosPushed}.`
       );
     }
-    return { channelsEmitted, videosEmitted };
+    if (attemptedChannels > 0 && failedChannels === attemptedChannels && channelsEmitted === 0 && videosEmitted === 0 && lastError) {
+      throw lastError;
+    }
+    return { channelsEmitted, videosEmitted, failedChannels };
   },
   mcpTools: [
     defineMcpTool({
@@ -2184,29 +2387,41 @@ var youtubeChannelVideosActorDefinition = {
       name: "scrape_youtube_channel_videos",
       description: "Fetch YouTube channel profile stats (subscribers, bio, business emails) plus latest long-form Videos and Shorts for any @handle, URL, or UC channel ID.",
       inputShape: {
-        channel: z.string().trim().min(1).describe('YouTube @handle, channel URL, or UC... channel ID (e.g., "@Apify")'),
-        maxVideos: z.number().int().min(1).max(60).default(10),
-        includeShorts: z.boolean().default(true),
-        maxShorts: z.number().int().min(0).max(40).default(5)
+        channel: z2.string().trim().min(1).describe('YouTube @handle, channel URL, or UC... channel ID (e.g., "@Apify")'),
+        includeChannelProfile: z2.boolean().default(true).describe("Include channel profile stats record"),
+        maxVideos: z2.number().int().min(0).max(60).default(10),
+        includeShorts: z2.boolean().default(true),
+        maxShorts: z2.number().int().min(0).max(40).default(5)
       },
-      handler: async ({ args, http: http2, billing }) => {
-        const wantProfile = billing.estimateMaxAffordableItems("channel-scraped") > 0;
-        const affordableMedia = billing.estimateMaxAffordableItems("video-scraped");
+      handler: async ({ args, http: http2, billing, isAborting }) => {
+        const wantProfile = (args.includeChannelProfile ?? true) && billing.estimateMaxAffordableItems("channel-scraped") > 0;
+        const affordableMedia = wantProfile ? billing.estimateMaxAffordableBundle(
+          { "video-scraped": 1 },
+          { datasetItemsPerBundle: 1, reserveEvents: { "channel-scraped": 1 }, reserveDatasetItems: 1 }
+        ) : billing.estimateMaxAffordableItems("video-scraped");
         const res = await scrapeYouTubeChannel(http2, {
           channelInput: args.channel,
           includeChannelProfile: wantProfile,
-          includeVideos: affordableMedia > 0,
+          includeVideos: args.maxVideos > 0 && affordableMedia > 0,
           maxVideos: args.maxVideos,
           includeShorts: args.includeShorts && args.maxShorts > 0 && affordableMedia > 0,
           maxShorts: args.maxShorts,
           maxCombinedMedia: affordableMedia,
-          shouldStop: () => billing.isBudgetExhausted()
+          shouldStop: () => Boolean(isAborting?.()) || billing.isBudgetExhausted()
         });
-        const items = [...res.profile ? [res.profile] : [], ...res.videos, ...res.shorts];
+        const actualAffordableMedia = res.profile ? billing.estimateMaxAffordableBundle(
+          { "video-scraped": 1 },
+          { datasetItemsPerBundle: 1, reserveEvents: { "channel-scraped": 1 }, reserveDatasetItems: 1 }
+        ) : billing.estimateMaxAffordableItems("video-scraped");
+        const cappedVideos = res.videos.slice(0, actualAffordableMedia);
+        const remainingMediaSlots = Math.max(0, actualAffordableMedia - cappedVideos.length);
+        const cappedShorts = res.shorts.slice(0, remainingMediaSlots);
+        const items = [...res.profile ? [res.profile] : [], ...cappedVideos, ...cappedShorts];
+        const summaryText = items.length === 0 ? `Could not resolve YouTube channel "${args.channel}" ($0.00 charged).` : res.profile ? `Channel "${res.profile.channelTitle}" (${res.profile.subscriberCountText ?? "N/A"}): returned ${cappedVideos.length} videos and ${cappedShorts.length} Shorts.` : `Returned ${cappedVideos.length} videos and ${cappedShorts.length} Shorts for "${args.channel}".`;
         return {
           items,
           getChargeEventName: (item) => item.recordType === "channel" ? "channel-scraped" : "video-scraped",
-          summaryText: res.profile ? `Channel "${res.profile.channelTitle}" (${res.profile.subscriberCountText ?? "N/A"}): returned ${res.videos.length} videos and ${res.shorts.length} Shorts.` : `Could not resolve YouTube channel "${args.channel}" ($0.00 charged).`
+          summaryText
         };
       }
     })

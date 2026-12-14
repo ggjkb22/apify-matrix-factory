@@ -1,5 +1,7 @@
 {
+  "$schema": "https://apify.com/schemas/v1/input.ide.json",
   "title": "Google Autocomplete Keyword Expander Input",
+  "description": "Provide seed keywords, expansion strategy (questions, A-Z, or both), vertical (Web/YouTube/News/Shopping), and locale. Pre-filled to run immediately.",
   "type": "object",
   "schemaVersion": 1,
   "properties": {
@@ -9,22 +11,43 @@
       "description": "Base SEO keywords or topics to expand via Google Autocomplete. Pre-filled so clicking Start works immediately.",
       "editor": "stringList",
       "minItems": 1,
-      "default": ["ai agent", "shopify"],
-      "prefill": ["ai agent", "shopify"]
+      "default": [
+        "ai agent",
+        "shopify"
+      ],
+      "prefill": [
+        "ai agent",
+        "shopify"
+      ],
+      "items": {
+        "type": "string"
+      }
     },
     "expansionMode": {
       "title": "Expansion Mode",
       "type": "string",
       "description": "NONE = base keyword only; QUESTIONS = adds how/what/best/vs/for/alternative modifiers; ALPHABET_AZ = adds a..z suffixes; BOTH = questions + a..z.",
-      "enum": ["NONE", "QUESTIONS", "ALPHABET_AZ", "BOTH"],
-      "default": "QUESTIONS"
+      "enum": [
+        "NONE",
+        "QUESTIONS",
+        "ALPHABET_AZ",
+        "BOTH"
+      ],
+      "default": "QUESTIONS",
+      "editor": "select"
     },
     "source": {
       "title": "Suggestion Engine",
       "type": "string",
       "description": "Choose Google Web Search, YouTube Search, Google News, or Google Shopping suggestions.",
-      "enum": ["web", "youtube", "news", "shopping"],
-      "default": "web"
+      "enum": [
+        "web",
+        "youtube",
+        "news",
+        "shopping"
+      ],
+      "default": "web",
+      "editor": "select"
     },
     "country": {
       "title": "Country Code",
@@ -41,7 +64,9 @@
       "description": "Language code (en, es, de, fr, ja, pt, zh-CN...).",
       "editor": "textfield",
       "default": "en",
-      "prefill": "en"
+      "prefill": "en",
+      "minLength": 2,
+      "maxLength": 10
     },
     "maxSuggestionsPerSeed": {
       "title": "Max Deduplicated Keywords Per Seed",
@@ -56,7 +81,7 @@
       "title": "Max Total Charge (USD Cap)",
       "type": "number",
       "description": "Optional hard spend ceiling in USD. Stops cleanly when budget is reached.",
-      "minimum": 0.01,
+      "minimum": 0.0001,
       "sectionCaption": "Cost Control & Proxy Settings"
     },
     "proxyConfiguration": {
@@ -65,5 +90,8 @@
       "description": "Works out-of-the-box with $0 direct HTTP JSON requests. Optional proxy override.",
       "editor": "proxy"
     }
-  }
+  },
+  "required": [
+    "seedKeywords"
+  ]
 }

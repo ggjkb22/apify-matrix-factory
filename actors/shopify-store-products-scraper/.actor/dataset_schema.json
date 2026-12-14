@@ -1,125 +1,150 @@
 {
+  "$schema": "https://apify.com/schemas/v1/dataset.ide.json",
   "actorSpecification": 1,
+  "title": "Shopify Store Products & SKU Variants Dataset",
+  "description": "Normalized Shopify product catalog items with variant pricing, discount percentages, stock status, and media.",
   "fields": {
     "type": "object",
     "properties": {
       "storeDomain": {
         "type": "string",
-        "title": "Store"
+        "title": "Store",
+        "description": "Normalized Shopify storefront hostname without www prefix."
       },
       "title": {
         "type": "string",
-        "title": "Product Title"
+        "title": "Product Title",
+        "description": "Primary headline, title, or display heading of the extracted record."
       },
       "vendor": {
         "type": "string",
-        "title": "Brand / Vendor"
+        "title": "Brand / Vendor",
+        "description": "Product brand or manufacturer reported by Shopify."
       },
       "productType": {
         "type": "string",
-        "title": "Category"
+        "title": "Category",
+        "description": "Store-defined product category or type."
       },
       "priceMin": {
         "type": [
           "number",
           "null"
         ],
-        "title": "Min Price"
+        "title": "Min Price",
+        "description": "Lowest variant price across the product SKU matrix."
       },
       "compareAtPriceMax": {
         "type": [
           "number",
           "null"
         ],
-        "title": "Original Price"
+        "title": "Original Price",
+        "description": "Highest original compare-at price across variants (for discount calculation)."
       },
       "discountPct": {
         "type": [
           "number",
           "null"
         ],
-        "title": "Discount %"
+        "title": "Discount %",
+        "description": "Maximum percentage discount calculated across variants."
       },
       "inStock": {
         "type": [
           "boolean",
           "null"
         ],
-        "title": "In Stock"
+        "title": "In Stock",
+        "description": "Whether at least one variant is currently available to purchase (null if undisclosed)."
       },
       "totalVariantCount": {
         "type": "integer",
-        "title": "Variants"
+        "title": "Variants",
+        "description": "Total number of SKU variants defined on the product."
       },
       "productUrl": {
         "type": "string",
-        "title": "Product Link"
+        "title": "Product Link",
+        "description": "Canonical live Shopify storefront URL for the product."
       },
       "productId": {
         "type": "string",
-        "title": "Product ID"
+        "title": "Product ID",
+        "description": "Unique Shopify numeric product identifier."
       },
       "handle": {
         "type": "string",
-        "title": "Product Handle"
+        "title": "Product Handle",
+        "description": "YouTube @handle associated with the channel, when available."
       },
       "tags": {
         "type": "array",
         "items": {
           "type": "string"
         },
-        "title": "Tags"
+        "title": "Tags",
+        "description": "Array of product tags assigned in Shopify."
       },
       "priceMax": {
         "type": [
           "number",
           "null"
         ],
-        "title": "Max Price"
+        "title": "Max Price",
+        "description": "Highest variant price across the product SKU matrix."
       },
       "availableVariantCount": {
         "type": "integer",
-        "title": "Available Variants"
+        "title": "Available Variants",
+        "description": "Count of variants currently marked available."
       },
       "variants": {
         "type": "array",
         "items": {
           "type": "object"
         },
-        "title": "SKU Variants"
+        "title": "SKU Variants",
+        "description": "Detailed list of SKU variants with variantId, title, sku, price, compareAtPrice, and availability."
       },
       "primaryImageUrl": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Primary Image URL"
+        "title": "Primary Image URL",
+        "description": "Lead product image URL."
       },
       "imageCount": {
         "type": "integer",
-        "title": "Image Count"
+        "title": "Image Count",
+        "description": "Total number of product gallery images."
       },
       "descriptionText": {
         "type": "string",
-        "title": "Description"
+        "title": "Description",
+        "description": "Cleaned plain-text product description (stripped of HTML tags)."
       },
       "publishedAt": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Published At"
+        "title": "Published At",
+        "description": "ISO-8601 UTC publication timestamp."
       },
       "updatedAt": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Updated At"
+        "title": "Updated At",
+        "description": "ISO-8601 timestamp (or upstream date string) when the record was last updated or posted."
       },
       "scrapedAt": {
         "type": "string",
-        "title": "Scraped At"
+        "title": "Scraped At",
+        "description": "ISO-8601 UTC timestamp when this record was scraped."
       }
     }
   },

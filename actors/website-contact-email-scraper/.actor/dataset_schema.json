@@ -1,143 +1,168 @@
 {
+  "$schema": "https://apify.com/schemas/v1/dataset.ide.json",
   "actorSpecification": 1,
+  "title": "Website Contacts, Socials & Tech Stack Dataset",
+  "description": "Enriched company domain records containing emails, phones, contact forms, social links, and detected technologies.",
   "fields": {
     "type": "object",
     "properties": {
       "domain": {
         "type": "string",
-        "title": "Domain"
+        "title": "Domain",
+        "description": "Normalized ASCII/punycode domain name."
       },
       "companyName": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Company Name"
+        "title": "Company Name",
+        "description": "Detected organization name from JSON-LD or OpenGraph metadata."
       },
       "title": {
         "type": "string",
-        "title": "Site Title"
+        "title": "Site Title",
+        "description": "Primary headline, title, or display heading of the extracted record."
       },
       "primaryEmail": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Primary Email"
+        "title": "Primary Email",
+        "description": "Highest-ranked business contact email found on the domain."
       },
       "emails": {
         "type": "array",
         "items": {
           "type": "string"
         },
-        "title": "All Emails"
+        "title": "All Emails",
+        "description": "Deduplicated list of verified emails extracted from mailto links, Cloudflare protection, JSON-LD, and page text."
       },
       "phones": {
         "type": "array",
         "items": {
           "type": "string"
         },
-        "title": "Phones"
+        "title": "Phones",
+        "description": "Deduplicated list of phone numbers from tel: links and JSON-LD telephone fields."
       },
       "contactFormUrl": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Contact Form"
+        "title": "Contact Form",
+        "description": "URL of a discovered page containing an active contact or email form."
       },
       "hasContactForm": {
         "type": "boolean",
-        "title": "Has Contact Form"
+        "title": "Has Contact Form",
+        "description": "Whether a usable contact/lead capture form was detected on the crawled pages."
       },
       "linkedin": {
         "type": [
           "string",
           "null"
         ],
-        "title": "LinkedIn"
+        "title": "LinkedIn",
+        "description": "Discovered official LinkedIn company or profile URL."
       },
       "twitterX": {
         "type": [
           "string",
           "null"
         ],
-        "title": "X / Twitter"
+        "title": "X / Twitter",
+        "description": "Discovered official X / Twitter handle URL."
       },
       "instagram": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Instagram"
+        "title": "Instagram",
+        "description": "Discovered official Instagram profile URL."
       },
       "techStack": {
         "type": "array",
         "items": {
           "type": "string"
         },
-        "title": "Tech Stack"
+        "title": "Tech Stack",
+        "description": "Detected website technologies, CMS, analytics, CRM, and hosting signals."
       },
       "pagesCrawled": {
         "type": "integer",
-        "title": "Pages"
+        "title": "Pages",
+        "description": "Total number of HTML pages successfully fetched and parsed for the domain."
       },
       "startUrl": {
         "type": "string",
-        "title": "Start URL"
+        "title": "Start URL",
+        "description": "Normalized entry URL crawled for this domain."
       },
       "metaDescription": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Meta Description"
+        "title": "Meta Description",
+        "description": "Page meta or OpenGraph description summary."
       },
       "facebook": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Facebook"
+        "title": "Facebook",
+        "description": "Discovered official Facebook page URL."
       },
       "youtube": {
         "type": [
           "string",
           "null"
         ],
-        "title": "YouTube"
+        "title": "YouTube",
+        "description": "Discovered official YouTube channel URL."
       },
       "tiktok": {
         "type": [
           "string",
           "null"
         ],
-        "title": "TikTok"
+        "title": "TikTok",
+        "description": "Discovered official TikTok profile URL."
       },
       "github": {
         "type": [
           "string",
           "null"
         ],
-        "title": "GitHub"
+        "title": "GitHub",
+        "description": "Discovered official GitHub organization or profile URL."
       },
       "discord": {
         "type": [
           "string",
           "null"
         ],
-        "title": "Discord"
+        "title": "Discord",
+        "description": "Discovered official Discord invite URL."
       },
       "crawledUrls": {
         "type": "array",
         "items": {
           "type": "string"
         },
-        "title": "Crawled URLs"
+        "title": "Crawled URLs",
+        "description": "Exact list of URLs crawled during domain enrichment."
       },
       "scrapedAt": {
         "type": "string",
-        "title": "Scraped At"
+        "title": "Scraped At",
+        "description": "ISO-8601 UTC timestamp when this record was scraped."
       }
     }
   },

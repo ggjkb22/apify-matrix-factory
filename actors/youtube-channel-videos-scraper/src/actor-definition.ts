@@ -1,5 +1,11 @@
 import { z } from 'zod';
-import { defineMcpTool, type DualModeActorDefinition } from '@factory/actor-core';
+import {
+  cleanStringList,
+  defineMcpTool,
+  isAbortError,
+  ProxyConfigurationSchema,
+  type DualModeActorDefinition,
+} from '@factory/actor-core';
 import {
   normalizeChannelInput,
   scrapeYouTubeChannel,
@@ -8,9 +14,7 @@ import {
 } from './youtube-channel-client.js';
 
 export const YouTubeChannelInputSchema = z.object({
-  channels: z
-    .array(z.string().trim().min(1))
-    .min(1)
+  channels: cleanStringList(1)
     .default(['@Apify'])
     .describe('YouTube channel handles (@Apify), full channel URLs, or UC... channel IDs'),
   includeChannelProfile: z.boolean().default(true),
@@ -19,13 +23,7 @@ export const YouTubeChannelInputSchema = z.object({
   includeShorts: z.boolean().default(true),
   maxShortsPerChannel: z.number().int().min(1).max(300).default(15),
   maxTotalChargeUsd: z.number().positive().optional(),
-  proxyConfiguration: z
-    .object({
-      useApifyProxy: z.boolean().optional(),
-      apifyProxyGroups: z.array(z.string()).optional(),
-      proxyUrls: z.array(z.string()).optional(),
-    })
-    .optional(),
+  proxyConfiguration: ProxyConfigurationSchema,
 });
 
 export const youtubeChannelVideosActorDefinition: DualModeActorDefinition<
@@ -69,6 +67,9 @@ export const youtubeChannelVideosActorDefinition: DualModeActorDefinition<
   runBatch: async ({ input, http, billing, log, isAborting }) => {
     let channelsEmitted = 0;
     let videosEmitted = 0;
+    let attemptedChannels = 0;
+    let failedChannels = 0;
+    let lastError: unknown;
     const seenInputs = new Set<string>();
     const seenChannels = new Set<string>();
     const seenVideos = new Set<string>();
@@ -86,21 +87,38 @@ export const youtubeChannelVideosActorDefinition: DualModeActorDefinition<
 
       const wantProfile =
         input.includeChannelProfile && billing.estimateMaxAffordableItems('channel-scraped') > 0;
-      const affordableMedia = billing.estimateMaxAffordableItems('video-scraped');
+      const affordableMedia = wantProfile
+        ? billing.estimateMaxAffordableBundle(
+            { 'video-scraped': 1 },
+            { datasetItemsPerBundle: 1, reserveEvents: { 'channel-scraped': 1 }, reserveDatasetItems: 1 },
+          )
+        : billing.estimateMaxAffordableItems('video-scraped');
       const wantVideos = input.includeVideos && affordableMedia > 0;
       const wantShorts = input.includeShorts && affordableMedia > 0;
       if (!wantProfile && !wantVideos && !wantShorts) break;
 
-      const res = await scrapeYouTubeChannel(http, {
-        channelInput: ch,
-        includeChannelProfile: wantProfile,
-        includeVideos: wantVideos,
-        maxVideos: input.maxVideosPerChannel,
-        includeShorts: wantShorts,
-        maxShorts: input.maxShortsPerChannel,
-        maxCombinedMedia: affordableMedia,
-        shouldStop: () => isAborting() || billing.isBudgetExhausted(),
-      });
+      attemptedChannels += 1;
+      let res: Awaited<ReturnType<typeof scrapeYouTubeChannel>>;
+      try {
+        res = await scrapeYouTubeChannel(http, {
+          channelInput: ch,
+          includeChannelProfile: wantProfile,
+          includeVideos: wantVideos,
+          maxVideos: input.maxVideosPerChannel,
+          includeShorts: wantShorts,
+          maxShorts: input.maxShortsPerChannel,
+          maxCombinedMedia: affordableMedia,
+          shouldStop: () => isAborting() || billing.isBudgetExhausted(),
+        });
+      } catch (err) {
+        if (isAbortError(err)) throw err;
+        failedChannels += 1;
+        lastError = err;
+        log.warning(
+          `[YouTubeChannel] Channel "${ch}" failed: ${err instanceof Error ? err.message : String(err)} — continuing ($0.00 charged).`,
+        );
+        continue;
+      }
 
       if (!res.profile && res.videos.length === 0 && res.shorts.length === 0) {
         log.warning(`[YouTubeChannel] Could not resolve channel "${ch}" — $0.00 charged.`);
@@ -112,7 +130,7 @@ export const youtubeChannelVideosActorDefinition: DualModeActorDefinition<
         res.profile &&
         !seenChannels.has(res.profile.channelId) &&
         !isAborting() &&
-        !billing.isBudgetExhausted()
+        billing.estimateMaxAffordableItems('channel-scraped') > 0
       ) {
         const { pushed } = await billing.chargeAndPush(res.profile, {
           eventName: 'channel-scraped',
@@ -126,7 +144,7 @@ export const youtubeChannelVideosActorDefinition: DualModeActorDefinition<
 
       let chVideosPushed = 0;
       for (const v of [...res.videos, ...res.shorts]) {
-        if (isAborting() || billing.isBudgetExhausted()) break;
+        if (isAborting() || billing.estimateMaxAffordableItems('video-scraped') <= 0) break;
         if (seenVideos.has(v.videoId)) continue;
         const { pushed } = await billing.chargeAndPush(v, { eventName: 'video-scraped' });
         if (pushed) {
@@ -141,7 +159,17 @@ export const youtubeChannelVideosActorDefinition: DualModeActorDefinition<
       );
     }
 
-    return { channelsEmitted, videosEmitted };
+    if (
+      attemptedChannels > 0 &&
+      failedChannels === attemptedChannels &&
+      channelsEmitted === 0 &&
+      videosEmitted === 0 &&
+      lastError
+    ) {
+      throw lastError;
+    }
+
+    return { channelsEmitted, videosEmitted, failedChannels };
   },
   mcpTools: [
     defineMcpTool({
@@ -151,30 +179,50 @@ export const youtubeChannelVideosActorDefinition: DualModeActorDefinition<
         'Fetch YouTube channel profile stats (subscribers, bio, business emails) plus latest long-form Videos and Shorts for any @handle, URL, or UC channel ID.',
       inputShape: {
         channel: z.string().trim().min(1).describe('YouTube @handle, channel URL, or UC... channel ID (e.g., "@Apify")'),
-        maxVideos: z.number().int().min(1).max(60).default(10),
+        includeChannelProfile: z.boolean().default(true).describe('Include channel profile stats record'),
+        maxVideos: z.number().int().min(0).max(60).default(10),
         includeShorts: z.boolean().default(true),
         maxShorts: z.number().int().min(0).max(40).default(5),
       },
-      handler: async ({ args, http, billing }) => {
-        const wantProfile = billing.estimateMaxAffordableItems('channel-scraped') > 0;
-        const affordableMedia = billing.estimateMaxAffordableItems('video-scraped');
+      handler: async ({ args, http, billing, isAborting }) => {
+        const wantProfile =
+          (args.includeChannelProfile ?? true) && billing.estimateMaxAffordableItems('channel-scraped') > 0;
+        const affordableMedia = wantProfile
+          ? billing.estimateMaxAffordableBundle(
+              { 'video-scraped': 1 },
+              { datasetItemsPerBundle: 1, reserveEvents: { 'channel-scraped': 1 }, reserveDatasetItems: 1 },
+            )
+          : billing.estimateMaxAffordableItems('video-scraped');
         const res = await scrapeYouTubeChannel(http, {
           channelInput: args.channel,
           includeChannelProfile: wantProfile,
-          includeVideos: affordableMedia > 0,
+          includeVideos: args.maxVideos > 0 && affordableMedia > 0,
           maxVideos: args.maxVideos,
           includeShorts: args.includeShorts && args.maxShorts > 0 && affordableMedia > 0,
           maxShorts: args.maxShorts,
           maxCombinedMedia: affordableMedia,
-          shouldStop: () => billing.isBudgetExhausted(),
+          shouldStop: () => Boolean(isAborting?.()) || billing.isBudgetExhausted(),
         });
-        const items = [...(res.profile ? [res.profile] : []), ...res.videos, ...res.shorts];
+        const actualAffordableMedia = res.profile
+          ? billing.estimateMaxAffordableBundle(
+              { 'video-scraped': 1 },
+              { datasetItemsPerBundle: 1, reserveEvents: { 'channel-scraped': 1 }, reserveDatasetItems: 1 },
+            )
+          : billing.estimateMaxAffordableItems('video-scraped');
+        const cappedVideos = res.videos.slice(0, actualAffordableMedia);
+        const remainingMediaSlots = Math.max(0, actualAffordableMedia - cappedVideos.length);
+        const cappedShorts = res.shorts.slice(0, remainingMediaSlots);
+        const items = [...(res.profile ? [res.profile] : []), ...cappedVideos, ...cappedShorts];
+        const summaryText =
+          items.length === 0
+            ? `Could not resolve YouTube channel "${args.channel}" ($0.00 charged).`
+            : res.profile
+              ? `Channel "${res.profile.channelTitle}" (${res.profile.subscriberCountText ?? 'N/A'}): returned ${cappedVideos.length} videos and ${cappedShorts.length} Shorts.`
+              : `Returned ${cappedVideos.length} videos and ${cappedShorts.length} Shorts for "${args.channel}".`;
         return {
           items,
-          getChargeEventName: (item) => item.recordType === 'channel' ? 'channel-scraped' : 'video-scraped',
-          summaryText: res.profile
-            ? `Channel "${res.profile.channelTitle}" (${res.profile.subscriberCountText ?? 'N/A'}): returned ${res.videos.length} videos and ${res.shorts.length} Shorts.`
-            : `Could not resolve YouTube channel "${args.channel}" ($0.00 charged).`,
+          getChargeEventName: (item) => (item.recordType === 'channel' ? 'channel-scraped' : 'video-scraped'),
+          summaryText,
         };
       },
     }),

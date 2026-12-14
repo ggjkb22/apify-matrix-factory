@@ -6,6 +6,15 @@ Every customer review is automatically enriched at zero latency with **sentiment
 
 ---
 
+## Why Use Apple App Store Scraper & Key Use Cases
+
+- **Competitor Pain-Point Mining**: Filter 1–3 star iOS reviews with built-in `painPointTags` (`crashes_bugs`, `pricing_billing`, `login_account`) to uncover churn drivers and feature gaps.
+- **ASO & Storefront Tracking**: Monitor keyword search rankings, version release notes, pricing, and rating velocity across 175+ Apple storefronts without headless browsers.
+- **Automated Voice-of-Customer Pipelines**: Stream fresh App Store reviews directly into n8n, Make, Slack, or Snowflake for weekly product triage.
+- **AI Agent Tooling (Standby MCP)**: Let Claude, Cursor, or custom AI analysts query live App Store metadata and negative reviews on demand via `/mcp`.
+
+---
+
 ## 1. Input Configuration
 
 Click **Start** right away using the pre-filled sample (`id389801252`), or configure your own App IDs and ASO queries:
@@ -43,6 +52,28 @@ Click **Start** right away using the pre-filled sample (`id389801252`), or confi
 ---
 
 ## 2. Sample JSON Output
+
+### App Metadata Record (`recordType: "app"`)
+
+```json
+{
+  "recordType": "app",
+  "appId": "389801252",
+  "bundleId": "com.burbn.instagram",
+  "name": "Instagram",
+  "developer": "Instagram, Inc.",
+  "country": "US",
+  "primaryGenre": "Photo & Video",
+  "formattedPrice": "Free",
+  "averageRating": 4.71,
+  "ratingCount": 27450000,
+  "version": "362.0",
+  "appStoreUrl": "https://apps.apple.com/us/app/instagram/id389801252",
+  "scrapedAt": "2026-12-14T10:00:00.000Z"
+}
+```
+
+### Customer Review Record (`recordType: "review"`)
 
 ```json
 {

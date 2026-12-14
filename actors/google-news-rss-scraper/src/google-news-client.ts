@@ -1,4 +1,4 @@
-import type { HttpEngine } from '@factory/actor-core';
+import { isUnusableHtmlPage, type HttpEngine } from '@factory/actor-core';
 
 export interface GoogleNewsArticleRecord {
   [key: string]: unknown;
@@ -160,7 +160,7 @@ export function parseGoogleNewsRssXml(
     // Split Google News "Headline - Publisher" suffix cleanly
     let headline = rawTitle;
     if (publisher && rawTitle.endsWith(` - ${publisher}`)) {
-      headline = rawTitle.slice(0, -(` - ${publisher}`.length)).trim();
+      headline = rawTitle.slice(0, -(` - ${publisher}`.length)).trim() || rawTitle;
     }
 
     let publishedAt: string | null = null;
@@ -215,9 +215,15 @@ export async function searchGoogleNewsArticles(
       ? 'zh-Hant'
       : /^zh/i.test(language)
         ? 'zh-Hans'
-        : !params.language
-          ? COUNTRY_TO_CEID_LANG[country]
-          : undefined) ?? language.split(/[-_]/)[0]!;
+        : /^pt[-_](?:br|419)/i.test(language)
+          ? 'pt-419'
+          : /^pt[-_](?:pt|150)/i.test(language)
+            ? 'pt-150'
+            : /^es[-_]419/i.test(language)
+              ? 'es-419'
+              : !params.language
+                ? COUNTRY_TO_CEID_LANG[country]
+                : undefined) ?? language.split(/[-_]/)[0]!;
   const timeWindow = params.timeWindow ?? '7d';
   const maxArticles = Math.min(100, Math.max(1, params.maxArticles ?? 20));
 
@@ -226,25 +232,41 @@ export async function searchGoogleNewsArticles(
       ? `${params.query.trim()} when:${timeWindow}`
       : params.query.trim();
 
-  const res = await http.request({
-    url: 'https://news.google.com/rss/search',
-    method: 'GET',
-    http2: false,
-    useBrowserHeaders: false,
-    searchParams: {
-      q: queryWithWhen,
-      hl: language,
-      gl: country,
-      ceid: `${country}:${langBase}`,
-    },
-    headers: {
-      accept: 'application/rss+xml, application/xml, text/xml, */*',
-      'user-agent': 'Mozilla/5.0 (compatible; NewsReader/1.0)',
-    },
-  });
+  const fetchFeed = (proxyTier?: 'direct' | 'datacenter') =>
+    http.request({
+      url: 'https://news.google.com/rss/search',
+      method: 'GET',
+      http2: false,
+      useBrowserHeaders: false,
+      ...(proxyTier ? { proxyTier } : {}),
+      searchParams: {
+        q: queryWithWhen,
+        hl: language,
+        gl: country,
+        ceid: `${country}:${langBase}`,
+      },
+      headers: {
+        accept: 'application/rss+xml, application/xml, text/xml, */*',
+        'user-agent': 'Mozilla/5.0 (compatible; NewsReader/1.0)',
+      },
+    });
+
+  let res = await fetchFeed();
+  const isBlockedOrNonRss = (r: typeof res) =>
+    r.statusCode !== 200 ||
+    !r.text ||
+    !/<(?:rss|feed)\b/i.test(r.text) ||
+    isUnusableHtmlPage(r.text, r.headers);
+
+  if (isBlockedOrNonRss(res) && res.proxyTierUsed === 'direct') {
+    res = await fetchFeed('datacenter');
+  }
 
   if (res.statusCode !== 200 || !res.text) {
     throw new Error(`Google News RSS returned HTTP ${res.statusCode}`);
+  }
+  if (!/<(?:rss|feed)\b/i.test(res.text) || isUnusableHtmlPage(res.text, res.headers)) {
+    throw new Error('Google News RSS returned non-RSS/consent HTML instead of XML feed');
   }
 
   const parsed = parseGoogleNewsRssXml(res.text, {

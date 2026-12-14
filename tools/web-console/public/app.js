@@ -1,13 +1,6 @@
 const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => Array.from(document.querySelectorAll(sel));
 
-const VIEW_TITLES = {
-  matrix: '项目矩阵与发布指引',
-  debugger: '实网采集与 MCP 协议调试',
-  radar: 'Apify Store 定量选品雷达',
-  scaffold: '新建商业 Actor 脚手架',
-};
-
 function notify(msg) {
   const el = $('#toast');
   el.textContent = msg;
@@ -110,10 +103,9 @@ let currentApifyAuth = { loggedIn: false, user: null, maskedToken: null };
 let pendingCloudPushSlug = null;
 let activeBuildPollTimer = null;
 let drawerRevision = 0;
-let cachedZhDocs = {};
 
 function getActorZhGuide(actor) {
-  const doc = actor?.zhGuide || cachedZhDocs[actor?.slug];
+  const doc = actor?.zhGuide;
   if (doc) return doc;
   return {
     zhName: actor?.title || actor?.slug || '自定义商业 Actor',
@@ -317,10 +309,11 @@ async function pushActorToCloud(slug) {
   $('#actorDrawerBackdrop').classList.add('open');
 
   try {
+    const syncMetadata = Boolean($('#syncMetadataToggle')?.checked);
     const res = await fetch('/api/apify/push', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ slug }),
+      body: JSON.stringify({ slug, syncMetadata }),
     });
     const d = await res.json();
     if (revision !== drawerRevision) return;
@@ -641,13 +634,7 @@ document.addEventListener('keydown', (e) => {
 
 async function loadWorkspaceStatus() {
   try {
-    const [statusRes, docsRes] = await Promise.all([
-      fetch('/api/status'),
-      fetch('/actor-docs.zh.json').catch(() => null),
-    ]);
-    if (docsRes && docsRes.ok) {
-      cachedZhDocs = await docsRes.json().catch(() => ({}));
-    }
+    const statusRes = await fetch('/api/status');
     const d = await statusRes.json();
     if (!d.ok) throw new Error(d.error || `HTTP ${statusRes.status}`);
     $('#sidebarNodeInfo').textContent = `Node ${d.nodeVersion} · 共 ${d.actors?.length || 0} 款 Actor`;

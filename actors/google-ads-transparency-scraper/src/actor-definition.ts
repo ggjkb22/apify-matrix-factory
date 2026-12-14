@@ -1,5 +1,13 @@
 import { z } from 'zod';
-import { defineMcpTool, withTargetDefaults, type BillingGuard, type DualModeActorDefinition } from '@factory/actor-core';
+import {
+  cleanStringList,
+  defineMcpTool,
+  isAbortError,
+  ProxyConfigurationSchema,
+  withTargetDefaults,
+  type BillingGuard,
+  type DualModeActorDefinition,
+} from '@factory/actor-core';
 import {
   hasMeaningfulEnrichment,
   normalizeDomain,
@@ -17,23 +25,25 @@ function extractTransparencyAdvertiserId(raw: string): string | null {
 }
 
 const inputFields = z.object({
-  domains: z
-    .array(z.string().min(1))
-    .default([])
-    .describe('Advertiser domains to search in Google Ads Transparency Center (e.g., "shopify.com", "monday.com")'),
-  advertiserNames: z
-    .array(z.string().min(1))
-    .default([])
-    .describe('Optional advertiser brand or legal names (resolved via SearchSuggestions RPC)'),
+  domains: cleanStringList(0).describe(
+    'Advertiser domains to search in Google Ads Transparency Center (e.g., "shopify.com", "monday.com")',
+  ),
+  advertiserNames: cleanStringList(0).describe(
+    'Optional advertiser brand or legal names (resolved via SearchSuggestions RPC)',
+  ),
   advertiserIds: z
-    .array(
+    .preprocess(
+      (v) => (Array.isArray(v) ? v.map((x) => (typeof x === 'string' ? x.trim() : x)).filter((x) => x !== '') : v),
       z
-        .string()
-        .trim()
-        .transform((s) => extractTransparencyAdvertiserId(s) ?? s.toUpperCase())
-        .pipe(z.string().regex(/^AR\d+$/, 'Advertiser ID must start with AR followed by digits')),
+        .array(
+          z
+            .string()
+            .trim()
+            .transform((s) => extractTransparencyAdvertiserId(s) ?? s.toUpperCase())
+            .pipe(z.string().regex(/^AR\d+$/, 'Advertiser ID must start with AR followed by digits')),
+        )
+        .default([]),
     )
-    .default([])
     .describe('Optional exact Google Advertiser IDs (e.g., "AR01625195283841286145")'),
   region: z
     .string()
@@ -61,13 +71,7 @@ const inputFields = z.object({
     .positive()
     .optional()
     .describe('Optional hard USD spend cap for this run'),
-  proxyConfiguration: z
-    .object({
-      useApifyProxy: z.boolean().optional(),
-      apifyProxyGroups: z.array(z.string()).optional(),
-      proxyUrls: z.array(z.string()).optional(),
-    })
-    .optional(),
+  proxyConfiguration: ProxyConfigurationSchema,
 });
 
 export const GoogleAdsInputSchema = z.preprocess(
@@ -171,35 +175,56 @@ export const googleAdsActorDefinition: DualModeActorDefinition<typeof GoogleAdsI
     }
 
     let totalEmitted = 0;
+    let succeededTargets = 0;
+    let failedTargets = 0;
+    let lastError: unknown;
     const seen = new Set<string>();
     for (const target of targets) {
-      if (isAborting()) break;
+      if (isAborting() || billing.estimateMaxAffordableItems('ad-scraped') <= 0) break;
       log.info(
         `[GoogleAds] Scraping ${target.type}="${target.query}" (region=${input.region}, format=${input.adFormat}, max=${input.maxAdsPerTarget}, enrich=${input.enrichDetails})`,
       );
 
-      const creatives = await scrapeGoogleAdsForTarget(target, {
-        http,
-        billing,
-        region: input.region,
-        adFormat: input.adFormat as AdFormatFilter,
-        maxAds: input.maxAdsPerTarget,
-        enrichDetails: input.enrichDetails,
-        excludeCreativeKeys: seen,
-        isAborting,
-      });
+      let creatives: GoogleAdCreativeRecord[];
+      try {
+        creatives = await scrapeGoogleAdsForTarget(target, {
+          http,
+          billing,
+          region: input.region,
+          adFormat: input.adFormat as AdFormatFilter,
+          maxAds: input.maxAdsPerTarget,
+          enrichDetails: input.enrichDetails,
+          excludeCreativeKeys: seen,
+          isAborting,
+        });
+        succeededTargets += 1;
+      } catch (err) {
+        if (isAbortError(err)) throw err;
+        failedTargets += 1;
+        lastError = err;
+        log.warning(
+          `[GoogleAds] Target ${target.type}="${target.query}" failed: ${err instanceof Error ? err.message : String(err)} — continuing ($0.00 charged).`,
+        );
+        continue;
+      }
 
       let targetPushed = 0;
       for (const creative of creatives) {
         if (isAborting()) break;
         const id = `${creative.advertiserId}/${creative.creativeId}`;
         if (seen.has(id)) continue;
-        const { pushed } = await billing.chargeAndPush(creative, {
+        // Never leak unpaid enrichment to Dataset when budget cannot cover both events
+        const recordToPush: GoogleAdCreativeRecord =
+          creative.enrichedDetails &&
+          billing.estimateMaxAffordableBundle({ 'ad-scraped': 1, 'ad-detail-enriched': 1 }) <= 0
+            ? { ...creative, enrichedDetails: null }
+            : creative;
+        const { pushed } = await billing.chargeAndPush(recordToPush, {
           eventName: 'ad-scraped',
         });
         if (pushed) {
           seen.add(id);
-          await chargeDeliveredDetails(billing, creative);
+          await chargeDeliveredDetails(billing, recordToPush);
           targetPushed += 1;
           totalEmitted += 1;
         }
@@ -210,7 +235,11 @@ export const googleAdsActorDefinition: DualModeActorDefinition<typeof GoogleAdsI
       );
     }
 
-    return { targetsProcessed: targets.length, totalCreativesEmitted: totalEmitted };
+    if (targets.length > 0 && succeededTargets === 0 && totalEmitted === 0 && lastError) {
+      throw lastError;
+    }
+
+    return { targetsProcessed: targets.length, failedTargets, totalCreativesEmitted: totalEmitted };
   },
   mcpTools: [
     defineMcpTool({
@@ -243,7 +272,7 @@ export const googleAdsActorDefinition: DualModeActorDefinition<typeof GoogleAdsI
           .default(false)
           .describe('Set true to also fetch ad headline/copy, YouTube video ID, and regional impression breakdown'),
       },
-      handler: async ({ args, http, billing }) => {
+      handler: async ({ args, http, billing, isAborting }) => {
         const rawQuery = args.domain.trim();
         if (!rawQuery) {
           throw new Error('domain must not be empty');
@@ -252,7 +281,7 @@ export const googleAdsActorDefinition: DualModeActorDefinition<typeof GoogleAdsI
         const normalizedDom = !extractedAdvId && !rawQuery.includes(' ') ? normalizeDomain(rawQuery) : '';
         const searchType: 'domain' | 'advertiserId' | 'advertiserName' = extractedAdvId
           ? 'advertiserId'
-          : normalizedDom && /\.[a-z]{2,}$/i.test(normalizedDom)
+          : normalizedDom && /\.(?:[a-z]{2,}|xn--[a-z0-9-]{2,})$/i.test(normalizedDom)
             ? 'domain'
             : 'advertiserName';
         const effectiveQuery =
@@ -271,6 +300,7 @@ export const googleAdsActorDefinition: DualModeActorDefinition<typeof GoogleAdsI
             adFormat: args.adFormat,
             maxAds: args.maxAds,
             enrichDetails: args.enrichDetails,
+            isAborting,
           },
         );
 

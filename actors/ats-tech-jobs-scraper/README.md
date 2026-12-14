@@ -6,6 +6,15 @@ Built for recruiting intelligence, B2B buying-signal tracking (e.g., spotting co
 
 ---
 
+## Why Use ATS Tech Jobs Scraper & Key Use Cases
+
+- **Recruiting & Executive Search Intelligence**: Pull structured live engineering, AI, and GTM openings directly from Greenhouse, Lever, and Ashby JSON APIs with zero anti-bot friction.
+- **Competitor Roadmap & Hiring Signals**: Track which departments, locations, and remote roles fast-growing tech companies are scaling week over week.
+- **B2B Sales Intent Triggers**: Enrich CRM accounts in n8n or Make when target companies open security, data, or RevOps roles with published salary ranges.
+- **Real-Time AI Recruiting Assistants (Standby MCP)**: Connect Claude or custom job-matching agents via `/mcp` to filter live tech openings by keyword, location, and remote status.
+
+---
+
 ## 1. Input Configuration
 
 Click **Start** right away using the pre-filled boards (`greenhouse:anthropic`, `lever:spotify`), or enter your own target companies:
