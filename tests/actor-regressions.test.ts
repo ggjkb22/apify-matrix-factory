@@ -16,6 +16,7 @@ import { youtubeChannelVideosActorDefinition } from '../actors/youtube-channel-v
 import { normalizeAshbyJobs, normalizeGreenhouseJobs } from '../actors/ats-tech-jobs-scraper/src/ats-jobs-client.js';
 import {
   decodeXmlEntities,
+  extractYoutubeTranscriptForInput,
   extractYoutubeVideoId,
   parseTimedTextPayload,
   selectBestCaptionTrack,
@@ -895,5 +896,86 @@ describe('page conversion and identity', () => {
       'en',
     );
     expect(playLd).toMatchObject({ title: 'Demo App', country: 'GB', rating: 4.8, priceText: 'Free' });
+
+    // 12. YouTube Transcript: never downgrades custom proxy to datacenter, escalates direct -> datacenter -> residential on Apify Cloud, and pins proxySessionId across player + timedtext
+    const customCalls: Array<Record<string, unknown>> = [];
+    const customPostJson = vi.fn().mockImplementation(async (_url, _body, opts) => {
+      customCalls.push(opts ?? {});
+      return {
+        statusCode: 200,
+        bytes: 98,
+        proxyTierUsed: 'custom',
+        data: { playabilityStatus: { status: 'LOGIN_REQUIRED', reason: 'Sign in to confirm you’re not a bot' } },
+      };
+    });
+    const customOutcome = await extractYoutubeTranscriptForInput('jNQXAC9IVRw', {
+      http: httpMock({
+        getDefaultProxyTier: () => 'custom',
+        postJson: customPostJson,
+      }),
+    });
+    expect(customOutcome.ok).toBe(false);
+    expect(customCalls.every((c) => c.proxyTier !== 'datacenter')).toBe(true);
+
+    const prevAtHome = process.env.APIFY_IS_AT_HOME;
+    process.env.APIFY_IS_AT_HOME = '1';
+    try {
+      let residentialSessionId = '';
+      const cloudPostJson = vi.fn().mockImplementation(async (_url, _body, opts) => {
+        const tier = opts?.proxyTier ?? 'direct';
+        if (tier !== 'residential') {
+          return {
+            statusCode: 200,
+            bytes: 98,
+            proxyTierUsed: tier,
+            data: { playabilityStatus: { status: 'LOGIN_REQUIRED', reason: 'Sign in to confirm you’re not a bot' } },
+          };
+        }
+        residentialSessionId = String(opts?.proxySessionId ?? '');
+        return {
+          statusCode: 200,
+          bytes: 1024,
+          proxyTierUsed: 'residential',
+          data: {
+            playabilityStatus: { status: 'OK' },
+            videoDetails: { videoId: 'jNQXAC9IVRw', title: 'Me at the zoo', author: 'jawed', lengthSeconds: '19' },
+            captions: {
+              playerCaptionsTracklistRenderer: {
+                captionTracks: [
+                  {
+                    baseUrl: 'https://www.youtube.com/api/timedtext?v=jNQXAC9IVRw&lang=en&ip=1.2.3.4',
+                    languageCode: 'en',
+                    name: { simpleText: 'English' },
+                  },
+                ],
+              },
+            },
+          },
+        };
+      });
+      const cloudRequest = vi.fn().mockResolvedValue({
+        statusCode: 200,
+        bytes: 256,
+        text: '<transcript><text start="0" dur="3.5">Alright, so here we are in front of the elephants</text></transcript>',
+      });
+      const cloudOutcome = await extractYoutubeTranscriptForInput('jNQXAC9IVRw', {
+        http: httpMock({
+          getDefaultProxyTier: () => 'direct',
+          postJson: cloudPostJson,
+          request: cloudRequest,
+        }),
+      });
+      expect(cloudOutcome.ok).toBe(true);
+      expect(residentialSessionId).toMatch(/^yt_jNQXAC9IVRw_2_/);
+      expect(cloudRequest).toHaveBeenCalledWith(
+        expect.objectContaining({
+          proxyTier: 'residential',
+          proxySessionId: residentialSessionId,
+        }),
+      );
+    } finally {
+      if (prevAtHome === undefined) delete process.env.APIFY_IS_AT_HOME;
+      else process.env.APIFY_IS_AT_HOME = prevAtHome;
+    }
   });
 });

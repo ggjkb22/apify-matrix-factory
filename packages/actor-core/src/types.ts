@@ -89,7 +89,7 @@ export interface MarginTelemetryReport {
   estimatedNetMarginPct: number;
 }
 
-export type ProxyTier = 'direct' | 'datacenter' | 'custom';
+export type ProxyTier = 'direct' | 'datacenter' | 'residential' | 'custom';
 
 export interface ProxyConfigurationInput {
   useApifyProxy?: boolean;
@@ -166,6 +166,8 @@ export interface HttpRequestOptions {
   /** Use realistic desktop browser fingerprint headers (default: true unless custom mobile UA passed) */
   useBrowserHeaders?: boolean;
   proxyTier?: ProxyTier;
+  /** Optional sticky proxy session ID to pin paired requests to the same exit IP. */
+  proxySessionId?: string;
 }
 
 export interface HttpResponseResult<T = unknown> {

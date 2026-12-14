@@ -17,18 +17,6 @@ interface InnertubeClientProfile {
 
 const INNERTUBE_CLIENTS: InnertubeClientProfile[] = [
   {
-    name: 'ANDROID_VR',
-    userAgent:
-      'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 14; en_US; Quest 3; Build/UP1A.231005.007.A1) gzip',
-    clientContext: {
-      clientName: 'ANDROID_VR',
-      clientVersion: '1.60.19',
-      osName: 'Android',
-      osVersion: '14',
-      androidSdkVersion: 34,
-    },
-  },
-  {
     name: 'ANDROID',
     userAgent: 'com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip',
     clientContext: {
@@ -444,65 +432,103 @@ export async function extractYoutubeTranscriptForInput(
   let playerData: Record<string, any> | undefined;
   let winningUserAgent = INNERTUBE_CLIENTS[0]!.userAgent;
   let winningProxyTier: ProxyTier | undefined;
+  let winningSessionId: string | undefined;
   let lastPlayabilityReason = 'Video unavailable';
   let sawBotCheck = false;
 
-  for (const client of INNERTUBE_CLIENTS) {
-    try {
-      const res = await options.http.postJson<Record<string, any>>(
-        YOUTUBE_PLAYER_ENDPOINT,
-        {
-          context: {
-            client: {
-              ...client.clientContext,
-              hl: 'en',
-              gl: 'US',
+  const baseTier: ProxyTier =
+    typeof options.http.getDefaultProxyTier === 'function'
+      ? options.http.getDefaultProxyTier()
+      : 'direct';
+  const canUseApifyCloudProxies = Boolean(
+    process.env.APIFY_IS_AT_HOME || process.env.APIFY_PROXY_PASSWORD,
+  );
+  const tiersToTry: ProxyTier[] =
+    baseTier === 'custom' || baseTier === 'residential'
+      ? [baseTier]
+      : baseTier === 'datacenter'
+        ? canUseApifyCloudProxies
+          ? ['datacenter', 'residential']
+          : ['datacenter']
+        : canUseApifyCloudProxies
+          ? ['direct', 'datacenter', 'residential']
+          : ['direct', 'datacenter'];
+
+  outerTierLoop: for (let tierIdx = 0; tierIdx < tiersToTry.length; tierIdx++) {
+    const tier = tiersToTry[tierIdx]!;
+    const sessionId = `yt_${videoId}_${tierIdx}_${Math.random().toString(36).slice(2, 8)}`;
+    let tierSawBotCheck = false;
+
+    for (const client of INNERTUBE_CLIENTS) {
+      try {
+        const res = await options.http.postJson<Record<string, any>>(
+          YOUTUBE_PLAYER_ENDPOINT,
+          {
+            context: {
+              client: {
+                ...client.clientContext,
+                hl: 'en',
+                gl: 'US',
+              },
             },
+            videoId,
+            contentCheckOk: true,
+            racyCheckOk: true,
           },
-          videoId,
-          contentCheckOk: true,
-          racyCheckOk: true,
-        },
-        {
-          useBrowserHeaders: false,
-          headers: {
-            'user-agent': client.userAgent,
-            'x-goog-fieldmask': PLAYER_FIELD_MASK,
+          {
+            useBrowserHeaders: false,
+            headers: {
+              'user-agent': client.userAgent,
+              'x-goog-fieldmask': PLAYER_FIELD_MASK,
+            },
+            proxySessionId: sessionId,
+            ...(tierIdx > 0 ? { proxyTier: tier } : {}),
           },
-          ...(sawBotCheck ? { proxyTier: 'datacenter' as const } : {}),
-        },
-      );
-      bytesForVideo += res.bytes;
+        );
+        bytesForVideo += res.bytes;
 
-      if (res.statusCode !== 200 || !res.data) {
-        continue;
-      }
-
-      const status = res.data?.playabilityStatus?.status;
-      if (res.data?.playabilityStatus?.reason) {
-        lastPlayabilityReason = String(res.data.playabilityStatus.reason);
-        if (/not a bot/i.test(lastPlayabilityReason)) {
+        if (res.statusCode === 403 || res.statusCode === 429) {
+          tierSawBotCheck = true;
           sawBotCheck = true;
+          continue;
         }
-      }
+        if (res.statusCode !== 200 || !res.data) {
+          continue;
+        }
 
-      const tracks =
-        res.data?.captions?.playerCaptionsTracklistRenderer?.captionTracks ?? [];
-      if (status === 'OK' && Array.isArray(tracks) && tracks.length > 0) {
-        playerData = res.data;
-        winningUserAgent = client.userAgent;
-        winningProxyTier = res.proxyTierUsed;
-        break;
-      }
+        const status = res.data?.playabilityStatus?.status;
+        if (res.data?.playabilityStatus?.reason) {
+          lastPlayabilityReason = String(res.data.playabilityStatus.reason);
+          if (/not a bot|unusual traffic/i.test(lastPlayabilityReason)) {
+            tierSawBotCheck = true;
+            sawBotCheck = true;
+          }
+        }
 
-      if (status === 'OK' && !playerData) {
-        playerData = res.data;
-        winningUserAgent = client.userAgent;
-        winningProxyTier = res.proxyTierUsed;
+        const tracks =
+          res.data?.captions?.playerCaptionsTracklistRenderer?.captionTracks ?? [];
+        if (status === 'OK' && Array.isArray(tracks) && tracks.length > 0) {
+          playerData = res.data;
+          winningUserAgent = client.userAgent;
+          winningProxyTier = res.proxyTierUsed;
+          winningSessionId = sessionId;
+          break outerTierLoop;
+        }
+
+        if (status === 'OK' && !playerData) {
+          playerData = res.data;
+          winningUserAgent = client.userAgent;
+          winningProxyTier = res.proxyTierUsed;
+          winningSessionId = sessionId;
+        }
+      } catch (err) {
+        if (isAbortError(err)) throw err;
+        // Try next lightweight Innertube client profile
       }
-    } catch (err) {
-      if (isAbortError(err)) throw err;
-      // Try next lightweight Innertube client profile
+    }
+
+    if (playerData || !tierSawBotCheck) {
+      break;
     }
   }
 
@@ -637,6 +663,7 @@ export async function extractYoutubeTranscriptForInput(
       useBrowserHeaders: false,
       headers: { 'user-agent': winningUserAgent },
       ...(winningProxyTier ? { proxyTier: winningProxyTier } : {}),
+      ...(winningSessionId ? { proxySessionId: winningSessionId } : {}),
     });
   } catch (err) {
     if (isAbortError(err)) throw err;

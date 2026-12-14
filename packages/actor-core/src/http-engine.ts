@@ -202,6 +202,7 @@ export class HttpEngine {
   private readonly proxyTierCounts: Record<ProxyTier, number> = {
     direct: 0,
     datacenter: 0,
+    residential: 0,
     custom: 0,
   };
   private readonly apifyProxyCache = new Map<
@@ -249,7 +250,14 @@ export class HttpEngine {
     return this.estimatedProxyCostUsd;
   }
 
+  public getDefaultProxyTier(): ProxyTier {
+    return this.defaultProxyTier;
+  }
+
   public getEstimatedProxyCostPerGbUsd(): number {
+    if (this.proxyTierCounts.residential > 0) {
+      return 8.0;
+    }
     if (this.proxyTierCounts.custom > 0) {
       const usesResidential = this.proxyConfigInput?.apifyProxyGroups?.some((g) =>
         /residential/i.test(g),
@@ -282,17 +290,24 @@ export class HttpEngine {
     return profile;
   }
 
-  private async resolveProxyUrl(tier: ProxyTier, targetUrl: URL): Promise<string | undefined> {
+  private async resolveProxyUrl(
+    tier: ProxyTier,
+    targetUrl: URL,
+    proxySessionId?: string,
+  ): Promise<string | undefined> {
     if (tier === 'direct') {
       return getEnvProxyUrl(targetUrl);
     }
 
     if (tier === 'custom' && this.customProxyUrls.length > 0) {
-      const idx = (Math.max(1, this.totalRequests) - 1) % this.customProxyUrls.length;
+      const idx = proxySessionId
+        ? Array.from(proxySessionId).reduce((acc, ch) => (acc * 31 + ch.charCodeAt(0)) >>> 0, 0) %
+          this.customProxyUrls.length
+        : (Math.max(1, this.totalRequests) - 1) % this.customProxyUrls.length;
       return this.customProxyUrls[idx];
     }
 
-    if (this.customDatacenterResolver) {
+    if (tier === 'datacenter' && this.customDatacenterResolver) {
       const resolved = await this.customDatacenterResolver();
       if (resolved) return resolved;
     }
@@ -301,9 +316,11 @@ export class HttpEngine {
     if (Actor.isAtHome() || Boolean(process.env.APIFY_PROXY_PASSWORD)) {
       const configuredGroups = this.proxyConfigInput?.apifyProxyGroups?.filter(Boolean);
       const selectedGroups =
-        tier === 'custom'
-          ? configuredGroups
-          : configuredGroups?.filter((group) => !/residential/i.test(group));
+        tier === 'residential'
+          ? ['RESIDENTIAL']
+          : tier === 'custom'
+            ? configuredGroups
+            : configuredGroups?.filter((group) => !/residential/i.test(group));
       const groups = selectedGroups && selectedGroups.length > 0 ? selectedGroups : undefined;
       const countryCode = this.proxyConfigInput?.apifyProxyCountry?.trim().toUpperCase() || undefined;
       const cacheKey = `${groups ? groups.join(',') : '__AUTO__'}::${countryCode ?? '__ANY__'}`;
@@ -333,7 +350,10 @@ export class HttpEngine {
 
       const proxyCfg = await pending;
       if (proxyCfg) {
-        return await proxyCfg.newUrl(`sess_${(Math.max(1, this.totalRequests) - 1) % 32}`);
+        const sessionId = proxySessionId
+          ? proxySessionId.replace(/[^a-zA-Z0-9._~]/g, '_').slice(0, 50)
+          : `sess_${(Math.max(1, this.totalRequests) - 1) % 32}`;
+        return await proxyCfg.newUrl(sessionId);
       }
     }
 
@@ -406,7 +426,7 @@ export class HttpEngine {
       }
 
       const profile = this.nextBrowserProfile();
-      const proxyUrl = await this.resolveProxyUrl(currentTier, initialUrl);
+      const proxyUrl = await this.resolveProxyUrl(currentTier, initialUrl, options.proxySessionId);
       this.proxyTierCounts[currentTier] += 1;
 
       const customHeaderKeys = new Set(
@@ -583,7 +603,7 @@ export class HttpEngine {
           }
         });
         const residential = this.proxyConfigInput?.apifyProxyGroups?.some((group) => /residential/i.test(group));
-        const proxyRate = !proxyUrl || currentTier === 'direct' ? 0 : currentTier === 'custom' ? (residential ? 8 : 0.5) : 0.1;
+        const proxyRate = !proxyUrl || currentTier === 'direct' ? 0 : currentTier === 'residential' ? 8 : currentTier === 'custom' ? (residential ? 8 : 0.5) : 0.1;
         for await (const data of stream) {
           const chunk = Buffer.isBuffer(data) ? data : Buffer.from(data);
           rawBytes += chunk.length;
