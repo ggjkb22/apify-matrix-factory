@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import { publishTarget, type CloudActor } from '../scripts/publish-batch.js';
+import { isDryRun, publishBatch, publishTarget, type CloudActor } from '../scripts/publish-batch.js';
+import * as cloud from '../tools/web-console/src/apify-cloud.js';
 
 const target = { slug: 'sample', id: 'id', events: ['result'] };
 const actor: CloudActor = {
@@ -21,6 +22,44 @@ const actor: CloudActor = {
 };
 
 describe('batch publication preflight', () => {
+  it('requires the intended account before publishing even when a CLI login is available', async () => {
+    vi.spyOn(cloud, 'loadSavedApifyToken').mockResolvedValue('fixture');
+    vi.spyOn(cloud, 'verifyApifyToken').mockResolvedValue({ id: '1', username: 'owner' });
+    try {
+      for (const owner of [undefined, 'different']) {
+        vi.stubEnv('APIFY_USERNAME', owner);
+        await expect(publishBatch([], ['--publish'])).rejects.toThrow(/APIFY_USERNAME/);
+      }
+      vi.stubEnv('APIFY_USERNAME', 'owner');
+      await expect(publishBatch([], ['--publish'])).resolves.toBeUndefined();
+    } finally {
+      vi.restoreAllMocks();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('defaults to read-only and rejects conflicting or unknown flags', () => {
+    expect(isDryRun([])).toBe(true);
+    expect(isDryRun(['--dry-run'])).toBe(true);
+    expect(isDryRun(['--publish'])).toBe(false);
+    expect(() => isDryRun(['--publish', '--dry-run'])).toThrow();
+    expect(() => isDryRun(['--pubish'])).toThrow();
+  });
+
+  it('resolves the signed-in owner and pins the verified ID for the visibility update', async () => {
+    const portable = { slug: target.slug, events: target.events };
+    const request = vi.fn().mockResolvedValueOnce(actor).mockResolvedValueOnce({ ...actor, isPublic: true });
+    expect(await publishTarget(portable, 'owner', false, request)).toBe('published');
+    expect(request.mock.calls).toEqual([['GET', 'owner~sample'], ['PUT', 'id']]);
+    for (const response of [{ ...actor, id: '' }, { ...actor, username: 'other' }, { ...actor, name: 'other' }]) {
+      const lookup = vi.fn(async () => response);
+      await expect(publishTarget(portable, 'owner', false, lookup)).rejects.toThrow(/identity/);
+      expect(lookup).toHaveBeenCalledTimes(1);
+    }
+    request.mockResolvedValueOnce(actor).mockResolvedValueOnce({ ...actor, id: 'changed', isPublic: true });
+    await expect(publishTarget(portable, 'owner', false, request)).rejects.toThrow(/identity/);
+  });
+
   it('checks active pricing and performs only a read in dry-run mode', async () => {
     const request = vi.fn(async () => actor);
     expect(await publishTarget(target, 'owner', true, request)).toBe('ready');
@@ -45,9 +84,11 @@ describe('batch publication preflight', () => {
       { ...actor, seoDescription: '' },
       { ...actor, seoDescription: 'D'.repeat(161) },
       { ...actor, exampleRunInput: undefined },
+      ...['{  }', 'not json', 'null', '["abc"]', '"text"'].map(body => ({ ...actor, exampleRunInput: { body } })),
       { ...actor, exampleRunInput: { body: '{ "helloWorld": 123 }' } },
       { ...actor, taggedBuilds: undefined },
       { ...actor, taggedBuilds: {} },
+      { ...actor, taggedBuilds: { latest: { buildId: 'b1' } } },
       { ...actor, taggedBuilds: { latest: { buildId: 'b1', status: 'FAILED' } } },
     ]) {
       const request = vi.fn(async () => response);

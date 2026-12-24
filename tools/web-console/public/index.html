@@ -4,6 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Apify 矩阵工作台 · Matrix Workbench</title>
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
@@ -58,29 +59,29 @@
         <div class="workflow-bar">
           <div class="wf-step">
             <div class="wf-index">STEP 01</div>
-            <div class="wf-title">定量选品立项</div>
-            <div class="wf-desc">在「商店选品雷达」筛选月活 ≥300、月活占累计用户 ≥35% 的 PPE 项目，查看细分词前 5 名的月活合计。</div>
+            <div class="wf-title">选择或新建 Actor</div>
+            <div class="wf-desc">从下方列表查看输入和输出，或在「新建 Actor 项目」中生成代码和配置文件。</div>
           </div>
           <div class="wf-step">
             <div class="wf-index">STEP 02</div>
-            <div class="wf-title">实网调试与核算毛利</div>
-            <div class="wf-desc">在「实网采集调试」在线验证抓取结果、单条流量消耗（KB）及预估净利率（目标 ≥70%）。</div>
+            <div class="wf-title">验证采集结果</div>
+            <div class="wf-desc">用少量样本做实网调试，检查返回字段、流量消耗和模拟计费结果。</div>
           </div>
           <div class="wf-step">
             <div class="wf-index">STEP 03</div>
-            <div class="wf-title">单文件独立构建</div>
-            <div class="wf-desc">子项目自动将共享核心库内联编译至 <code>dist/main.js</code>，确保单独上传云端 Docker 构建零依赖报错。</div>
+            <div class="wf-title">编译项目</div>
+            <div class="wf-desc">点击「单独编译」，将 Actor 代码和共享核心库打包到 <code>dist/main.js</code>。</div>
           </div>
           <div class="wf-step">
             <div class="wf-index">STEP 04</div>
-            <div class="wf-title">云端部署</div>
-            <div class="wf-desc">右上角粘贴 API Token 登录账号，点击项目右侧「一键上传云端」即可自动打包部署并实时查看云端构建日志。</div>
+            <div class="wf-title">按需部署到 Apify</div>
+            <div class="wf-desc">确认登录账号后再上传。上传会创建或更新云端版本，公开状态和定价需另行设置。</div>
           </div>
         </div>
 
         <div class="panel">
           <div class="panel-header">
-            <h2>本地仓库 Actor 资产清单</h2>
+            <h2>本地 Actor 项目</h2>
             <div style="display:flex;align-items:center;gap:12px">
               <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--text-muted);cursor:pointer" title="勾选后上传已有项目时会一并覆盖云端标题、SEO 文案、分类与示例输入（不会改动定价与公开状态）">
                 <input id="syncMetadataToggle" type="checkbox" />

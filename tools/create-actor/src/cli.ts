@@ -61,9 +61,10 @@ Example:
     console.log(`   ✔ ${f}`);
   }
   console.log(`\nNext steps:`);
-  console.log(`  1. Implement scraping logic in actors/${slug}/src/actor-definition.ts`);
-  console.log(`  2. Build standalone bundle: cd actors/${slug} && npm run build`);
-  console.log(`  3. Deploy to Apify Cloud  : cd actors/${slug} && npx apify-cli push\n`);
+  console.log('  1. Run npm install from the repository root to update the workspace lockfile.');
+  console.log(`  2. Implement extraction in actors/${slug.trim()}/src/actor-definition.ts and update the schemas.`);
+  console.log(`  3. Build the bundle: npm run build -w ${slug.trim()}`);
+  console.log(`  4. Test locally: npm run start:standby -w ${slug.trim()}\n`);
 }
 
 main().catch((err) => {

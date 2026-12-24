@@ -2,7 +2,14 @@
   "name": "apify-matrix-factory",
   "version": "1.0.0",
   "private": true,
-  "description": "High-margin Apify Pay-Per-Event (PPE) commercial data scraping & Standby MCP matrix monorepo factory",
+  "description": "Build and test TypeScript Apify Actors with batch jobs, Standby MCP servers and pay-per-event billing.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ggjkb22/apify-matrix-factory.git"
+  },
+  "bugs": "https://github.com/ggjkb22/apify-matrix-factory/issues",
+  "homepage": "https://github.com/ggjkb22/apify-matrix-factory#readme",
   "type": "module",
   "engines": {
     "node": "^20.19.0 || >=22.12.0"
@@ -19,8 +26,9 @@
     "radar": "tsx tools/market-radar/src/cli.ts",
     "create-actor": "tsx tools/create-actor/src/cli.ts",
     "generate-icons": "tsx scripts/generate-icons.ts",
-    "publish:dry-run": "tsx scripts/publish-batch-2.ts --dry-run && tsx scripts/publish-batch-3.ts --dry-run",
-    "publish:remaining": "tsx scripts/publish-batch-2.ts && tsx scripts/publish-batch-3.ts",
+    "publish:dry-run": "tsx scripts/publish-remaining.ts --dry-run",
+    "publish:remaining": "tsx scripts/publish-remaining.ts --publish",
+    "check": "npm run build && npm run typecheck && npm test",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:live": "tsx scripts/smoke-live.ts",

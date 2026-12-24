@@ -42,6 +42,9 @@ describe('工作台的云端操作', () => {
     await fs.writeFile(path.join(dir, 'auth.json'), '{"token":"secret"}');
     await fs.writeFile(path.join(dir, 'tls.crt'), 'fixture');
     await fs.writeFile(path.join(dir, '.DS_Store'), 'fixture');
+    await fs.mkdir(path.join(dir, 'Storage'));
+    await fs.writeFile(path.join(dir, 'Storage', 'INPUT.json'), 'fixture');
+    await fs.writeFile(path.join(dir, 'bundle.js.MAP'), 'fixture');
     const files = await collectActorSourceFiles(dir);
     expect(files.map((f) => f.name)).toEqual(['.actor/actor.json', 'asset.bin']);
     expect(files[1]).toMatchObject({ format: 'BASE64', content: '+v4=' });
@@ -103,7 +106,7 @@ describe('工作台的云端操作', () => {
     await expect(getCloudBuildStatusAndLog({ token: 'test', buildId: 'b' })).rejects.toThrow(/403/);
   });
 
-  it('preserves other CLI profiles on login and logout and prevents symlink or stale-profile leakage', async () => {
+  it('preserves other CLI profiles on login and logout and removes stale tokens', async () => {
     const auth = path.join(dir, 'auth.json');
     await fs.writeFile(
       auth,
@@ -134,13 +137,21 @@ describe('工作台的云端操作', () => {
 
     // Missing auth file on logout does not throw ENOENT
     await expect(clearApifyAuthFile('nonexistent', path.join(dir, 'missing-auth.json'))).resolves.toBeUndefined();
+  });
 
-    // Symlinked auth file is refused
-    const targetFile = path.join(dir, 'target.json');
+  it('refuses linked auth paths without writing through the link', async () => {
+    // Windows junctions exercise lstat().isSymbolicLink() without Developer Mode.
+    const target = path.join(dir, 'target');
     const linkAuth = path.join(dir, 'symlink-auth.json');
-    await fs.writeFile(targetFile, '{}');
-    await fs.symlink(targetFile, linkAuth);
+    if (process.platform === 'win32') {
+      await fs.mkdir(target);
+      await fs.symlink(target, linkAuth, 'junction');
+    } else {
+      await fs.writeFile(target, '{}');
+      await fs.symlink(target, linkAuth);
+    }
     await expect(saveApifyAuthFile('tok', { id: '1', username: 'u' }, linkAuth)).rejects.toThrow(/符号链接/);
+    expect((await fs.lstat(linkAuth)).isSymbolicLink()).toBe(true);
   });
 });
 

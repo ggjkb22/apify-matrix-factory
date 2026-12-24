@@ -1,11 +1,10 @@
-import net from 'node:net';
 import { parseArgs } from 'node:util';
 import { gotScraping } from 'got-scraping';
 import { loadSavedApifyToken, verifyApifyToken } from '../tools/web-console/src/apify-cloud.js';
 
 export interface Target {
   slug: string;
-  id: string;
+  id?: string;
   events: string[];
 }
 
@@ -36,25 +35,18 @@ export interface CloudActor {
 type Request = (method: 'GET' | 'PUT', id: string) => Promise<CloudActor>;
 type CheckBuildStatus = (buildId: string) => Promise<string | undefined>;
 
-async function findProxy(): Promise<string | undefined> {
-  const configured = (process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy)?.trim();
-  if (configured) return configured;
-  return new Promise((resolve) => {
-    const socket = net.createConnection({ host: '127.0.0.1', port: 7890 });
-    const finish = (url?: string) => {
-      socket.removeAllListeners();
-      socket.destroy();
-      resolve(url);
-    };
-    socket.setTimeout(400);
-    socket.once('connect', () => finish('http://127.0.0.1:7890'));
-    socket.once('timeout', () => finish());
-    socket.once('error', () => finish());
+export function isDryRun(args: string[]): boolean {
+  const { values } = parseArgs({
+    args,
+    options: { 'dry-run': { type: 'boolean' }, publish: { type: 'boolean' } },
   });
+  if (values.publish && values['dry-run']) throw new Error('Use either --publish or --dry-run.');
+  return !values.publish;
 }
 
 function validateIdentity(actor: CloudActor, target: Target, username: string): void {
-  if (actor.id !== target.id || actor.name !== target.slug || actor.username !== username || typeof actor.isPublic !== 'boolean') {
+  if (typeof actor.id !== 'string' || !actor.id.trim() || (target.id !== undefined && actor.id !== target.id) ||
+      actor.name !== target.slug || actor.username !== username || typeof actor.isPublic !== 'boolean') {
     throw new Error('Actor identity or visibility could not be confirmed');
   }
 }
@@ -66,7 +58,7 @@ export async function publishTarget(
   request: Request,
   checkBuildStatus?: CheckBuildStatus,
 ) {
-  const actor = await request('GET', target.id);
+  const actor = await request('GET', target.id ?? `${username}~${target.slug}`);
   validateIdentity(actor, target, username);
   if (actor.isPublic) return 'alreadyPublic';
   const now = Date.now();
@@ -96,8 +88,15 @@ export async function publishTarget(
     throw new Error('Store readiness check failed: seoDescription is missing or exceeds 160 chars');
   }
   const exampleBody = actor.exampleRunInput?.body?.trim() ?? '';
-  if (!exampleBody || exampleBody.length <= 2 || exampleBody.includes('helloWorld')) {
-    throw new Error('Store readiness check failed: exampleRunInput is missing or still uses default helloWorld placeholder');
+  let example: unknown;
+  try {
+    example = JSON.parse(exampleBody);
+  } catch {
+    throw new Error('Store readiness check failed: exampleRunInput must contain valid JSON');
+  }
+  if (!example || typeof example !== 'object' || Array.isArray(example) ||
+      !Object.keys(example).length || Object.hasOwn(example, 'helloWorld')) {
+    throw new Error('Store readiness check failed: expected a non-empty exampleRunInput without the helloWorld placeholder');
   }
   const buildTag = actor.defaultRunOptions?.build || 'latest';
   const tagged = actor.taggedBuilds?.[buildTag];
@@ -106,26 +105,26 @@ export async function publishTarget(
   }
   const resolvedBuildStatus =
     tagged.status ?? (checkBuildStatus ? await checkBuildStatus(tagged.buildId) : undefined);
-  if (resolvedBuildStatus && resolvedBuildStatus !== 'SUCCEEDED') {
+  if (resolvedBuildStatus !== 'SUCCEEDED') {
     throw new Error(`Store readiness check failed: default build "${buildTag}" status is "${resolvedBuildStatus}"`);
   }
-  if (!tagged.status && checkBuildStatus && !resolvedBuildStatus) {
-    throw new Error(`Store readiness check failed: could not verify build "${tagged.buildId}" status`);
-  }
   if (dryRun) return 'ready';
-  const updated = await request('PUT', target.id);
-  validateIdentity(updated, target, username);
+  const updated = await request('PUT', actor.id);
+  validateIdentity(updated, { ...target, id: actor.id }, username);
   if (!updated.isPublic) throw new Error('Visibility update was not confirmed');
   return 'published';
 }
 
-export async function publishBatch(targets: Target[]): Promise<void> {
-  const { values } = parseArgs({ options: { 'dry-run': { type: 'boolean' } } });
-  const dryRun = values['dry-run'] ?? false;
+export async function publishBatch(targets: Target[], args = process.argv.slice(2)): Promise<void> {
+  const dryRun = isDryRun(args);
   const token = await loadSavedApifyToken();
   if (!token) throw new Error('Sign in to Apify or set APIFY_TOKEN first.');
-  const proxyUrl = await findProxy();
+  const proxyUrl = (process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy)?.trim() || undefined;
   const { username } = await verifyApifyToken(token, proxyUrl);
+  if (!dryRun && process.env.APIFY_USERNAME?.trim() !== username) {
+    throw new Error('Set APIFY_USERNAME to the authenticated account name before publishing.');
+  }
+  console.log(`[${dryRun ? 'dry-run' : 'publish'}] Account: ${username}`);
   const request: Request = async (method, id) => {
     const res = await gotScraping({
       url: `https://api.apify.com/v2/acts/${encodeURIComponent(id)}`,
@@ -195,7 +194,7 @@ export async function publishBatch(targets: Target[]): Promise<void> {
         break;
       }
       if (msg.includes('HTTP 429') || /24\s*hours|daily.*limit/i.test(msg)) {
-        console.error('[STOP] Account hit Apify 24-hour public Actor publication limit (5/24h). Retry after cooldown.');
+        console.error('[STOP] Apify rate limit reached. Retry after cooldown.');
         break;
       }
     }

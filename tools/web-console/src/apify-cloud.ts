@@ -27,6 +27,7 @@ const EXCLUDED_DIRS = new Set([
   'crawlee_storage',
   '.git',
   '.apify',
+  '.local-only',
   '.ssh',
   'coverage',
 ]);
@@ -269,7 +270,7 @@ export async function collectActorSourceFiles(actorDir: string): Promise<SourceF
     const entries = await fs.readdir(currentDir, { withFileTypes: true });
     for (const entry of entries) {
       if (entry.isDirectory()) {
-        if (EXCLUDED_DIRS.has(entry.name)) continue;
+        if (EXCLUDED_DIRS.has(entry.name.toLowerCase())) continue;
         await walk(path.join(currentDir, entry.name));
         continue;
       }
@@ -284,8 +285,7 @@ export async function collectActorSourceFiles(actorDir: string): Promise<SourceF
       ) {
         continue;
       }
-      // Skip large .map sourcemaps and unit tests to keep cloud upload fast (<80 KB)
-      if (entry.name.endsWith('.map') || entry.name.endsWith('.test.ts')) continue;
+      if (name.endsWith('.map') || name.endsWith('.test.ts')) continue;
 
       const absPath = path.join(currentDir, entry.name);
       const relPosix = path.relative(actorDir, absPath).split(path.sep).join('/');

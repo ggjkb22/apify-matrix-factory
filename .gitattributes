@@ -1,0 +1,5 @@
+* text=auto eol=lf
+*.ts whitespace=cr-at-eol
+*.yml whitespace=cr-at-eol
+*.png binary
+actors/*/dist/main.js linguist-generated=true

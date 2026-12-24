@@ -239,14 +239,19 @@ describe('Cloud Independent Packaging Iron Rule & create-actor Scaffolder', () =
     }
   });
 
-  it('keeps publish-batch-2 and publish-batch-3 targets aligned with flagship slugs and non-empty IDs/events', () => {
+  it('keeps publication targets portable and aligned with the actual Actor events', async () => {
     const allBatchTargets = [...BATCH_2_TARGETS, ...BATCH_3_TARGETS];
     const slugs = allBatchTargets.map((t) => t.slug);
     expect(new Set(slugs).size).toBe(allBatchTargets.length);
     for (const target of allBatchTargets) {
       expect(flagshipActors).toContain(target.slug);
-      expect(target.id).toMatch(/^[A-Za-z0-9]{10,24}$/);
+      expect(target.id).toBeUndefined();
       expect(target.events.length).toBeGreaterThan(0);
+      const definitions = await import(`../actors/${target.slug}/src/actor-definition.ts`);
+      const definition = Object.values(definitions).find(
+        (value: any) => value?.name === target.slug && value?.events,
+      ) as { events: Record<string, unknown> };
+      expect([...target.events].sort()).toEqual(Object.keys(definition.events).sort());
     }
   });
 });

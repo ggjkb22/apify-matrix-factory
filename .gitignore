@@ -13,12 +13,26 @@ crawlee_storage/
 npm-debug.log*
 .vitest/
 coverage/
+.playwright-cli/
+/output/playwright/
 
 # Environment secrets
 .env
 .env.*
 !.env.example
+.envrc
+.npmrc
+.apify/
+auth.json
+*.pem
+*.key
+*.p12
+*.pfx
+/.local-only/
+/HANDOVER_CN.md
+/MATRIX_PLAYBOOK_CN.md
 
 # Internal package build artifacts (NOTE: actors/*/dist is intentionally NOT ignored so `apify push` always uploads pre-bundled standalone JS!)
 packages/*/dist/
 tools/*/dist/
+actors/*/dist/*.map
