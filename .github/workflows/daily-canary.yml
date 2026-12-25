@@ -66,6 +66,10 @@ jobs:
       - name: Run Vitest unit & bundle integrity suite
         run: npm test
 
+      - name: Test cloud canary reads offline
+        if: runner.os == 'Linux'
+        run: bash tests/canary-get.sh
+
   live-canary-smoke:
     name: Real-Network Upstream Canary Smoke Test
     needs: unit-and-bundle-check
@@ -150,6 +154,7 @@ jobs:
               *) echo '{}' ;;
             esac
           }
+          source .github/scripts/canary-get.sh
           api=https://api.apify.com/v2
           auth_cfg="$(mktemp "${RUNNER_TEMP:-/tmp}/apify-canary-auth.XXXXXX")"
           chmod 600 "$auth_cfg"
@@ -183,7 +188,7 @@ jobs:
             for poll in 1 2 3; do
               status=$(jq -r '.data.status // empty' <<< "$run" || true)
               case "$status" in READY|RUNNING|TIMING-OUT|ABORTING) ;; *) break ;; esac
-              if ! run=$(curl -fsS --retry 2 --retry-delay 2 --max-time 75 -K "$auth_cfg" "${api}/actor-runs/${id}?waitForFinish=60"); then
+              if ! run=$(canary_get "$auth_cfg" 75 "${api}/actor-runs/${id}?waitForFinish=60"); then
                 echo "::error::Could not confirm status for ${slug} run ${id}; aborting run to protect concurrency/budget"
                 curl -fsS --max-time 15 -K "$auth_cfg" -X POST "${api}/actor-runs/${id}/abort" >/dev/null 2>&1 || true
                 current_run_id=""
@@ -209,10 +214,7 @@ jobs:
             fi
             current_run_id=""
             dataset=$(jq -r '.data.defaultDatasetId // empty' <<< "$run" || true)
-            if [[ -z "$dataset" ]] || ! curl -fsS --retry 2 --retry-delay 2 --max-time 30 -K "$auth_cfg" "${api}/datasets/${dataset}/items?limit=1" | jq -e 'type == "array" and length >= 1' >/dev/null; then
-              echo "::error::No verified dataset output for ${slug} (${id})"
-              failed=1
-            fi
+            verify_canary_dataset "$auth_cfg" "$api" "$dataset" "$slug" || failed=1
           done
           exit "$failed"
 
