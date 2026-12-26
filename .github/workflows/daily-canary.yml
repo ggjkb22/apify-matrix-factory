@@ -141,7 +141,7 @@ jobs:
               youtube-transcript-extractor) echo '{"videoUrls":["https://www.youtube.com/watch?v=jNQXAC9IVRw"]}' ;;
               apple-app-store-scraper) echo '{"appIdsOrUrls":["389801252"],"maxReviewsPerApp":3}' ;;
               google-news-rss-scraper) echo '{"queries":["OpenAI"],"maxArticlesPerQuery":3}' ;;
-              shopify-store-products-scraper) echo '{"storeUrls":["https://www.allbirds.com"],"maxProductsPerStore":3}' ;;
+              shopify-store-products-scraper) cat scripts/shopify-canary.json ;;
               website-contact-email-scraper) echo '{"urls":["https://apify.com"],"maxPagesPerDomain":1}' ;;
               google-play-store-scraper) echo '{"appIdsOrUrls":["com.instagram.android"],"maxReviewsPerApp":3}' ;;
               youtube-search-comments-scraper) echo '{"searchQueries":["AI agents tutorial"],"maxVideosPerQuery":3}' ;;

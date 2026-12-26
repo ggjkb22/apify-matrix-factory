@@ -38,12 +38,12 @@ first=0
 verify_canary_dataset fake "$api" test sample
 
 expect_failure() {
-  local message
-  if message=$(verify_canary_dataset fake "$api" "$1" sample); then
+  local message slug=${3:-sample}
+  if message=$(verify_canary_dataset fake "$api" "$1" "$slug"); then
     echo "Expected failure: $2" >&2
     exit 1
   fi
-  [[ "$message" == "::error::$2 for sample" ]]
+  [[ "$message" == "::error::$2 for $slug" ]]
 }
 
 expect_failure '' 'Missing dataset ID'
@@ -51,6 +51,15 @@ payload='[]' expect_failure test 'Empty dataset'
 payload='{}' expect_failure test 'Invalid dataset response'
 payload='[{' expect_failure test 'Invalid dataset response'
 payload='[] [{}]' expect_failure test 'Invalid dataset response'
+
+shopify=shopify-store-products-scraper
+payload='[{"variants":[{"variantId":"1","price":null},{"variantId":"2","price":0}]}]'
+verify_canary_dataset fake "$api" test "$shopify"
+payload='[{}]' expect_failure test 'Missing variant ID or price' "$shopify"
+payload='[{"variants":[{"variantId":"1","price":null},{"variantId":"","price":12}]}]'
+expect_failure test 'Missing variant ID or price' "$shopify"
+payload='[{"variants":[{"variantId":"1","price":"12"}]}]'
+expect_failure test 'Missing variant ID or price' "$shopify"
 
 : > "$RUNNER_TEMP/calls"
 first=22 expect_failure test 'Could not read dataset'

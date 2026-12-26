@@ -11,6 +11,7 @@ import { googleNewsActorDefinition } from '../actors/google-news-rss-scraper/src
 import { searchGoogleNewsArticles } from '../actors/google-news-rss-scraper/src/google-news-client.js';
 import { shopifyProductsActorDefinition } from '../actors/shopify-store-products-scraper/src/actor-definition.js';
 import { scrapeShopifyStoreProducts } from '../actors/shopify-store-products-scraper/src/shopify-client.js';
+import shopifyCanary from './shopify-canary.json' with { type: 'json' };
 import { websiteContactsActorDefinition } from '../actors/website-contact-email-scraper/src/actor-definition.js';
 import { extractContactsForDomain } from '../actors/website-contact-email-scraper/src/contact-client.js';
 import { googlePlayActorDefinition } from '../actors/google-play-store-scraper/src/actor-definition.js';
@@ -244,17 +245,20 @@ async function main(): Promise<void> {
     },
     {
       slug: 'shopify-store-products-scraper',
-      scenario: 'allbirds.com catalog & SKU variants (20 products)',
+      scenario: 'Shopify Dawn demo catalog & variant prices (20 products)',
       run: async () => {
         const { http, pushed, billing } = makeHarness('shopify-store-products-scraper', shopifyProductsActorDefinition.events);
         const t0 = Date.now();
         const prods = await scrapeShopifyStoreProducts(http, {
-          storeUrl: 'https://www.allbirds.com',
+          storeUrl: shopifyCanary.storeUrls[0]!,
           maxProducts: 20,
           onlyInStock: false,
         });
         for (const p of prods) await billing.chargeAndPush(p, { eventName: 'product-scraped' });
         if (pushed.length < 5) throw new Error(`Expected >=5 Shopify products, got ${pushed.length}`);
+        if (!prods.some((p) => p.variants.some((v) => v.variantId && typeof v.price === 'number' && v.price >= 0))) {
+          throw new Error('Expected a Shopify variant with an ID and price');
+        }
         return { pushedCount: pushed.length, report: billing.getTelemetryReport(), elapsed: Date.now() - t0 };
       },
     },

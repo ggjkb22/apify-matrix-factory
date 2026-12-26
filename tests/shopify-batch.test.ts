@@ -1,6 +1,7 @@
 import { BillingGuard, type HttpEngine } from '@factory/actor-core';
 import { describe, expect, it, vi } from 'vitest';
 import { ShopifyProductsInputSchema, shopifyProductsActorDefinition } from '../actors/shopify-store-products-scraper/src/actor-definition.js';
+import canaryInput from '../scripts/shopify-canary.json' with { type: 'json' };
 
 const product = (id: number, available = true) => ({
   id, handle: `item-${id}`, title: `Item ${id}`, variants: [{ id, available }],
@@ -21,6 +22,22 @@ function harness(getJson: ReturnType<typeof vi.fn>, rawInput: Record<string, unk
 }
 
 describe('Shopify batch outcomes', () => {
+  it('checks one demo catalog and keeps the cloud canary capped at three products', async () => {
+    const http = vi.fn().mockResolvedValue(catalog([1, 2, 3, 4].map((id) => product(id))));
+    const { run, pushData } = harness(http, { ...canaryInput, maxTotalChargeUsd: 0.01 });
+    expect(await run()).toMatchObject({ storesAttempted: 1, storesSucceeded: 1, totalProductsEmitted: 3 });
+    expect(http).toHaveBeenCalledExactlyOnceWith('https://theme-dawn-demo.myshopify.com/products.json',
+      expect.objectContaining({ publicTarget: true, searchParams: { limit: 3, page: 1 } }));
+    expect(pushData).toHaveBeenCalledTimes(3);
+  });
+
+  it('still fails a rate-limited Shopify canary without emitting any products', async () => {
+    const http = vi.fn().mockResolvedValue({ statusCode: 429 });
+    const { run, pushData } = harness(http, { ...canaryInput, maxTotalChargeUsd: 0.01 });
+    await expect(run()).rejects.toThrow(/page 1 returned HTTP 429/);
+    expect(pushData).not.toHaveBeenCalled();
+  });
+
   it('fails when every endpoint is unavailable or malformed without emitting events', async () => {
     const http = vi.fn().mockResolvedValueOnce({ statusCode: 403 })
       .mockResolvedValueOnce({ statusCode: 200, data: {} }).mockRejectedValueOnce(new Error('timeout'));

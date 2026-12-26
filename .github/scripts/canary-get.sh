@@ -31,6 +31,12 @@ verify_canary_dataset() {
     echo "::error::Invalid dataset response for $slug"
   elif ! jq -e 'length >= 1' <<< "$items" >/dev/null; then
     echo "::error::Empty dataset for $slug"
+  elif [[ "$slug" == shopify-store-products-scraper ]] && ! jq -e '
+    any(.[].variants[]?;
+      (.variantId | type == "string" and length > 0) and
+      (.price | type == "number" and . >= 0))
+  ' <<< "$items" >/dev/null 2>&1; then
+    echo "::error::Missing variant ID or price for $slug"
   else
     return 0
   fi
