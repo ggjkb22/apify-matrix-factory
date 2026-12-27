@@ -37,6 +37,38 @@ import { normalizeChannelInput, parseCompactViewCount, scrapeYouTubeChannel } fr
 const log: ActorLogger = { info() {}, warning() {}, error() {}, debug() {} };
 const httpMock = (methods: Partial<Record<keyof HttpEngine, unknown>>) => methods as HttpEngine;
 
+describe('YouTube player failures', () => {
+  const extract = (postJson: ReturnType<typeof vi.fn>) =>
+    extractYoutubeTranscriptForInput('jNQXAC9IVRw', {
+      http: httpMock({ postJson, getDefaultProxyTier: () => 'custom' }),
+    });
+
+  it('reports player transport failures as upstream errors without exposing request details', async () => {
+    const postJson = vi.fn().mockRejectedValue(new Error('private request details'));
+    expect(await extract(postJson)).toMatchObject({
+      ok: false, code: 'UPSTREAM_ERROR', reason: 'Could not retrieve YouTube player status', bytesFetchedForVideo: 0,
+    });
+  });
+
+  it('does not infer video availability from HTTP errors or malformed player responses', async () => {
+    const postJson = vi.fn()
+      .mockResolvedValueOnce({ statusCode: 503, bytes: 15 })
+      .mockResolvedValue({ statusCode: 200, bytes: 5, data: { playabilityStatus: {} } });
+    expect(await extract(postJson)).toMatchObject({
+      ok: false, code: 'UPSTREAM_ERROR', bytesFetchedForVideo: 20,
+    });
+  });
+
+  it('keeps explicit availability and block signals even if a later player request fails', async () => {
+    const unavailable = vi.fn().mockResolvedValueOnce({
+      statusCode: 200, bytes: 15, data: { playabilityStatus: { status: 'UNPLAYABLE', reason: 'Video removed' } },
+    }).mockRejectedValue(new Error('timeout'));
+    expect(await extract(unavailable)).toMatchObject({ code: 'PRIVATE_OR_UNAVAILABLE', reason: 'Video removed' });
+    const blocked = vi.fn().mockResolvedValueOnce({ statusCode: 429, bytes: 10 }).mockRejectedValue(new Error('timeout'));
+    expect(await extract(blocked)).toMatchObject({ code: 'BOT_CHECK_IP_BLOCKED' });
+  });
+});
+
 describe('paid input selection', () => {
   it('limits alternative-only inputs to the supplied targets and preserves empty arrays', () => {
     for (const schema of [AppStoreInputSchema, GooglePlayInputSchema]) {

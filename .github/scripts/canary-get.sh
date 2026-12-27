@@ -21,6 +21,30 @@ canary_get() (
   cat "$body"
 )
 
+# Best-effort diagnostics for a failed check. RUN_SUMMARY contains inputs and
+# free-form errors, so emit only known skip codes or a catalog HTTP status.
+report_canary_summary() {
+  local config=$1 api=$2 slug=$3 store summary category
+  case "$slug" in
+    youtube-transcript-extractor|shopify-store-products-scraper) ;;
+    *) return 0 ;;
+  esac
+  store=$(jq -er '.data.defaultKeyValueStoreId | strings' 2>/dev/null) || return 0
+  [[ "$store" =~ ^[a-zA-Z0-9]+$ ]] || return 0
+  summary=$(canary_get "$config" 10 "$api/key-value-stores/$store/records/RUN_SUMMARY" 2>/dev/null) || return 0
+  category=$(jq -ser --arg slug "$slug" '
+    select(length == 1) | .[0] |
+    if $slug == "youtube-transcript-extractor" then
+      .skippedVideos[0].code |
+      select(IN("INVALID_VIDEO_ID", "PRIVATE_OR_UNAVAILABLE", "BOT_CHECK_IP_BLOCKED",
+                "NO_CAPTIONS_AVAILABLE", "EMPTY_TRANSCRIPT", "UPSTREAM_ERROR"))
+    else
+      .error | capture("page [0-9]+ returned (?<status>HTTP [45][0-9]{2})$").status
+    end
+  ' <<< "$summary" 2>/dev/null) || return 0
+  echo "$slug summary: $category"
+}
+
 verify_canary_dataset() {
   local config=$1 api=$2 dataset=$3 slug=$4 items
   if [[ -z "$dataset" ]]; then

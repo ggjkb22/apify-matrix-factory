@@ -2055,6 +2055,7 @@ async function extractYoutubeTranscriptForInput(rawInput, options) {
   let winningProxyTier;
   let winningSessionId;
   let lastPlayabilityReason = "Video unavailable";
+  let sawPlayabilityStatus = false;
   let sawBotCheck = false;
   const baseTier = typeof options.http.getDefaultProxyTier === "function" ? options.http.getDefaultProxyTier() : "direct";
   const canUseApifyCloudProxies = Boolean(
@@ -2108,6 +2109,8 @@ async function extractYoutubeTranscriptForInput(rawInput, options) {
             sawBotCheck = true;
           }
         }
+        if (typeof status !== "string" || !status.trim()) continue;
+        sawPlayabilityStatus = true;
         const tracks = res.data?.captions?.playerCaptionsTracklistRenderer?.captionTracks ?? [];
         if (status === "OK" && Array.isArray(tracks) && tracks.length > 0) {
           playerData = res.data;
@@ -2129,6 +2132,16 @@ async function extractYoutubeTranscriptForInput(rawInput, options) {
     if (playerData || !tierSawBotCheck) {
       break;
     }
+  }
+  if (!sawPlayabilityStatus && !sawBotCheck) {
+    return {
+      ok: false,
+      inputUrlOrId: rawInput,
+      videoId,
+      code: "UPSTREAM_ERROR",
+      reason: "Could not retrieve YouTube player status",
+      bytesFetchedForVideo: bytesForVideo
+    };
   }
   if (!playerData || playerData?.playabilityStatus?.status !== "OK" || playerData?.videoDetails?.isPrivate) {
     return {

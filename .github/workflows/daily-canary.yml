@@ -210,11 +210,17 @@ jobs:
               current_run_id=""
               echo "::error::Unsuccessful or incomplete run (${final_status:-UNKNOWN}) for ${slug} (${id})"
               failed=1
+              if [[ "$final_status" == FAILED ]]; then
+                report_canary_summary "$auth_cfg" "$api" "$slug" <<< "$run"
+              fi
               continue
             fi
             current_run_id=""
             dataset=$(jq -r '.data.defaultDatasetId // empty' <<< "$run" || true)
-            verify_canary_dataset "$auth_cfg" "$api" "$dataset" "$slug" || failed=1
+            if ! verify_canary_dataset "$auth_cfg" "$api" "$dataset" "$slug"; then
+              failed=1
+              report_canary_summary "$auth_cfg" "$api" "$slug" <<< "$run"
+            fi
           done
           exit "$failed"
 

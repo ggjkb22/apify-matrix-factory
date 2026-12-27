@@ -68,3 +68,24 @@ first=22 expect_failure test 'Could not read dataset'
 first=92 fallback=56 expect_failure test 'Could not read dataset'
 [[ $(cat "$RUNNER_TEMP/calls") == $'--retry\n--http1.1' ]]
 [[ -z $(find "$RUNNER_TEMP" -name 'canary-body.*') ]]
+
+# Inspect only the failed run's summary and never copy free-form text into Actions logs.
+youtube=youtube-transcript-extractor
+run='{"data":{"defaultKeyValueStoreId":"testStore"}}'
+first=0
+payload='{"skippedVideos":[{"input":"private","reason":"private","code":"UPSTREAM_ERROR"}]}'
+[[ $(report_canary_summary fake "$api" "$youtube" <<< "$run") == "$youtube summary: UPSTREAM_ERROR" ]]
+payload='{"error":"All 1 requested Shopify stores failed. example.com page 1 returned HTTP 429"}'
+[[ $(report_canary_summary fake "$api" "$shopify" <<< "$run") == "$shopify summary: HTTP 429" ]]
+payload='{"skippedVideos":[{"code":"UPSTREAM_ERROR\n::warning::private"}],"error":"private"}'
+[[ -z $(report_canary_summary fake "$api" "$youtube" <<< "$run" 2>&1) ]]
+[[ -z $(report_canary_summary fake "$api" "$shopify" <<< "$run" 2>&1) ]]
+payload='invalid private response'
+[[ -z $(report_canary_summary fake "$api" "$youtube" <<< "$run" 2>&1) ]]
+first=22
+report_canary_summary fake "$api" "$youtube" <<< "$run"
+: > "$RUNNER_TEMP/calls"
+report_canary_summary fake "$api" sample <<< "$run"
+report_canary_summary fake "$api" "$youtube" <<< '{}'
+report_canary_summary fake "$api" "$shopify" <<< '{"data":{"defaultKeyValueStoreId":"../other"}}'
+[[ ! -s "$RUNNER_TEMP/calls" ]]
