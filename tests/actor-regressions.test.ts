@@ -123,12 +123,44 @@ describe('verified DNS results', () => {
 });
 
 describe('Shopify product accuracy', () => {
+  const base = { id: 1, title: 'Coat', handle: 'coat' };
+  const normalize = (variants: unknown[]) => normalizeShopifyProduct({ ...base, variants }, 'https://example.com', 'example.com');
+
   it('compares prices within each variant and represents missing inventory and prices as unknown', () => {
-    const base = { id: 1, title: 'Coat', handle: 'coat' };
-    const normalize = (variants: unknown[]) => normalizeShopifyProduct({ ...base, variants }, 'https://example.com', 'example.com');
     expect(normalize([{ price: '25' }, { price: '90', compare_at_price: '100' }])).toMatchObject({ discountPct: 10, inStock: null });
     expect(normalize([{}])).toMatchObject({ discountPct: null, priceMin: null, priceMax: null, inStock: null });
   });
+
+  it('keeps malformed amounts out of variant prices, product ranges and discounts', () => {
+    expect(normalize([
+      { price: false, compare_at_price: '20.00' },
+      { price: ['50'], compare_at_price: true },
+      { price: ' 12.50 ', compare_at_price: ['100'] },
+    ])).toMatchObject({
+      variants: [
+        { price: null, compareAtPrice: 20 },
+        { price: null, compareAtPrice: null },
+        { price: 12.5, compareAtPrice: null },
+      ],
+      priceMin: 12.5, priceMax: 12.5, compareAtPriceMax: 20, discountPct: null,
+    });
+  });
+
+  it('rounds half-tenths up and preserves genuine zero prices', () => {
+    const discount = (price: string | number) => normalize([{ price, compare_at_price: '20.00' }])?.discountPct;
+    expect(discount('15.99')).toBe(20.1);
+    expect(discount(15.991)).toBe(20);
+    expect(discount(0)).toBe(100);
+    expect(discount('0.00')).toBe(100);
+  });
+
+  it('accepts decimal amounts but excludes blank, non-decimal and invalid prices', () => {
+    const prices = ['.50', '2.', '1e-2', ' ', '0x10', '3 USD', -1, '1e999'];
+    const record = normalize(prices.map((price) => ({ price, compare_at_price: '0.00' })));
+    expect(record?.variants.map((v) => v.price)).toEqual([0.5, 2, 0.01, null, null, null, null, null]);
+    expect(record).toMatchObject({ compareAtPriceMax: null, discountPct: null });
+  });
+
   it('preserves page size across pages and filters without skipping offsets', async () => {
     const products = Array.from({ length: 295 }, (_, i) => ({
       id: i + 1, title: 'Coat', handle: 'coat', variants: [{ price: '2', available: true }],

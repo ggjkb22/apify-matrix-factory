@@ -1854,6 +1854,12 @@ function stripHtml(html) {
     return cp > 0 && cp <= 1114111 && (cp < 55296 || cp > 57343) ? String.fromCodePoint(cp) : "";
   }).replace(/&amp;/gi, "&").replace(/\s+/g, " ").trim();
 }
+function parseAmount(value) {
+  if (typeof value === "string" && /^\+?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(value.trim())) {
+    value = Number(value);
+  }
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+}
 function normalizeShopifyProduct(raw, storeOrigin, storeDomain) {
   const productId = raw?.id != null ? String(raw.id) : "";
   const handle = typeof raw?.handle === "string" ? raw.handle.trim() : "";
@@ -1861,14 +1867,13 @@ function normalizeShopifyProduct(raw, storeOrigin, storeDomain) {
   if (!productId || !handle || !title) return null;
   const rawVariants = Array.isArray(raw.variants) ? raw.variants : [];
   const variants = rawVariants.filter((v) => v != null).map((v) => {
-    const price = v.price == null || String(v.price).trim() === "" ? NaN : Number(v.price);
-    const cmpRaw = v.compare_at_price !== null && v.compare_at_price !== void 0 && v.compare_at_price !== "" ? Number(v.compare_at_price) : null;
+    const compareAtPrice = parseAmount(v.compare_at_price);
     return {
       variantId: String(v.id ?? ""),
       title: String(v.title ?? "Default"),
       sku: typeof v.sku === "string" && v.sku.trim() ? v.sku.trim() : null,
-      price: Number.isFinite(price) && price >= 0 ? price : null,
-      compareAtPrice: cmpRaw !== null && Number.isFinite(cmpRaw) && cmpRaw > 0 ? cmpRaw : null,
+      price: parseAmount(v.price),
+      compareAtPrice: compareAtPrice === 0 ? null : compareAtPrice,
       available: typeof v.available === "boolean" ? v.available : null
     };
   });
@@ -1877,9 +1882,11 @@ function normalizeShopifyProduct(raw, storeOrigin, storeDomain) {
   const priceMax = prices.length > 0 ? Math.max(...prices) : null;
   const cmpPrices = variants.map((v) => v.compareAtPrice).filter((n) => n !== null);
   const compareAtPriceMax = cmpPrices.length > 0 ? Math.max(...cmpPrices) : null;
-  const discounts = variants.flatMap(
-    ({ price, compareAtPrice }) => price !== null && compareAtPrice !== null && compareAtPrice > price ? [Math.round((compareAtPrice - price) / compareAtPrice * 1e3) / 10] : []
-  );
+  const discounts = variants.flatMap(({ price, compareAtPrice }) => {
+    if (price === null || compareAtPrice === null || compareAtPrice <= price) return [];
+    const fraction = (compareAtPrice - price) / compareAtPrice;
+    return [Math.round((fraction + Number.EPSILON) * 1e3) / 10];
+  });
   const discountPct = discounts.length ? Math.max(...discounts) : null;
   const availableVariantCount = variants.filter((v) => v.available).length;
   const allUnavailable = variants.length > 0 && variants.every((v) => v.available === false);

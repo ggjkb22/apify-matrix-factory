@@ -94,6 +94,13 @@ function stripHtml(html: string): string {
     .trim();
 }
 
+function parseAmount(value: unknown): number | null {
+  if (typeof value === 'string' && /^\+?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(value.trim())) {
+    value = Number(value);
+  }
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
 export function normalizeShopifyProduct(
   raw: Record<string, any>,
   storeOrigin: string,
@@ -106,17 +113,13 @@ export function normalizeShopifyProduct(
 
   const rawVariants = Array.isArray(raw.variants) ? (raw.variants as Array<Record<string, any>>) : [];
   const variants: ShopifyVariantInfo[] = rawVariants.filter((v) => v != null).map((v) => {
-    const price = v.price == null || String(v.price).trim() === '' ? NaN : Number(v.price);
-    const cmpRaw =
-      v.compare_at_price !== null && v.compare_at_price !== undefined && v.compare_at_price !== ''
-        ? Number(v.compare_at_price)
-        : null;
+    const compareAtPrice = parseAmount(v.compare_at_price);
     return {
       variantId: String(v.id ?? ''),
       title: String(v.title ?? 'Default'),
       sku: typeof v.sku === 'string' && v.sku.trim() ? v.sku.trim() : null,
-      price: Number.isFinite(price) && price >= 0 ? price : null,
-      compareAtPrice: cmpRaw !== null && Number.isFinite(cmpRaw) && cmpRaw > 0 ? cmpRaw : null,
+      price: parseAmount(v.price),
+      compareAtPrice: compareAtPrice === 0 ? null : compareAtPrice,
       available: typeof v.available === 'boolean' ? v.available : null,
     };
   });
@@ -129,10 +132,12 @@ export function normalizeShopifyProduct(
     .map((v) => v.compareAtPrice)
     .filter((n): n is number => n !== null);
   const compareAtPriceMax = cmpPrices.length > 0 ? Math.max(...cmpPrices) : null;
-  const discounts = variants.flatMap(({ price, compareAtPrice }) =>
-    price !== null && compareAtPrice !== null && compareAtPrice > price
-      ? [Math.round(((compareAtPrice - price) / compareAtPrice) * 1000) / 10] : [],
-  );
+  const discounts = variants.flatMap(({ price, compareAtPrice }) => {
+    if (price === null || compareAtPrice === null || compareAtPrice <= price) return [];
+    // Decimal prices can put a tie just below the rounding boundary (15.99 vs 20.00).
+    const fraction = (compareAtPrice - price) / compareAtPrice;
+    return [Math.round((fraction + Number.EPSILON) * 1000) / 10];
+  });
   const discountPct = discounts.length ? Math.max(...discounts) : null;
 
   const availableVariantCount = variants.filter((v) => v.available).length;
